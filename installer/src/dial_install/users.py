@@ -105,7 +105,7 @@ def interfaces(ctx: Context) -> list[tuple[str, str]]:
     return [(name, f"https://{host}") for name, host in rows]
 
 
-def summary(ctx: Context, records: dict[str, str], account: dict | None) -> str:
+def summary(ctx: Context, records: dict[str, str], account: dict | None, first_install: bool = False) -> str:
     """The message at the end of an installation: where everything is, the DNS records to create, and how to sign in."""
     width = max(len(name) for name, _ in interfaces(ctx))
     lines = ["", "=" * 78, f"  DIAL is installed: {ctx.name} ({ctx.region})", "=" * 78, "", "  Interfaces"]
@@ -130,5 +130,8 @@ def summary(ctx: Context, records: dict[str, str], account: dict | None) -> str:
     else:
         lines += ["    The administrator group already has members; sign in with one of them.",
                   "    Users get their permissions from their group:"]
-    lines += [f"    {groups_line}", f"    User pool: {_pool(ctx)}", "=" * 78]
+    lines += [f"    {groups_line}", f"    User pool: {_pool(ctx)}"]
+    if first_install:
+        lines += ["", "  License", "    Activate the tiers you need in DIAL Admin -> License Management before onboarding users or API keys."]
+    lines.append("=" * 78)
     return "\n".join(lines)

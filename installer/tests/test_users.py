@@ -152,6 +152,11 @@ class SummaryTests(Base):
         self.assertIn("new password at the first sign-in", text)
         self.assertIn("user (user), developer (developer), admin (admin)", text)
 
+    def test_a_first_installation_reminds_to_activate_the_license_tiers(self):
+        ctx = make_ctx()
+        self.assertIn("License Management", users.summary(ctx, {}, None, first_install=True))
+        self.assertNotIn("License Management", users.summary(ctx, {}, None))
+
     def test_without_analytics_and_after_the_password_changed(self):
         ctx = make_ctx(cfg=resolved(features={"analytics": False}))
         text = users.summary(ctx, {}, {"username": ADMIN, "password": None, "created": False})
