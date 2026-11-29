@@ -26,8 +26,20 @@ def stack_outputs(argv):
     return Result(0, json.dumps({"Stacks": [{"StackStatus": "CREATE_COMPLETE", "Outputs": outputs, "Tags": tags}]}))
 
 
+NODE_GROUPS = ("acme-cluster-core", "acme-cluster-dynamic", "acme-cluster-system")
+
+
+def describe_nodegroup(argv):
+    name = argv[argv.index("--nodegroup-name") + 1]
+    return ok_json({"nodegroup": {"nodegroupName": name, "status": "ACTIVE",
+                                  "nodegroupArn": f"arn:aws:eks:us-east-1:123456789012:nodegroup/acme-cluster/{name}/x",
+                                  "scalingConfig": {"minSize": 1, "maxSize": 3, "desiredSize": 1}}})
+
+
 def aws_fakes(secret_doc=None, deployed=True):
     answers = {
+        ("aws", "eks", "list-nodegroups"): ok_json({"nodegroups": list(NODE_GROUPS)}),
+        ("aws", "eks", "describe-nodegroup"): describe_nodegroup,
         ("aws", "sts", "get-caller-identity"): ok_json({"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:user/me"}),
         ("aws", "secretsmanager", "get-secret-value"): Result(0, json.dumps(secret_doc or secrets.generate())),
         ("aws", "acm", "describe-certificate"): ok_json({"Certificate": {"Status": "ISSUED", "SubjectAlternativeNames": CERT_NAMES}}),
@@ -265,7 +277,7 @@ class ApplyTests(Base):
                 kinds.append("helm:autoscaler")
         self.assertEqual(kinds[:9], [f"stack:acme-{s}" for s in ("network", "endpoints", "storage", "compute", "links", "cache", "database", "iam", "identity")])
         self.assertLess(kinds.index("helm:autoscaler"), kinds.index("helm:dial"))
-        self.assertIn("DIAL is installed.", say.text)
+        self.assertIn("DIAL is installed: acme", say.text)
         self.assertIn("chat.dial.acme.example", say.text)
         self.assertIn("alb-1.elb.amazonaws.com", say.text)
         self.assertFalse(any("lic-ins" in " ".join(argv) or "dial-license-init" in argv for argv in runner.writes))
@@ -332,7 +344,8 @@ class UpgradeTests(Base):
         self.assertIn(RELEASE["chart"]["version"], say.text)
         self.assertIn("helm rollback dial 3 --namespace dial --kube-context dial-acme", say.text)
         self.assertTrue(any(a[:2] == ["helm", "upgrade"] for a in runner.writes))
-        self.assertFalse(any("cloudformation" in a for a in runner.writes), "upgrade must not touch infrastructure by default")
+        infrastructure = [a for a in runner.writes if "cloudformation" in a and "dial-install:component=sleep-wake" not in a]
+        self.assertFalse(infrastructure, "upgrade must not touch infrastructure by default (only the sleep / wake control is refreshed)")
 
     def rendered_live_values(self, secret_doc, mutate=None):
         """What Helm would report for a release installed from exactly this config and secret."""
@@ -423,7 +436,7 @@ class UpgradeTests(Base):
             self.assertIn("--with-infra", raised.exception.hint)
             self.assertEqual([w for w in runner.writes if w[0] == "helm"], [])
             _, _, runner = self.run_upgrade("naya-helm-deployment-2026.8.1-old", with_infra=True)
-            stacks = [w for w in runner.writes if w[:3] == ["aws", "cloudformation", "deploy"]]
+            stacks = [w for w in runner.writes if w[:3] == ["aws", "cloudformation", "deploy"] and "dial-install:component=sleep-wake" not in w]
             self.assertTrue(all(f"dial-install:infra-revision={RELEASE['infra_revision']}" in w for w in stacks))
         finally:
             me.INFRA_REVISION["value"] = RELEASE["infra_revision"]
@@ -533,35 +546,6 @@ class LocalChartTests(Base):
         self.assertIn('ctx.cache.get("local_chart")', body)
 
 
-class FirstUserMessageTests(Base):
-    """Nobody can sign in until the first Cognito user exists; the installer says so at the end of the installation."""
-
-    def test_the_end_of_apply_tells_how_to_create_the_first_user(self):
-        from helpers import make_ctx
-        ctx = make_ctx()
-        say = Capture()
-        workflow._print_first_user(ctx, say)
-        text = say.text
-        self.assertIn("create the first user", text)
-        self.assertIn(FAKE_OUTPUTS["identity"]["UserPoolId"], text)
-        self.assertIn("group", text)
-        self.assertIn("admin-add-user-to-group", text)
-
-    def test_with_an_identity_provider_it_names_the_admin_group_instead(self):
-        from helpers import make_ctx
-        cfg = resolved()
-        cfg["identity"] = {**cfg["identity"], "provider": "cognito-saml"}
-        say = Capture()
-        workflow._print_first_user(make_ctx(cfg=cfg), say)
-        self.assertIn("identity provider", say.text)
-        self.assertNotIn("admin-create-user", say.text)
-
-    def test_only_a_first_installation_prints_it(self):
-        text = Path(workflow.__file__).read_text(encoding="utf-8")
-        body = text[text.index("def _verify_and_report"):text.index("def _print_first_user")]
-        self.assertIn("if first_install:", body)
-        install = text[text.index("def _install_platform"):text.index("def _verify_and_report")]
-        self.assertIn("first_install=True", install)
 
 
 class LicenseReportTests(Base):

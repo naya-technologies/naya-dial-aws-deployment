@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, adapters, addons, checks, desktop, licenses, cilium as cilium_mod, config, deploy, infra, mirror, modules as modules_mod, releases, uninstall as uninstall_mod
+from . import __version__, adapters, addons, checks, desktop, power, users, licenses, cilium as cilium_mod, config, deploy, infra, mirror, modules as modules_mod, releases, uninstall as uninstall_mod
 from .bootstrap import Bootstrap
 from .cloud import Cloud
 from .context import Context
@@ -91,6 +91,7 @@ def collect_findings(ctx: Context, modules: list[Module], *, with_chart: bool = 
     findings += checks.secret_findings(ctx)
     findings += checks.certificate_findings(ctx)
     findings += checks.license_findings(ctx)
+    findings += power.findings(ctx)
     chart = checks.chart_findings(ctx) if with_chart else []
     findings += chart
     for module in modules:
@@ -222,6 +223,7 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
         say("Cancelled. Nothing was changed.")
         return 0
 
+    power.require_awake(ctx)                        # an installation put to sleep has no nodes: wake it first
     say("\n[1/2] Infrastructure")
     infra.deploy(ctx, modules, say)
 
@@ -264,12 +266,11 @@ def _verify_and_report(ctx: Context, say: Say, *, first_install: bool = False) -
             f"Check them with: kubectl --context {ctx.cloud.kube_context} -n "
             f"{ctx.release['helm_release']['namespace']} get pods\nThen run `./dial-install status`.",
         )
-    say("\nDIAL is installed.")
-    _print_dns(ctx, say)
-    if first_install:
-        say("\nActivate the tiers you need in DIAL Admin → License Management before onboarding users or API keys.")
-        _print_first_user(ctx, say)
+    account = users.prepare(ctx, say)                # the groups of the permission levels and the first administrator
+    power.deploy(ctx, say)
     _deliver_desktop_file(ctx, say)
+    if not ctx.cloud.runner.dry_run:
+        say(users.summary(ctx, deploy.ingress_hostnames(ctx), account, first_install))
 
 
 def _managed_chat_id(ctx: Context) -> str:
@@ -284,27 +285,6 @@ def _deliver_desktop_file(ctx: Context, say: Say) -> None:
     """With features.desktop_app: write, check and print <name>.dialx.json (see desktop.py)."""
     if ctx.cfg["features"]["desktop_app"]:
         desktop.deliver(ctx, say, ctx.cache["output_dir"], _managed_chat_id(ctx))
-
-
-def _print_first_user(ctx: Context, say: Say) -> None:
-    """Nobody can sign in until the first user exists; the installer does not create users."""
-    if ctx.cloud.runner.dry_run:
-        return
-    if ctx.cfg["identity"]["provider"] != "cognito":
-        say("\nSigning in: users sign in through your identity provider. Map its administrator group to the group name `admin`.")
-        return
-    pool = ctx.outputs["identity"]["UserPoolId"]
-    region = ctx.region
-    say(f"""
-IMPORTANT - create the first user. Nobody can sign in until you do (DIAL does not create users for you):
-  1. AWS console > Amazon Cognito > User pools > the pool "{pool}" > Users > Create user.
-     Use an e-mail address as the user name; Cognito e-mails a temporary password.
-  2. Groups > Create group named "admin", then add the user to it. Members of "admin" are the DIAL administrators.
-Or from CloudShell:
-  aws cognito-idp admin-create-user --user-pool-id {pool} --region {region} --username <email> \\
-      --user-attributes Name=email,Value=<email> Name=email_verified,Value=true
-  aws cognito-idp create-group --user-pool-id {pool} --region {region} --group-name admin
-  aws cognito-idp admin-add-user-to-group --user-pool-id {pool} --region {region} --username <email> --group-name admin""")
 
 
 def _print_dns(ctx: Context, say: Say) -> None:
@@ -349,6 +329,7 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
         infra.load_outputs(ctx, modules)
 
     ctx.cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", ctx.cloud.kube_context, write=True)
+    power.require_awake(ctx)
     current = deploy.installed(ctx)
     if current is None and not runner.dry_run:
         raise InstallerError("DIAL is not installed in this cluster yet.", "Run `./dial-install apply` first.")
@@ -456,6 +437,7 @@ def _addon_context(options: Options, runner: Runner, say: Say) -> Context | None
         return None
     infra.load_outputs(ctx, modules)
     ctx.cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", ctx.cloud.kube_context, write=True)
+    power.require_awake(ctx)
     return ctx
 
 
@@ -481,7 +463,7 @@ def cmd_addons_list(options: Options, runner: Runner, say: Say) -> int:
 def cmd_addons_install(options: Options, runner: Runner, say: Say, ask: Callable[[str], str] = input) -> int:
     entry = addons.entry_for(options.addon)
     requested, settings = addons.split_settings(options.addon_settings)
-    addons.resolve_options(entry, None, settings)         # a wrong flag fails before anything is touched
+    addons.check_given(entry, settings)                   # a wrong flag fails before anything is touched
     ctx = _addon_context(options, runner, say)
     if ctx is None:
         return 1
@@ -491,25 +473,27 @@ def cmd_addons_install(options: Options, runner: Runner, say: Say, ask: Callable
         say("Cancelled. Nothing was changed.")
         return 0
     addons.install(ctx, options.addon, say, options.addon_settings)
+    power.refresh_if_installed(ctx, say)              # the sleep / wake configuration must know the add-on's nodes and workloads
     return 0
 
 
 def cmd_addons_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str], str] = input) -> int:
     entry = addons.entry_for(options.addon)
     requested, settings = addons.split_settings(options.addon_settings)
-    addons.resolve_options(entry, None, settings)
+    addons.check_given(entry, settings)
     ctx = _addon_context(options, runner, say)
     if ctx is None:
         return 1
     entry = addons.pin(ctx, entry, requested)
     state = addons.installed(ctx).get(options.addon)
-    if addons.is_current(entry, state, settings):
-        say(f"{entry['display_name']} is already at {entry['version']}. Nothing to do.")
+    if addons.is_current(entry, state, settings, ctx.region):
+        addons.upgrade(ctx, options.addon, say, options.addon_settings)      # nothing to change; an add-on with checks is checked again
         return 0
     if not _confirm(options, say, f"Upgrade {entry['display_name']} {state['version'] if state else '?'} -> {entry['version']}?", ask):
         say("Cancelled. Nothing was changed.")
         return 0
-    addons.upgrade(ctx, options.addon, say, options.addon_settings)
+    if addons.upgrade(ctx, options.addon, say, options.addon_settings):
+        power.refresh_if_installed(ctx, say)
     return 0
 
 
@@ -526,8 +510,23 @@ def cmd_addons_remove(options: Options, runner: Runner, say: Say, ask: Callable[
             say("Cancelled. Nothing was changed.")
             return 0
     left = addons.remove(ctx, options.addon, say, keep_images=options.keep_images)
+    power.refresh_if_installed(ctx, say)
     if left:
         say("\nSome things are still there; run the command again: " + "; ".join(left))
         return 1
     say(f"\n{entry['display_name']} is removed. Nothing of it is left." if not runner.dry_run else "\nDry run: nothing was changed.")
+    return 0
+
+
+# ---- sleep / wake ----------------------------------------------------------------------------------------------------------
+def cmd_power(options: Options, runner: Runner, say: Say, action: str, ask: Callable[[str], str] = input) -> int:
+    """Start the state machine <name>-sleep or <name>-wake and wait until it has finished."""
+    ctx, modules = build_context(options, runner)
+    infra.load_outputs(ctx, modules)
+    question = ("Put the installation to sleep? Its nodes and database stop and DIAL is unavailable until `./dial-install wake`."
+                if action == "sleep" else "Wake the installation up?")
+    if not _confirm(options, say, question, ask):
+        say("Cancelled. Nothing was changed.")
+        return 0
+    power.run(ctx, action, say)
     return 0

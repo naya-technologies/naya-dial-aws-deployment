@@ -46,6 +46,20 @@ Add-ons (`./dial-install add-ons`, see [ADDONS.md](ADDONS.md)) come from Naya's 
 - an add-on that has its own nodes (AI RAG) creates a CloudFormation stack with a node group: `cloudformation:*` on that stack, `eks:*Nodegroup*`, and EC2 quota
   for its instance type (for the default, 4 vCPU of On-Demand standard instances).
 
+For the Bedrock Guardrail interceptor (`bedrock-guardrail`): a published Amazon Bedrock guardrail in your account, `bedrock:GetGuardrail` for you
+(the installer checks it), and permission to create an IAM role through CloudFormation (`iam:CreateRole`, `iam:PutRolePolicy`, `iam:DeleteRole`,
+`iam:DeleteRolePolicy`, `iam:GetRole`).
+
+## Users and groups
+
+The installer creates the Cognito groups and the first administrator: `cognito-idp:CreateGroup`, `ListGroups`, `ListUsersInGroup`,
+`AdminGetUser`, `AdminCreateUser`, `AdminAddUserToGroup` (covered by `AdministratorAccess`).
+
+## Sleep / wake
+
+Created with every installation: your user needs to create Lambda functions, Step Functions state machines, a DynamoDB table, S3 buckets,
+EventBridge Scheduler schedules, SQS queues, IAM roles and an EKS access entry through CloudFormation (`AdministratorAccess` while you install covers it).
+
 ## Database sign-in with the IAM role (optional)
 
 With `database.auth: iam`, the installer creates the PostgreSQL role for DIAL

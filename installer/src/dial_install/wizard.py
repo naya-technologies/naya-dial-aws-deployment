@@ -108,8 +108,14 @@ class Wizard:
             features["desktop_app"] = True
         if features:
             answers["features"] = features
+        answers["power"] = self._power()
         if not self.yes_no("Copy the product images into your own private ECR (recommended)?", True):
             answers["registry"] = {"provider": "public"}
+
+        if not self.yes_no("Keep the default names of the DIAL groups (user, developer, admin)?", True):
+            answers["groups"] = {level: self.text(f"Name of the {level} group", level, r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}",
+                                                  "Letters, digits and _ . @ - only.")
+                                 for level in ("user", "developer", "admin")}
 
         secret_arn = self.optional("ARN of the Secrets Manager secret, if you already created it")
         answers["secrets"] = {"arn": secret_arn or _PLACEHOLDER_ARN}
@@ -155,6 +161,20 @@ class Wizard:
         if cidrs != ["0.0.0.0/0"]:
             network["allowed_cidrs"] = cidrs
         return network
+
+    def _power(self) -> dict:
+        """The sleep / wake state machines are always created; the schedule is optional."""
+        if not self.yes_no("Put the environment to sleep and wake it up automatically on a schedule (saves cost)?", False):
+            return {}
+        clock, hint = r"([01][0-9]|2[0-3]):[0-5][0-9]", "Use HH:MM, for example 19:30."
+        return {"schedule": {
+            "sleep": self.text("Time to go to sleep", "19:30", clock, hint),
+            "wake": self.text("Time to wake up", "08:40", clock, hint),
+            "days": self.text("On which days (cron style)", "SUN-THU",
+                              r"(SUN|MON|TUE|WED|THU|FRI|SAT)(-(SUN|MON|TUE|WED|THU|FRI|SAT))?(,(SUN|MON|TUE|WED|THU|FRI|SAT)(-(SUN|MON|TUE|WED|THU|FRI|SAT))?)*",
+                              "For example SUN-THU, MON-FRI or MON,WED,FRI."),
+            "timezone": self.text("Time zone", "Asia/Jerusalem", r"[A-Za-z_]+(/[A-Za-z0-9_+-]+)*", "For example Asia/Jerusalem or UTC."),
+        }}
 
     def _identity(self) -> dict:
         kind = self.choice("How do users sign in?", ["Amazon Cognito users", "SAML (your identity provider, through Cognito)"])
@@ -219,17 +239,21 @@ def render_config(answers: dict) -> str:
         lines.append(f"  allowed_cidrs: [{', '.join(network['allowed_cidrs'])}]")
 
     identity = answers["identity"]
+    group_names = answers.get("groups")
+    if identity or group_names:
+        lines += ["", "identity:"]
     if identity:
         saml = identity["saml"]
         lines += [
-            "",
-            "identity:",
             "  provider: cognito-saml",
             "  saml:",
             f"    provider_name: {saml['provider_name']}",
             f"    metadata_url: {saml['metadata_url']}",
             f"    idp_signout: {str(saml['idp_signout']).lower()}",
         ]
+    if group_names:
+        lines += ["  groups:                         # Cognito groups of the permission levels; users inherit their permissions"]
+        lines += [f"    {level}: {_yaml_scalar(name)}" for level, name in group_names.items()]
     if answers.get("database"):
         lines += ["", "database:", f"  auth: {answers['database']['auth']}              # password | iam"]
     if answers.get("features"):
@@ -239,6 +263,14 @@ def render_config(answers: dict) -> str:
             lines.append("  analytics: false")
         if features.get("desktop_app"):
             lines.append("  desktop_app: true               # the DIAL Desktop application can sign in (Cognito app client nayadial://)")
+    schedule = (answers.get("power") or {}).get("schedule")
+    if schedule:
+        lines += ["", "power:                            # sleep / wake: the state machines <name>-sleep and <name>-wake always exist",
+                  "  schedule:",
+                  f"    sleep: \"{schedule['sleep']}\"",
+                  f"    wake: \"{schedule['wake']}\"",
+                  f"    days: {schedule['days']}",
+                  f"    timezone: {schedule['timezone']}"]
     if answers.get("registry"):
         lines += ["", "registry:", "  provider: public                # pull images directly from the AWS Marketplace registry"]
     lines += [
