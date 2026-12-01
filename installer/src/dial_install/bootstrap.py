@@ -35,13 +35,19 @@ class Bootstrap:
         self.images = mirror.addons(values_pkg.effective(self.ctx, deploy.chart_defaults(self.ctx)))
         # The creator of the cluster is admin automatically. Whoever runs a later `apply` may be someone else
         # (another user, or an IAM Identity Center session in CloudShell), so that identity is granted too.
-        caller = None if self.cloud.runner.dry_run else self.ctx.caller_principal()
-        self.grant_access(list(dict.fromkeys([*self.ctx.cfg["kubernetes"]["admin_arns"], *([caller] if caller else [])])))
+        from . import handoff
+        if handoff.reaches(self.ctx, handoff.OUTSIDE):  # IAM (to name the caller) has no VPC endpoint; the outside part granted it
+            self.grant_caller()
         self.connect()
         self.pin_coredns()
         self.cluster_autoscaler()
         self.cluster_base()
         self.knative_with_istio()
+
+    def grant_caller(self) -> None:
+        """Cluster admin for the configured admins and for whoever runs the installer (also used by the outside part)."""
+        caller = None if self.cloud.runner.dry_run else self.ctx.caller_principal()
+        self.grant_access(list(dict.fromkeys([*self.ctx.cfg["kubernetes"]["admin_arns"], *([caller] if caller else [])])))
 
     # ---- steps ------------------------------------------------------------
     def connect(self) -> None:
@@ -77,6 +83,9 @@ class Bootstrap:
                            "--timeout=180s", check=False)
 
     def cluster_autoscaler(self) -> None:
+        if not self.ctx.outputs.get("compute", {}).get("ClusterAutoscalerRoleArn", "x"):
+            self.say("  Cluster Autoscaler: not used (the node groups of this cluster keep their sizes)")
+            return
         addon = self.ctx.release["addons"]["cluster_autoscaler"]
         kube_version = self.ctx.cfg["kubernetes"]["version"]
         host, repository, tag = mirror.split_ref(self.images["clusterAutoscaler"])

@@ -383,8 +383,11 @@
           "description": "PostgreSQL role used with auth `iam`."
         },
         "core_bootstrap": {
-          "enum": ["legacy", "jdbc"],
-          "description": "Override the chart’s Core database bootstrap method. jdbc uses Flyway from a compatible Core image."
+          "enum": [
+            "legacy",
+            "jdbc"
+          ],
+          "description": "Override the chart\u2019s Core database bootstrap method. jdbc uses Flyway from a compatible Core image."
         },
         "bootstrap_image": {
           "type": "string",
@@ -553,6 +556,23 @@
           ],
           "default": "auto",
           "description": "Where the sleep / wake worker runs. auto (default): in the VPC when it can reach AWS from there (NAT, or VPC endpoints), otherwise outside it. vpc: in the private subnets. public: outside the VPC (needs kubernetes.public_endpoint: true; cannot check an internal load balancer)."
+        }
+      }
+    },
+    "adopt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stack",
+        "cluster_name"
+      ],
+      "description": "Written by `dial-install adopt`: this installation was made by the earlier installer; its stacks are used as they are.",
+      "properties": {
+        "stack": {
+          "type": "string"
+        },
+        "cluster_name": {
+          "type": "string"
         }
       }
     }

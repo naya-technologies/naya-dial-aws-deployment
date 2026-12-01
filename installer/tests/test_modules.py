@@ -147,7 +147,7 @@ class StackContractTests(Base):
                 self.assertNotRegex(name, r"(?i)secret$|password", f"{module.label}:{name}")
 
     def test_database_template_reads_password_from_customer_secret(self):
-        module = next(m for m in modules.discover() if m.slot == "database")
+        module = next(m for m in modules.discover() if m.slot == "database" and m.stack_file)
         text = module.stack_file.read_text()
         self.assertIn("{{resolve:secretsmanager:${DBSecretArn}:SecretString:db_master_password}}", text)
         self.assertNotIn("DBMasterPassword", text)

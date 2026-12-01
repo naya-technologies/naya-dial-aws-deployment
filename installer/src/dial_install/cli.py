@@ -116,6 +116,13 @@ def _parser() -> argparse.ArgumentParser:
         power_cmd.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
         power_cmd.add_argument("--dry-run", action="store_true", help="print the commands instead of running them")
 
+    take = sub.add_parser("adopt", help="take over an installation made by the earlier installer (writes dial.yaml; rebuilds nothing)")
+    take.add_argument("-c", "--config", default="dial.yaml", help="config file to write (default: dial.yaml)")
+    take.add_argument("--profile", help="AWS CLI profile to use (default: the CLI's default credentials)")
+    take.add_argument("--stack", help="top stack of the installation (default: found by itself)")
+    take.add_argument("--region", help="region of the installation (default: CloudShell's region)")
+    take.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+
     sub.add_parser("releases", help="list the DIAL releases included in this package")
     verify = sub.add_parser("verify-release", help="check that every image of a release exists in the Marketplace registry")
     common(verify)
@@ -174,6 +181,9 @@ def _dispatch(args: argparse.Namespace) -> int:
         print(f"\nDone. `dial-install` finds these automatically (they live in {tools.BIN_DIR}).")
         return 0
 
+    if args.command == "adopt":
+        options = workflow.Options(config_path=Path(args.config), profile=args.profile, assume_yes=args.yes)
+        return workflow.cmd_adopt(options, Runner(), print, stack=args.stack, region=args.region)
     if args.command not in ("add-ons",) or getattr(args, "addon_action", "") != "list":
         _restore_config_if_missing(args)
     options = workflow.Options(

@@ -1,0 +1,5 @@
+slot: database
+providers: [adopted]
+description: The database of an installation made by the earlier installer (its DatabaseStack), used as it is.
+requires: [network, compute]
+provides: [DBEndpoint, DBPort, DBName, ClusterResourceId]

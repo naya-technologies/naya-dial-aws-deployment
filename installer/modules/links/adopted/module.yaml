@@ -1,0 +1,5 @@
+slot: links
+providers: [adopted]
+description: Security group rules of an installation made by the earlier installer; they exist already, nothing is added.
+requires: [network, compute]
+provides: []

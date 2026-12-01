@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, adapters, addons, checks, desktop, handoff, power, users, licenses, cilium as cilium_mod, config, deploy, infra, mirror, modules as modules_mod, releases, uninstall as uninstall_mod
+from . import __version__, adapters, addons, adopt, checks, desktop, handoff, power, users, licenses, cilium as cilium_mod, config, deploy, infra, mirror, modules as modules_mod, releases, uninstall as uninstall_mod
 from .bootstrap import Bootstrap
 from .cloud import Cloud
 from .context import Context
@@ -122,6 +123,10 @@ def cmd_check(options: Options, runner: Runner, say: Say) -> int:
 def cmd_uninstall(options: Options, runner: Runner, say: Say, ask: Callable[[str], str] = input) -> int:
     """Remove everything this installation created. Asks for the installation name unless --yes."""
     ctx, _ = build_context(options, runner)
+    if ctx.cfg.get("adopt"):
+        raise InstallerError("This installation was made by the earlier installer and adopted; `uninstall` does not remove it.",
+                             "Its stacks belong to that installer. Delete them in CloudFormation (top stack "
+                             f"{ctx.cfg['adopt']['stack']}) if you really want to remove it.")
     identity = checks.identity_finding(ctx)
     if any(f.level == FAIL for f in identity):
         for finding in identity:
@@ -247,9 +252,11 @@ def _cluster_ready(ctx: Context, modules: list[Module]) -> None:
 
 
 def _keep_for_the_vpc(ctx: Context, options: Options, say: Say) -> None:
-    """When the cluster API is private, prepare what a CloudShell inside the VPC needs (it may have no internet)."""
+    """When the cluster API is private, prepare what a CloudShell inside the VPC needs (it may have no internet), and give the
+    person running this access to the cluster (IAM, which names them, cannot be reached from inside the VPC)."""
     handoff.save_config(ctx, options.config_path)
     if not handoff.reaches(ctx, handoff.CLUSTER):
+        Bootstrap(ctx, say).grant_caller()
         handoff.save_chart(ctx, say)
         handoff.save_package(ctx, options.config_path)
 
@@ -635,3 +642,84 @@ def cmd_power(options: Options, runner: Runner, say: Say, action: str, ask: Call
         return 0
     power.run(ctx, action, say)
     return 0
+
+
+# ---- adopt -------------------------------------------------------------------------------------------------------------------
+def cmd_adopt(options: Options, runner: Runner, say: Say, *, stack: str | None = None, region: str | None = None,
+              ask: Callable[[str], str] = input) -> int:
+    """Take over an installation made by the earlier installer: write dial.yaml and the secret from what exists."""
+    import os
+    path = options.config_path
+    if path.is_file():
+        raise InstallerError(f"{path} exists already: this folder belongs to an installation.", "Run adopt in an empty folder.")
+    region = region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+    if not region:
+        raise InstallerError("Which region? CloudShell sets it by itself; elsewhere add --region <region>.")
+    if not stack:
+        found = adopt.installations(Cloud(runner, region, options.profile, kube_context=""))
+        if not found:
+            raise InstallerError(f"No installation of the earlier installer was found in {region}.",
+                                 "If you know its top stack, name it: ./dial-install adopt --stack <name>")
+        stack = found[0] if len(found) == 1 else ask(f"Installations found: {', '.join(found)}. Which one? ").strip()
+        if stack not in found:
+            say("Cancelled. Nothing was changed.")
+            return 0
+    release = releases.offline_latest()
+    cfg = {"name": stack, "aws": {"region": region}, "tags": {}, "kubernetes": {"admin_arns": []},
+           "adopt": {"stack": stack, "cluster_name": ""}}
+    ctx = Context(cfg=cfg, release=release, cloud=Cloud(runner, region, options.profile, kube_context=f"dial-{stack}"))
+    progress = handoff.Progress(ctx, "adopt", ["adopt", "--stack", stack, "--region", region])
+    facts = progress.facts
+
+    def use_record(record: dict) -> None:
+        cfg["adopt"]["cluster_name"] = record["cluster_name"]
+        ctx.outputs.update(record["slots"])
+
+    def discover():
+        say(f"Reading the installation {stack} made by the earlier installer (nothing is changed) ...")
+        record = adopt.discover(ctx.cloud, stack)
+        use_record(record)
+        adopt.save_record(ctx, record)
+        say(f"  cluster {record['cluster_name']}, network {record['slots']['network']['VPCId']}, "
+            f"database {record['slots']['database']['DBEndpoint'].split('.')[0]}, user pool {record['slots']['identity']['UserPoolId']}")
+        Bootstrap(ctx, say).grant_caller()          # so that whoever runs this may read the cluster (also from the VPC)
+        if not handoff.reaches(ctx, handoff.CLUSTER):
+            handoff.save_chart(ctx, say)
+            handoff.save_package(ctx, path)
+
+    def read():
+        use_record(adopt.record(ctx))
+        if not handoff.reaches(ctx, handoff.OUTSIDE):
+            handoff.use_saved_chart(ctx)
+        helm = ctx.release["helm_release"]
+        listing = json.loads(ctx.cloud.helm("list", "--all-namespaces", "--output", "json").stdout or "[]")
+        dial = next((r for r in listing if r["chart"].startswith("naya-helm-deployment")), None)
+        if not dial:
+            raise InstallerError("DIAL was not found in the cluster (no Helm release of naya-helm-deployment).")
+        if (dial["name"], dial["namespace"]) != (helm["name"], helm["namespace"]):
+            raise InstallerError(f"DIAL is installed as {dial['name']} in {dial['namespace']}; this installer manages {helm['name']} in "
+                                 f"{helm['namespace']}.", "Contact Naya: this installation needs a manual step.")
+        live = json.loads(ctx.cloud.helm("get", "values", dial["name"], "--namespace", dial["namespace"], "--output", "json").stdout or "{}")
+        found = adopt.invert(deploy.chart_defaults(ctx), live)
+        document, generated = adopt.secret_document(found)
+        facts["secret_arn"] = adopt.create_secret(ctx, document, say)
+        facts["settings"] = {key: found[key] for key in adopt.SETTINGS if key in found}
+        facts["generated"] = generated
+        facts["chart"] = dial["chart"]
+        say(f"  DIAL {dial['chart']} read: {len(found)} settings found"
+            + (f"; new values were made for: {', '.join(generated)}" if generated else ""))
+
+    def write():
+        record = adopt.record(ctx)
+        use_record(record)
+        adopt.write_config(ctx, path, adopt.config_text(ctx, record, facts))
+        say(f"""
+{'=' * 78}
+  {stack} is adopted: {path} is written (and kept in AWS). Nothing was rebuilt.
+  Next:
+    ./dial-install check                  # what is ready and what is not
+    ./dial-install upgrade --with-infra   # moves it to this installer's release
+{'=' * 78}""")
+
+    return _run(progress, [("discover", handoff.OUTSIDE, discover), ("read", handoff.CLUSTER, read),
+                           ("write", handoff.OUTSIDE, write)], say)
