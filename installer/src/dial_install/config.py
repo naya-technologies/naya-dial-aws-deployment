@@ -168,6 +168,8 @@ def semantic_errors(cfg: dict) -> list[str]:
     """Rules a JSON schema cannot express. `cfg` must be resolved."""
     problems: list[str] = []
     region = cfg["aws"]["region"]
+    if cfg.get("adopt") and cfg["features"].get("desktop_app"):
+        problems.append("features.desktop_app is not available for an adopted installation (its Cognito pool belongs to the earlier installer)")
     names = list(cfg["identity"].get("groups", {}).values())
     if len(names) != len(set(names)):
         problems.append("identity.groups: the user, developer and admin groups need three different names")

@@ -1,0 +1,5 @@
+slot: cache
+providers: [adopted]
+description: The cache of an installation made by the earlier installer (its CacheStack), used as it is.
+requires: [network, compute]
+provides: [RedisEndpoint, RedisClusterName, RedisUserId, RedisCacheArn, RedisUserArn]

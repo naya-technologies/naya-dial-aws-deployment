@@ -34,6 +34,22 @@ If the release changed the infrastructure templates, `upgrade` stops and tells y
 
 If nothing differs, it says **Already up to date** and does nothing.
 
+### An installation made by the earlier installer
+
+```
+./dial-install adopt                    # in an empty folder, in the installation's region
+./dial-install check
+./dial-install upgrade --with-infra
+```
+
+`adopt` finds the installation (one top stack with nested VPCStack, EKSStack, DatabaseStack...), reads its stacks and DIAL's live
+settings, puts the secrets it finds (the encryption keys above all) into a new Secrets Manager secret `dial/<name>`, and writes `dial.yaml`.
+Its network, cluster, database, cache, sign-in and bucket are used as they are; nothing is rebuilt and the earlier stacks are not changed.
+`upgrade --with-infra` then adds what the earlier installer did not have: this installer's own IAM roles (next to the old ones), the
+Deployment Manager repository, and the Flow Builder sign-in addresses on the existing Cognito app client.
+If the cluster API is private, `adopt` tells you when to continue in a CloudShell inside the VPC, like `apply`.
+`uninstall` does not remove an adopted installation; its stacks belong to the earlier installer.
+
 ### Settings you changed by hand
 
 If someone changed a setting of the platform directly in the cluster (for example `helm upgrade --set ...`), `upgrade` keeps it and lists

@@ -192,7 +192,7 @@ def config_bytes(config: dict) -> bytes:
 # ---- the environment configuration (built from the live installation) ------------------------------------------------------
 def node_group_role(cluster: str, group: str) -> str:
     for role in ("system", "core", "dynamic"):
-        if group == f"{cluster}-{role}":
+        if group == f"{cluster}-{role}" or group.startswith(f"{cluster}-{role}-"):   # adopted clusters: <cluster>-core-private
             return role
     return "addon"
 

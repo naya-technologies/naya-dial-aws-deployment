@@ -118,7 +118,12 @@ def discover() -> list[Module]:
     return [Module(meta.parent) for meta in sorted(MODULES_DIR.glob("*/*/module.yaml"))]
 
 
+ADOPTED_SLOTS = ("network", "compute", "storage", "cache", "database", "identity", "links")
+
+
 def provider_for(cfg: dict, slot: str) -> str:
+    if cfg.get("adopt") and slot in ADOPTED_SLOTS:  # an installation of the earlier installer (dial-install adopt)
+        return "adopted"
     if slot in DERIVED_PROVIDER:
         return DERIVED_PROVIDER[slot](cfg)
     path = PROVIDER_KEY.get(slot)

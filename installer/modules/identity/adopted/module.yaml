@@ -1,0 +1,5 @@
+slot: identity
+providers: [adopted]
+description: The Cognito user pool of an installation made by the earlier installer (its CognitoStack). The sign-in addresses of Flow Builder are added to its app client.
+requires: []
+provides: [UserPoolId, ClientId, CognitoIssuerUrl, CognitoJWKSUrl, CognitoHostedUIUrl, AdminClientId, DesktopClientId]

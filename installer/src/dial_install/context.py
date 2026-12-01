@@ -27,7 +27,7 @@ class Context:
 
     @property
     def cluster_name(self) -> str:
-        return f"{self.name}-cluster"
+        return self.cfg.get("adopt", {}).get("cluster_name") or f"{self.name}-cluster"
 
     def stack_name(self, slot: str) -> str:
         return f"{self.name}-{slot}"

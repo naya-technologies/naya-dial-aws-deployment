@@ -1,0 +1,5 @@
+slot: compute
+providers: [adopted]
+description: The EKS cluster of an installation made by the earlier installer (its EKSStack), used as it is. Its node groups stay as they are; no Cluster Autoscaler is added.
+requires: [network]
+provides: [ClusterName, ClusterArn, ClusterEndpoint, OIDCProviderArn, OIDCProviderUrl, ClusterSecurityGroupId, NodeRoleArn, ClusterAutoscalerRoleArn]

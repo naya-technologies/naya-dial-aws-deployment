@@ -1,0 +1,5 @@
+slot: storage
+providers: [adopted]
+description: The bucket and repositories of an installation made by the earlier installer (its StorageStack). The Deployment Manager repository is added when it is missing.
+requires: []
+provides: [S3BucketName, S3BucketArn, CodeAppRepositoryUri, DeploymentManagerRepositoryArn, DeploymentManagerRepositoryUri]
