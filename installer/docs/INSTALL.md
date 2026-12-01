@@ -150,6 +150,27 @@ If you answered yes to supporting the DIAL Desktop application (`features.deskto
 connection to sign in. After you create the DNS records (step 7) run `./dial-install status` once: it checks the file again against your live
 environment. Details: [CONFIGURATION.md](CONFIGURATION.md#dial-desktop-application).
 
+## A network without internet access (private cluster API)
+
+Nothing changes in what you type. When the cluster can only be reached from inside its VPC, `./dial-install apply` does everything it can
+from your ordinary CloudShell (infrastructure, copying the images), then prints exactly what to do:
+
+```
+  1. AWS console > CloudShell > Actions > Create VPC environment
+       Name / VPC / Subnet / Security group   (the values are printed for you)
+  2. In that new CloudShell, paste:
+       aws s3 cp s3://dial-storage-.../dial-install.tar.gz . && tar xzf dial-install.tar.gz && cd dial-install && ./dial-install apply
+```
+
+That CloudShell needs no internet: everything it needs was put in your installation's S3 bucket. When it is done it tells you to go back
+to the ordinary CloudShell and run `./dial-install apply` once more to finish. `upgrade` and `add-ons` work the same way.
+
+## A new CloudShell
+
+CloudShell may delete your files (a VPC environment always does). Nothing is lost: `dial.yaml` and the progress of a command are kept in
+your installation's S3 bucket. In a new CloudShell, unpack the installer and run the command you want; it finds your installation
+and asks to use it.
+
 ## If something fails
 
 - Read the message: it says what to fix. Then run the same command again.

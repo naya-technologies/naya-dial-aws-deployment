@@ -333,8 +333,8 @@ class DeployTests(Base):
         env = Env()
         ctx = new_ctx(env)
         power.deploy(ctx, lambda _m: None)
-        self.assertEqual(env.events, ["deploy acme-sleep-wake-artifacts", "upload worker.zip", "upload environment-control.asl.json",
-                                      "upload environment.json", "rbac", "deploy acme-sleep-wake"])
+        self.assertEqual(env.events, ["deploy acme-sleep-wake-artifacts", "rbac", "upload worker.zip", "upload environment-control.asl.json",
+                                      "upload environment.json", "deploy acme-sleep-wake"])
         self.assertIn("CAPABILITY_IAM", env.last_deploy)
         params = {p["ParameterKey"]: p["ParameterValue"] for p in env.stacks["acme-sleep-wake"]["Parameters"]}
         config = env.uploads[params["ConfigObjectKey"]]

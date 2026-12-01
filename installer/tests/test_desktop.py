@@ -267,8 +267,16 @@ class ConnectionFileTests(Base):
         self.assertIn("cognito-authorize", error.message)
         self.assertIn("managed-login style", error.hint)
 
-    def test_a_server_that_does_not_answer_fails(self):
+    def test_a_server_behind_an_internet_facing_load_balancer_that_does_not_answer_fails(self):
+        self.ctx = ctx_with(True)
+        self.ctx.cfg["network"]["exposure"] = "public"
         self.assertIn("servers-answer", self.failure(Site(refuse={"core.dial.acme.example"})).message)
+
+    def test_an_internal_load_balancer_waits_instead_of_failing_outside_the_vpc(self):
+        path = self.deliver(Site(refuse={"core.dial.acme.example", "chat.dial.acme.example"}))
+        self.assertTrue(path.exists())
+        self.assertIn("[WAIT] servers-answer", self.text)
+        self.assertIn("internal load balancer", self.text)
 
     def test_missing_dns_records_wait_instead_of_failing_and_say_how_to_check_again(self):
         site = Site(missing_dns={"chat.dial.acme.example", "core.dial.acme.example", "admin.dial.acme.example", "flows.dial.acme.example"})

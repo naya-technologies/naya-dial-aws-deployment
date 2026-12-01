@@ -34,6 +34,11 @@ If the release changed the infrastructure templates, `upgrade` stops and tells y
 
 If nothing differs, it says **Already up to date** and does nothing.
 
+### Settings you changed by hand
+
+If someone changed a setting of the platform directly in the cluster (for example `helm upgrade --set ...`), `upgrade` keeps it and lists
+it, as long as the new release still has that setting. The settings the installer manages itself always come from `dial.yaml` and the release.
+
 ### Add-ons
 
 Add-ons are upgraded on their own, never by `upgrade`: `./dial-install add-ons upgrade <id>` (see [ADDONS.md](ADDONS.md)). Upgrading the platform keeps every

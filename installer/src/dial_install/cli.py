@@ -145,6 +145,18 @@ def main(argv: list[str] | None = None) -> int:
         return 130
 
 
+def _restore_config_if_missing(args: argparse.Namespace) -> None:
+    """A new or wiped CloudShell: bring back dial.yaml from AWS (it is kept there after every apply and upgrade)."""
+    from . import handoff
+    path = Path(args.config)
+    if path.is_file():
+        return
+    if not handoff.restore_config(path, Runner(), getattr(args, "profile", None), input, print):
+        raise InstallerError(f"{path} was not found here, and no installation was found in AWS for this account and region.",
+                             "For a new installation run `./dial-install init`. Otherwise run the command in the folder that "
+                             "holds dial.yaml, or set AWS_REGION to the installation's region.")
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "init":
         answers = wizard.Wizard().run()
@@ -162,6 +174,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         print(f"\nDone. `dial-install` finds these automatically (they live in {tools.BIN_DIR}).")
         return 0
 
+    if args.command not in ("add-ons",) or getattr(args, "addon_action", "") != "list":
+        _restore_config_if_missing(args)
     options = workflow.Options(
         config_path=Path(args.config),
         profile=args.profile,

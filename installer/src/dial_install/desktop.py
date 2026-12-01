@@ -127,6 +127,7 @@ def verify(ctx: Context, doc: dict, text: str, get: Fetch | None = None) -> list
                         "the file contains a secret, token or key" if leaked or suspicious else "no secret, token or key in the file"))
 
     answers, pending = [], []
+    internal = ctx.cfg["network"]["exposure"] == "internal"      # from outside the VPC an internal load balancer cannot answer
     for key, url in urls.items():
         try:
             status, _ = get(url)
@@ -134,6 +135,9 @@ def verify(ctx: Context, doc: dict, text: str, get: Fetch | None = None) -> list
         except NotResolvable as error:
             pending.append(f"{error} has no DNS record yet")
         except Unreachable as error:
+            if internal:
+                pending.append(f"{url} is behind an internal load balancer (not reachable from here)")
+                continue
             checks.append(Check("servers-answer", "fail", f"{url} does not answer: {error}"))
             break
     else:
@@ -155,7 +159,10 @@ def verify(ctx: Context, doc: dict, text: str, get: Fetch | None = None) -> list
     except NotResolvable as error:
         checks.append(Check("chat-config-has-client", "pending", f"{error} has no DNS record yet"))
     except Unreachable as error:
-        checks.append(Check("chat-config-has-client", "fail", f"the chat does not answer: {error}"))
+        if internal:
+            checks.append(Check("chat-config-has-client", "pending", "the chat is behind an internal load balancer (not reachable from here)"))
+        else:
+            checks.append(Check("chat-config-has-client", "fail", f"the chat does not answer: {error}"))
 
     query = urllib.parse.urlencode({"client_id": client, "response_type": "code", "scope": "openid email profile", "redirect_uri": REDIRECT_URI})
     try:
