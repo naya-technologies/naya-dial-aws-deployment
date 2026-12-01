@@ -196,23 +196,33 @@ class Bootstrap:
 
     # ---- Knative private DNS ---------------------------------------------
     def knative_private_dns(self) -> None:
-        """Route53 private zone so application routes resolve inside the VPC only."""
+        """Route53 private zone so application routes resolve inside the VPC only (both parts, in one place)."""
+        hostname = self.knative_domain()
+        self.knative_dns_record(hostname)
+
+    def knative_domain(self) -> str | None:
+        """The cluster part: Knative's domain, and the Istio load balancer the DNS record points at."""
+        if self.cloud.runner.dry_run:
+            return None
+        hostname = self._wait_for_ingress_hostname()
+        self._merge_patch(KNATIVE_NAMESPACE, "configmap/config-domain", {"data": {f"knative.{self.ctx.name}.internal": ""}})
+        return hostname
+
+    def knative_dns_record(self, hostname: str | None) -> None:
+        """The outside part: the Route 53 private zone and its record (Route 53 has no VPC endpoint)."""
         ctx = self.ctx
         domain = f"knative.{ctx.name}.internal"
         zone_name = f"{self.namespace}.{domain}"
         vpc_id = ctx.outputs["network"]["VPCId"]
         self.say(f"  Configuring private DNS zone {zone_name}")
-        if self.cloud.runner.dry_run:
+        if self.cloud.runner.dry_run or not hostname:
             self.cloud.aws("route53", "create-hosted-zone", "--name", zone_name, write=True)
             return
-
-        hostname = self._wait_for_ingress_hostname()
         zone_id = self._find_private_zone(zone_name, vpc_id) or self._create_private_zone(zone_name, vpc_id)
         batch = json.dumps({"Changes": [{"Action": "UPSERT", "ResourceRecordSet": {
             "Name": f"*.{zone_name}", "Type": "CNAME", "TTL": 30, "ResourceRecords": [{"Value": hostname}]}}]})
         self.cloud.aws("route53", "change-resource-record-sets", "--hosted-zone-id", zone_id,
                        "--change-batch", batch, write=True)
-        self._merge_patch(KNATIVE_NAMESPACE, "configmap/config-domain", {"data": {domain: ""}})
 
     def _wait_for_ingress_hostname(self, timeout: int = 600) -> str:
         deadline = time.monotonic() + timeout

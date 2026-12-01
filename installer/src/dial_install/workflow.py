@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, adapters, addons, checks, desktop, power, users, licenses, cilium as cilium_mod, config, deploy, infra, mirror, modules as modules_mod, releases, uninstall as uninstall_mod
+from . import __version__, adapters, addons, checks, desktop, handoff, power, users, licenses, cilium as cilium_mod, config, deploy, infra, mirror, modules as modules_mod, releases, uninstall as uninstall_mod
 from .bootstrap import Bootstrap
 from .cloud import Cloud
 from .context import Context
@@ -211,35 +211,125 @@ def _confirm(options: Options, say: Say, question: str, ask: Callable[[str], str
     return ask(f"{question} [y/N]: ").strip().lower() in ("y", "yes")
 
 
-def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], str] = input) -> int:
-    ctx, modules = build_context(options, runner)
-    findings = collect_findings(ctx, modules)
-    for finding in findings:
-        say(render(finding))
-    if blocking(findings):
-        say("\nFix the problems above first, then run `./dial-install apply` again.")
-        return 1
-    if not _confirm(options, say, "\nCreate or update the resources listed by `plan`?", ask):
-        say("Cancelled. Nothing was changed.")
-        return 0
+class _Stop(Exception):
+    """Ends a command early with an exit code (a refused check, a cancelled question); nothing is marked done."""
 
-    power.require_awake(ctx)                        # an installation put to sleep has no nodes: wake it first
-    say("\n[1/2] Infrastructure")
-    infra.deploy(ctx, modules, say)
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
 
-    say("\n[2/2] Platform")
-    _install_platform(ctx, say)
+
+def _outputs(ctx: Context, modules: list[Module]) -> None:
+    """Stack outputs: from CloudFormation, or, inside a closed VPC, from what the outside part saved."""
+    if ctx.outputs:
+        return
+    if handoff.reaches(ctx, handoff.OUTSIDE):
+        infra.load_outputs(ctx, modules)
+        return
+    saved = handoff.outputs_from_state(ctx)
+    if not saved:
+        raise InstallerError("This CloudShell cannot reach CloudFormation, and nothing was prepared for it yet.",
+                             "Start in an ordinary CloudShell (not a VPC one) with the same command.")
+    ctx.outputs.update(saved)
+
+
+def _cluster_ready(ctx: Context, modules: list[Module]) -> None:
+    """Before cluster work: outputs, a kubeconfig, and in a closed VPC the chart the outside part kept."""
+    _outputs(ctx, modules)
+    if ctx.secret is None:                          # a new run (the other place) has not read the secret yet
+        from . import secrets as secrets_mod
+        ctx.secret = secrets_mod.fetch(ctx.cloud, ctx.secret_arn)
+    if not ctx.cloud.runner.dry_run:
+        ctx.cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", ctx.cloud.kube_context, write=True)
+    if not handoff.reaches(ctx, handoff.OUTSIDE) and not handoff.use_saved_chart(ctx):
+        raise InstallerError("The platform chart was not prepared for this CloudShell.",
+                             "Run the same command in an ordinary CloudShell first; it prepares everything for this one.")
+
+
+def _keep_for_the_vpc(ctx: Context, options: Options, say: Say) -> None:
+    """When the cluster API is private, prepare what a CloudShell inside the VPC needs (it may have no internet)."""
+    handoff.save_config(ctx, options.config_path)
+    if not handoff.reaches(ctx, handoff.CLUSTER):
+        handoff.save_chart(ctx, say)
+        handoff.save_package(ctx, options.config_path)
+
+
+def _run(progress: handoff.Progress, steps: list, say: Say) -> int:
+    try:
+        progress.run(steps, say)
+    except _Stop as stop:
+        return stop.code
     return 0
 
 
-def _install_platform(ctx: Context, say: Say) -> None:
-    deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
-    _before_platform(ctx, say)
-    deploy.prepare(ctx)
-    Bootstrap(ctx, say).run()
-    _before_helm(ctx, say)
-    deploy.helm_upgrade(ctx, say)
-    _verify_and_report(ctx, say, first_install=True)
+def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], str] = input) -> int:
+    ctx, modules = build_context(options, runner)
+    progress = handoff.Progress(ctx, "apply")
+    facts = progress.facts
+
+    def infrastructure():
+        findings = collect_findings(ctx, modules)
+        for finding in findings:
+            say(render(finding))
+        if blocking(findings):
+            say("\nFix the problems above first, then run `./dial-install apply` again.")
+            raise _Stop(1)
+        if not _confirm(options, say, "\nCreate or update the resources listed by `plan`?", ask):
+            say("Cancelled. Nothing was changed.")
+            raise _Stop(0)
+        power.require_awake(ctx)                    # an installation put to sleep has no nodes: wake it first
+        say("\n[1/3] Infrastructure")
+        infra.deploy(ctx, modules, say)
+        deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
+        _before_platform(ctx, say)                  # copies the images: needs the Marketplace, so it happens outside
+        _keep_for_the_vpc(ctx, options, say)
+
+    def platform():
+        _cluster_ready(ctx, modules)
+        say("\n[2/3] Platform")
+        deploy.prepare(ctx)
+        Bootstrap(ctx, say).run()
+        _before_helm(ctx, say)
+        deploy.helm_upgrade(ctx, say)
+        _cluster_report(ctx, say, facts)
+
+    def finish():
+        _outputs(ctx, modules)
+        if ctx.secret is None:
+            from . import secrets as secrets_mod
+            ctx.secret = secrets_mod.fetch(ctx.cloud, ctx.secret_arn)
+        say("\n[3/3] Finishing")
+        _finish(ctx, say, facts, options, first_install=True)
+
+    return _run(progress, [("infrastructure", handoff.OUTSIDE, infrastructure), ("platform", handoff.CLUSTER, platform),
+                           ("finish", handoff.OUTSIDE, finish)], say)
+
+
+def _cluster_report(ctx: Context, say: Say, facts: dict) -> None:
+    """The cluster part of the end of an installation or upgrade; what the outside part needs goes into `facts`."""
+    pending = deploy.wait_until_ready(ctx, say)
+    adapters.name_adapters(ctx, say, deploy.chart_defaults(ctx))
+    # The Istio gateway's load balancer is created by the AWS Load Balancer Controller, which is part of the chart.
+    facts["istio_hostname"] = Bootstrap(ctx, say).knative_domain()
+    if pending:
+        raise InstallerError(
+            "Some workloads are not ready yet: " + ", ".join(pending),
+            f"Check them with: kubectl --context {ctx.cloud.kube_context} -n "
+            f"{ctx.release['helm_release']['namespace']} get pods\nThen run the same command again.",
+        )
+    facts["account"] = users.prepare(ctx, say)      # the groups of the permission levels and the first administrator
+    facts["power"] = power.cluster_part(ctx, say)
+    facts["records"] = {} if ctx.cloud.runner.dry_run else deploy.ingress_hostnames(ctx)
+
+
+def _finish(ctx: Context, say: Say, facts: dict, options: Options, *, first_install: bool) -> None:
+    """The outside part: private DNS of Knative, sleep / wake, the Desktop file, and the summary."""
+    Bootstrap(ctx, say).knative_dns_record(facts.get("istio_hostname"))
+    power.deploy(ctx, say, facts.get("power"))
+    _deliver_desktop_file(ctx, say)
+    handoff.save_config(ctx, options.config_path)
+    if not ctx.cloud.runner.dry_run:
+        say(users.summary(ctx, facts.get("records") or {}, facts.get("account"), first_install))
 
 
 def _before_platform(ctx: Context, say: Say) -> None:
@@ -253,24 +343,6 @@ def _before_helm(ctx: Context, say: Say) -> None:
     for module in ctx.modules:
         if module.has_hook("before_helm"):
             module.before_helm(ctx, say)
-
-
-def _verify_and_report(ctx: Context, say: Say, *, first_install: bool = False) -> None:
-    pending = deploy.wait_until_ready(ctx, say)
-    adapters.name_adapters(ctx, say, deploy.chart_defaults(ctx))
-    # The Istio gateway's load balancer is created by the AWS Load Balancer Controller, which is part of the chart.
-    Bootstrap(ctx, say).knative_private_dns()
-    if pending:
-        raise InstallerError(
-            "Some workloads are not ready yet: " + ", ".join(pending),
-            f"Check them with: kubectl --context {ctx.cloud.kube_context} -n "
-            f"{ctx.release['helm_release']['namespace']} get pods\nThen run `./dial-install status`.",
-        )
-    account = users.prepare(ctx, say)                # the groups of the permission levels and the first administrator
-    power.deploy(ctx, say)
-    _deliver_desktop_file(ctx, say)
-    if not ctx.cloud.runner.dry_run:
-        say(users.summary(ctx, deploy.ingress_hostnames(ctx), account, first_install))
 
 
 def _managed_chat_id(ctx: Context) -> str:
@@ -299,55 +371,28 @@ def _print_dns(ctx: Context, say: Say) -> None:
 
 
 # ---- upgrade ----------------------------------------------------------------
-def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str], str] = input) -> int:
-    ctx, modules = build_context(options, runner)
-    say(f"Upgrading '{ctx.name}' to release {_release_label(ctx)} ...")
-
-    problems = blocking(
-        checks.tool_findings(ctx) + checks.identity_finding(ctx))
-    if problems:
-        for finding in problems:
-            say(render(finding))
-        return 1
-    secret_findings = checks.secret_findings(ctx)
-    problems = blocking(secret_findings + checks.chart_findings(ctx))
-    if problems:
-        for finding in problems:
-            say(render(finding))
-        return 1
-
-    wanted = int(ctx.release.get("infra_revision", 0))
-    deployed = infra.deployed_revision(ctx, modules)
-    if deployed is not None and deployed < wanted and not options.with_infra:
-        raise InstallerError(
-            f"Release {ctx.release['release']} needs infrastructure updates (installed revision {deployed}, needed {wanted}).",
-            "Run: ./dial-install upgrade --with-infra",
-        )
-    if options.with_infra:
-        infra.deploy(ctx, modules, say)
-    else:
-        infra.load_outputs(ctx, modules)
-
-    ctx.cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", ctx.cloud.kube_context, write=True)
-    power.require_awake(ctx)
+def _upgrade_review(ctx: Context, options: Options, say: Say, ask: Callable[[str], str], facts: dict) -> None:
+    """Show what the upgrade changes and ask. Sets facts["noop"] when there is nothing to do."""
     current = deploy.installed(ctx)
-    if current is None and not runner.dry_run:
+    if current is None and not ctx.cloud.runner.dry_run:
         raise InstallerError("DIAL is not installed in this cluster yet.", "Run `./dial-install apply` first.")
-
     deploy.prepare(ctx)
     new_values = deploy.render(ctx)
     target = ctx.release["chart"]["version"]
-    changes = [] if runner.dry_run or current is None else deploy.diff(deploy.live_values(ctx), new_values)
-
+    changes = [] if ctx.cloud.runner.dry_run or current is None else deploy.diff(deploy.live_values(ctx), new_values)
     say(f"\nInstalled chart : {current['chart'] if current else '(dry-run)'}")
     say(f"Target chart    : {target}")
     notes = (ctx.release.get("notes") or "").strip()
     if notes:
         say("\nRelease notes:\n" + "\n".join("  " + line for line in notes.splitlines()))
+    kept = ctx.cache.get("kept_values") or []
+    if kept:
+        say(f"\nSettings changed in the cluster by hand are kept ({len(kept)}): " + ", ".join(kept[:10]) + (" ..." if len(kept) > 10 else ""))
     # A local chart (vendor test) keeps its version while its content changes, so it is always installed.
     if current and current["chart"].endswith(target) and not changes and not ctx.cache.get("local_chart"):
         say("\nAlready up to date. Nothing to do.")
-        return 0
+        facts["noop"] = True
+        return
     if changes:
         say(f"\nConfiguration changes ({len(changes)}):")
         for line in changes[:40]:
@@ -358,14 +403,68 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
         say(f"\nTo undo this upgrade later:\n  {deploy.rollback_command(ctx, current['revision'])}")
     if not _confirm(options, say, "\nUpgrade now?", ask):
         say("Cancelled. Nothing was changed.")
-        return 0
+        raise _Stop(0)
+    facts["confirmed"] = True
 
-    deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
-    _before_platform(ctx, say)
-    _before_helm(ctx, say)
-    deploy.helm_upgrade(ctx, say)
-    _verify_and_report(ctx, say)
-    return 0
+
+def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str], str] = input) -> int:
+    ctx, modules = build_context(options, runner)
+    progress = handoff.Progress(ctx, "upgrade")
+    facts = progress.facts
+
+    def prepare():
+        say(f"Upgrading '{ctx.name}' to release {_release_label(ctx)} ...")
+        problems = blocking(checks.tool_findings(ctx) + checks.identity_finding(ctx))
+        if not problems:
+            problems = blocking(checks.secret_findings(ctx) + checks.chart_findings(ctx))
+        if problems:
+            for finding in problems:
+                say(render(finding))
+            raise _Stop(1)
+        wanted = int(ctx.release.get("infra_revision", 0))
+        deployed = infra.deployed_revision(ctx, modules)
+        if deployed is not None and deployed < wanted and not options.with_infra:
+            raise InstallerError(
+                f"Release {ctx.release['release']} needs infrastructure updates (installed revision {deployed}, needed {wanted}).",
+                "Run: ./dial-install upgrade --with-infra",
+            )
+        if options.with_infra:
+            infra.deploy(ctx, modules, say)
+        else:
+            infra.load_outputs(ctx, modules)
+        if handoff.reaches(ctx, handoff.CLUSTER):       # everything reachable: review and ask before anything is copied
+            _cluster_ready(ctx, modules)
+            power.require_awake(ctx)
+            _upgrade_review(ctx, options, say, ask, facts)
+            if facts.get("noop"):
+                return
+        deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
+        _before_platform(ctx, say)                  # copies the images of the new release
+        _keep_for_the_vpc(ctx, options, say)
+
+    def platform():
+        if facts.get("noop"):
+            return
+        _cluster_ready(ctx, modules)
+        if not facts.get("confirmed"):
+            _upgrade_review(ctx, options, say, ask, facts)
+            if facts.get("noop"):
+                return
+        _before_helm(ctx, say)
+        deploy.helm_upgrade(ctx, say)
+        _cluster_report(ctx, say, facts)
+
+    def finish():
+        if facts.get("noop"):
+            return
+        _outputs(ctx, modules)
+        if ctx.secret is None:
+            from . import secrets as secrets_mod
+            ctx.secret = secrets_mod.fetch(ctx.cloud, ctx.secret_arn)
+        _finish(ctx, say, facts, options, first_install=False)
+
+    return _run(progress, [("prepare", handoff.OUTSIDE, prepare), ("platform", handoff.CLUSTER, platform),
+                           ("finish", handoff.OUTSIDE, finish)], say)
 
 
 # ---- verify-release -----------------------------------------------------------
@@ -427,18 +526,28 @@ def cmd_status(options: Options, runner: Runner, say: Say) -> int:
 
 
 # ---- add-ons -------------------------------------------------------------------------------------------------------
-def _addon_context(options: Options, runner: Runner, say: Say) -> Context | None:
+def _addon_context(options: Options, runner: Runner, say: Say) -> tuple[Context | None, list[Module]]:
     """The context for a command that changes an add-on, after the same safety checks `upgrade` makes; None if blocked."""
     ctx, modules = build_context(options, runner)
     problems = blocking(checks.tool_findings(ctx) + checks.identity_finding(ctx) + checks.secret_findings(ctx))
     if problems:
         for finding in problems:
             say(render(finding))
-        return None
-    infra.load_outputs(ctx, modules)
-    ctx.cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", ctx.cloud.kube_context, write=True)
-    power.require_awake(ctx)
-    return ctx
+        return None, modules
+    _outputs(ctx, modules)
+    if handoff.reaches(ctx, handoff.CLUSTER):
+        power.require_awake(ctx)
+    if not handoff.reaches(ctx, handoff.OUTSIDE):
+        handoff.use_saved_chart(ctx)                # Core's configuration is changed with the chart the outside part kept
+    return ctx, modules
+
+
+def _addon_steps_run(ctx: Context, options: Options, progress: handoff.Progress, steps: list, say: Say) -> int:
+    if handoff.reaches(ctx, handoff.OUTSIDE) and not handoff.reaches(ctx, handoff.CLUSTER):
+        handoff.save_config(ctx, options.config_path)
+        handoff.save_chart(ctx, say)
+        handoff.save_package(ctx, options.config_path)
+    return _run(progress, steps, say)
 
 
 def cmd_addons_list(options: Options, runner: Runner, say: Say) -> int:
@@ -464,42 +573,35 @@ def cmd_addons_install(options: Options, runner: Runner, say: Say, ask: Callable
     entry = addons.entry_for(options.addon)
     requested, settings = addons.split_settings(options.addon_settings)
     addons.check_given(entry, settings)                   # a wrong flag fails before anything is touched
-    ctx = _addon_context(options, runner, say)
+    ctx, _ = _addon_context(options, runner, say)
     if ctx is None:
         return 1
-    entry = addons.pin(ctx, entry, requested)             # `latest` is looked up in the registry now
-    images = ", ".join(image for image, _ in addons.source_images(entry))
-    if not _confirm(options, say, f"Install {entry['display_name']} {entry['version']} (copies {images}; registers it in DIAL Core and restarts Core when it has something to register)?", ask):
-        say("Cancelled. Nothing was changed.")
-        return 0
-    addons.install(ctx, options.addon, say, options.addon_settings)
-    power.refresh_if_installed(ctx, say)              # the sleep / wake configuration must know the add-on's nodes and workloads
-    return 0
+    progress = handoff.Progress(ctx, f"add-ons {options.addon}")
+    if not progress.state["done"]:
+        if not _confirm(options, say, f"Install {entry['display_name']} (copies its images; registers it in DIAL Core and restarts Core "
+                        "when it has something to register)?", ask):
+            say("Cancelled. Nothing was changed.")
+            return 0
+    return _addon_steps_run(ctx, options, progress, addons.install_steps(ctx, options.addon, say, options.addon_settings, progress.facts), say)
 
 
 def cmd_addons_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str], str] = input) -> int:
     entry = addons.entry_for(options.addon)
     requested, settings = addons.split_settings(options.addon_settings)
     addons.check_given(entry, settings)
-    ctx = _addon_context(options, runner, say)
+    ctx, _ = _addon_context(options, runner, say)
     if ctx is None:
         return 1
-    entry = addons.pin(ctx, entry, requested)
-    state = addons.installed(ctx).get(options.addon)
-    if addons.is_current(entry, state, settings, ctx.region):
-        addons.upgrade(ctx, options.addon, say, options.addon_settings)      # nothing to change; an add-on with checks is checked again
-        return 0
-    if not _confirm(options, say, f"Upgrade {entry['display_name']} {state['version'] if state else '?'} -> {entry['version']}?", ask):
+    progress = handoff.Progress(ctx, f"add-ons {options.addon}")
+    if not progress.state["done"] and not _confirm(options, say, f"Upgrade {entry['display_name']} (or check it again when it is current)?", ask):
         say("Cancelled. Nothing was changed.")
         return 0
-    if addons.upgrade(ctx, options.addon, say, options.addon_settings):
-        power.refresh_if_installed(ctx, say)
-    return 0
+    return _addon_steps_run(ctx, options, progress, addons.upgrade_steps(ctx, options.addon, say, options.addon_settings, progress.facts), say)
 
 
 def cmd_addons_remove(options: Options, runner: Runner, say: Say, ask: Callable[[str], str] = input) -> int:
     entry = addons.entry_for(options.addon)
-    ctx = _addon_context(options, runner, say)
+    ctx, _ = _addon_context(options, runner, say)
     if ctx is None:
         return 1
     say(f"This removes {entry['display_name']}: its Helm release, its registration in DIAL Core (Core restarts), and "
@@ -509,8 +611,11 @@ def cmd_addons_remove(options: Options, runner: Runner, say: Say, ask: Callable[
         if ask(f"Type the add-on name ({entry['id']}) to confirm: ").strip() != entry["id"]:
             say("Cancelled. Nothing was changed.")
             return 0
-    left = addons.remove(ctx, options.addon, say, keep_images=options.keep_images)
-    power.refresh_if_installed(ctx, say)
+    progress = handoff.Progress(ctx, f"add-ons {options.addon}")
+    code = _addon_steps_run(ctx, options, progress, addons.remove_steps(ctx, options.addon, say, progress.facts, options.keep_images), say)
+    if code or not progress.finished:
+        return code                                  # stopped early, or continues in the other place
+    left = progress.facts.get("left", [])
     if left:
         say("\nSome things are still there; run the command again: " + "; ".join(left))
         return 1

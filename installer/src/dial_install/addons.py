@@ -559,7 +559,8 @@ def update_core(ctx: Context, say: Say) -> None:
     """Upgrade the platform release so that Core's configuration matches the installed add-ons, then restart Core.
     Only the Core configuration changes; the platform chart is the one that is installed now."""
     before = deploy.installed(ctx)
-    deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
+    if not ctx.cache.get("local_chart"):                  # the chart the outside part kept needs no registry
+        deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
     deploy.prepare(ctx)
     say("  Updating the DIAL Core configuration")
     deploy.helm_upgrade(ctx, say)
@@ -590,54 +591,219 @@ def require_platform(ctx: Context) -> None:
             "Run `./dial-install upgrade` first, or set `release:` in dial.yaml to the installed release.")
 
 
-def _prepare(ctx: Context, entry: dict, options: dict[str, str], states: dict, say: Say) -> None:
-    """Checks that come before anything is changed: the add-on's own rules, where it is attached, its own preflight."""
-    validate = _hook(entry, "validate")
-    if validate:
-        validate(ctx, entry, options)
+def _verify(ctx: Context, entry: dict, options: dict[str, str], say: Say, outputs: dict | None = None) -> None:
+    verify = _hook(entry, "verify")
+    if verify and not ctx.cloud.runner.dry_run:
+        say(f"  Checking that {entry['display_name']} works")
+        verify(ctx, entry, options, outputs if outputs is not None else (stack_outputs(ctx, entry["id"]) if entry.get("stack") else {}), say)
+
+
+# ---- the commands, as steps that may run in two places (see handoff.py) -----------------------------------------------
+# A step needs either the outside (AWS APIs without a VPC endpoint, Naya's registry) or the cluster. `facts` carries what one
+# step hands to the next; it is saved between the two places, so it holds only plain data and no secret.
+def _here(ctx: Context, place: str) -> bool:
+    from . import handoff
+    return handoff.reaches(ctx, place)
+
+
+def install_steps(ctx: Context, name: str, say: Say, given: dict[str, str] | None, facts: dict) -> list:
+    from .handoff import CLUSTER, OUTSIDE
+    requested, settings = split_settings(given)
+    entry = entry_for(name)
+    check_given(entry, settings)
+
+    def prepare():
+        options = resolve_options(entry, None, settings, ctx.region)
+        if _here(ctx, CLUSTER):                       # everything reachable: check the cluster before anything is created
+            _cluster_checks_for_install(ctx, entry, options)
+        validate = _hook(entry, "validate")
+        if validate:
+            validate(ctx, entry, options)
+        preflight = _hook(entry, "preflight")
+        if preflight:
+            preflight(ctx, entry, options, say)
+        pinned = pin(ctx, entry, requested)
+        say(f"Installing {pinned['display_name']} {pinned['version']}" + (f" ({_describe(options)})" if options else ""))
+        copy_images(ctx, pinned, say)
+        _deploy_stacks(ctx, pinned, options, say)
+        facts.update(version=pinned["version"], options=options,
+                     stack_outputs=stack_outputs(ctx, name) if entry.get("stack") else {})
+
+    def deploy_in_cluster():
+        pinned, options = _from_facts(ctx, entry, facts)
+        _cluster_checks_for_install(ctx, pinned, options, continuing=facts["version"])
+        helm_install(ctx, pinned, say, options)
+        wait_ready(ctx, pinned, say)
+        if registers_in_core(pinned):                 # only an add-on that registers something touches Core
+            update_core(ctx, say)
+        _verify(ctx, pinned, options, say, facts.get("stack_outputs") or {})
+        facts["power"] = _power_cluster_part(ctx, say)
+        say(f"\n{pinned['display_name']} {pinned['version']} is installed"
+            + (" and registered in DIAL Core." if registers_in_core(pinned) else "."))
+        _next_steps(ctx, pinned, say)
+
+    return [("prepare", OUTSIDE, prepare), ("deploy", CLUSTER, deploy_in_cluster),
+            ("sleep-wake", OUTSIDE, lambda: _power_outside_part(ctx, say, facts))]
+
+
+def _cluster_checks_for_install(ctx: Context, entry: dict, options: dict[str, str], continuing: str | None = None) -> None:
+    require_platform(ctx)
+    states = installed(ctx)
+    state = states.get(entry["id"])
+    if state and state["version"] != continuing:      # the same version: this install was interrupted and continues
+        raise InstallerError(f"{entry['display_name']} is already installed (version {state['version']}).",
+                             f"To move to the newest version or change a setting: ./dial-install add-ons upgrade {entry['id']}")
     check_attachments(ctx, entry, options, states)
-    preflight = _hook(entry, "preflight")
-    if preflight:
-        preflight(ctx, entry, options, say)
 
 
-def _deploy(ctx: Context, entry: dict, options: dict[str, str], say: Say) -> None:
-    copy_images(ctx, entry, say)
+def upgrade_steps(ctx: Context, name: str, say: Say, given: dict[str, str] | None, facts: dict) -> list:
+    from .handoff import CLUSTER, OUTSIDE
+    requested, settings = split_settings(given)
+    entry = entry_for(name)
+    check_given(entry, settings)
+
+    def read_state():
+        require_platform(ctx)
+        states = installed(ctx)
+        state = states.get(name)
+        if not state and not ctx.cloud.runner.dry_run:
+            raise InstallerError(f"{entry['display_name']} is not installed.", f"Install it with: ./dial-install add-ons install {name}")
+        facts.update(state=state, others={k: v for k, v in states.items() if k != name})
+
+    def prepare():
+        state = facts.get("state")
+        pinned = pin(ctx, entry, requested)
+        facts["version"] = pinned["version"]
+        if is_current(pinned, state, settings, ctx.region):
+            facts.update(noop=True, options=state["options"],
+                         stack_outputs=stack_outputs(ctx, name) if entry.get("stack") else {})
+            say(f"{entry['display_name']} is already at {pinned['version']} with these settings. Nothing to change.")
+            return
+        options = resolve_options(entry, state, settings, ctx.region)
+        validate = _hook(entry, "validate")
+        if validate:
+            validate(ctx, entry, options)
+        preflight = _hook(entry, "preflight")
+        if preflight:
+            preflight(ctx, entry, options, say)
+        say(f"Upgrading {entry['display_name']} {state['version'] if state else '?'} -> {pinned['version']}"
+            + (f" ({_describe(options)})" if options else ""))
+        copy_images(ctx, pinned, say)
+        _deploy_stacks(ctx, pinned, options, say)
+        facts.update(options=options, stack_outputs=stack_outputs(ctx, name) if entry.get("stack") else {},
+                     drop_node_group=bool(entry.get("node_group")) and not dedicated(entry, options) and node_stack_exists(ctx, name))
+
+    def deploy_in_cluster():
+        pinned, options = _from_facts(ctx, entry, facts)
+        state = facts.get("state")
+        if facts.get("noop"):
+            _verify(ctx, pinned, options, say, facts.get("stack_outputs") or {})
+            return
+        check_attachments(ctx, entry, options, facts.get("others") or {})
+        helm_install(ctx, pinned, say, options)
+        if state and entry.get("stack") and state.get("stackOutputs") and state["stackOutputs"] != facts.get("stack_outputs"):
+            restart(ctx, pinned, say)                 # e.g. a new role: credentials are injected only when a pod starts
+        wait_ready(ctx, pinned, say)
+        rendered = render_values(ctx, pinned, options)["addon"]
+        if state is None or any(state.get(key) != rendered[field] for key, field in (
+                ("schemas", "applicationTypeSchemas"), ("applications", "applications"), ("interceptors", "interceptors"),
+                ("attachments", "interceptorAttachments"))):
+            update_core(ctx, say)                     # the registration changed; usually it does not
+        _verify(ctx, pinned, options, say, facts.get("stack_outputs") or {})
+        say(f"\n{entry['display_name']} is now at {pinned['version']}.")
+
+    def finish():
+        if facts.get("drop_node_group"):
+            delete_node_group(ctx, name, say)         # switched to the shared nodes: the pod has moved, the node group is not needed
+
+    def power_cluster():
+        if not facts.get("noop"):
+            facts["power"] = _power_cluster_part(ctx, say)
+
+    def power_outside():
+        if not facts.get("noop"):
+            _power_outside_part(ctx, say, facts)
+
+    return [("read", CLUSTER, read_state), ("prepare", OUTSIDE, prepare), ("deploy", CLUSTER, deploy_in_cluster),
+            ("finish", OUTSIDE, finish), ("sleep-wake-config", CLUSTER, power_cluster), ("sleep-wake", OUTSIDE, power_outside)]
+
+
+def remove_steps(ctx: Context, name: str, say: Say, facts: dict, keep_images: bool = False) -> list:
+    from .handoff import CLUSTER, OUTSIDE
+    entry = entry_for(name)
+
+    def detach():
+        state = installed(ctx).get(name)
+        helm = ctx.release["helm_release"]
+        if state:
+            require_platform(ctx)
+            if state["schemas"] or state.get("applications") or state.get("interceptors"):
+                say(f"  Unregistering {entry['display_name']} from DIAL Core")
+                ctx.cache["addon_exclude"] = {name}   # first take it out of Core, so that Core never points at nothing
+                update_core(ctx, say)
+            say(f"  Removing the Helm release {state['release']}")
+            ctx.cloud.helm("uninstall", state["release"], "--namespace", helm["namespace"], write=True)
+        else:
+            say(f"  {entry['display_name']} is not installed in the cluster.")
+        facts["release_left"] = bool(not ctx.cloud.runner.dry_run and name in installed(ctx))
+
+    def clean():
+        if has_stack(entry) and node_stack_exists(ctx, name):
+            delete_node_group(ctx, name, say)
+        for repo in [] if keep_images else repositories(ctx, entry):
+            say(f"  Deleting image repository {repo}")
+            ctx.cloud.aws("ecr", "delete-repository", "--repository-name", repo, "--force", write=True)
+        left = [f"Helm release {release_name(ctx, name)}"] if facts.get("release_left") else []
+        if not ctx.cloud.runner.dry_run:
+            if has_stack(entry) and node_stack_exists(ctx, name):
+                left.append(f"stack {node_stack(ctx, name)}")
+            if not keep_images:
+                left += [f"image repository {repo}" for repo in repositories(ctx, entry)]
+        facts["left"] = left
+
+    def power_cluster():
+        facts["power"] = _power_cluster_part(ctx, say)
+
+    return [("detach", CLUSTER, detach), ("clean", OUTSIDE, clean), ("sleep-wake-config", CLUSTER, power_cluster),
+            ("sleep-wake", OUTSIDE, lambda: _power_outside_part(ctx, say, facts))]
+
+
+def _from_facts(ctx: Context, entry: dict, facts: dict) -> tuple[dict, dict[str, str]]:
+    """The pinned entry and the settings decided by an earlier step; the stack outputs it saw become known here too."""
+    if facts.get("stack_outputs"):
+        ctx.cache.setdefault("addon_stack_outputs", {})[entry["id"]] = facts["stack_outputs"]
+    return {**entry, "version": facts["version"]}, dict(facts["options"])
+
+
+def _deploy_stacks(ctx: Context, entry: dict, options: dict[str, str], say: Say) -> None:
     if dedicated(entry, options):
         deploy_node_group(ctx, entry, options, say)
     if entry.get("stack"):
         deploy_addon_stack(ctx, entry, options, say)
-    helm_install(ctx, entry, say, options)
 
 
-def _verify(ctx: Context, entry: dict, options: dict[str, str], say: Say) -> None:
-    verify = _hook(entry, "verify")
-    if verify and not ctx.cloud.runner.dry_run:
-        say(f"  Checking that {entry['display_name']} works")
-        verify(ctx, entry, options, stack_outputs(ctx, entry["id"]) if entry.get("stack") else {}, say)
+def _power_cluster_part(ctx: Context, say: Say) -> dict | None:
+    """The sleep / wake configuration must know the add-on's node group and workloads (built from the cluster)."""
+    from . import power
+    if not power.enabled(ctx) or not power.control_exists(ctx):
+        return None
+    return power.cluster_part(ctx, say)
+
+
+def _power_outside_part(ctx: Context, say: Say, facts: dict) -> None:
+    from . import power
+    if facts.get("power"):
+        power.deploy(ctx, say, facts["power"])
+
+
+def run_here(steps: list) -> None:
+    """Run every step in this place (tests, and a machine that reaches both)."""
+    for _name, _place, action in steps:
+        action()
 
 
 def install(ctx: Context, name: str, say: Say, given: dict[str, str] | None = None) -> None:
-    requested, settings = split_settings(given)
-    entry = entry_for(name)
-    check_given(entry, settings)
-    options = resolve_options(entry, None, settings, ctx.region)
-    require_platform(ctx)
-    states = installed(ctx)
-    state = states.get(name)
-    if state:
-        raise InstallerError(f"{entry['display_name']} is already installed (version {state['version']}).",
-                             f"To move to the newest version or change a setting: ./dial-install add-ons upgrade {name}")
-    _prepare(ctx, entry, options, states, say)
-    entry = pin(ctx, entry, requested)
-    say(f"Installing {entry['display_name']} {entry['version']}" + (f" ({_describe(options)})" if options else ""))
-    _deploy(ctx, entry, options, say)
-    wait_ready(ctx, entry, say)
-    if registers_in_core(entry):                      # only an add-on that registers something touches Core
-        update_core(ctx, say)
-    _verify(ctx, entry, options, say)
-    say(f"\n{entry['display_name']} {entry['version']} is installed" + (" and registered in DIAL Core." if registers_in_core(entry) else "."))
-    _next_steps(ctx, entry, say)
+    run_here(install_steps(ctx, name, say, given, {}))
 
 
 def _describe(options: dict[str, str]) -> str:
@@ -647,36 +813,9 @@ def _describe(options: dict[str, str]) -> str:
 def upgrade(ctx: Context, name: str, say: Say, given: dict[str, str] | None = None) -> bool:
     """Move to the newest version (looked up now) or the one asked for, or change a setting. Returns False when nothing needs to
     change; an add-on with its own checks is then checked again."""
-    requested, settings = split_settings(given)
-    entry = entry_for(name)
-    check_given(entry, settings)
-    require_platform(ctx)
-    states = installed(ctx)
-    state = states.get(name)
-    if not state and not ctx.cloud.runner.dry_run:
-        raise InstallerError(f"{entry['display_name']} is not installed.", f"Install it with: ./dial-install add-ons install {name}")
-    entry = pin(ctx, entry, requested)
-    if is_current(entry, state, settings, ctx.region):
-        say(f"{entry['display_name']} is already at {entry['version']} with these settings. Nothing to change.")
-        _verify(ctx, entry, state["options"], say)
-        return False
-    options = resolve_options(entry, state, settings, ctx.region)
-    _prepare(ctx, entry, options, {k: v for k, v in states.items() if k != name}, say)
-    say(f"Upgrading {entry['display_name']} {state['version'] if state else '?'} -> {entry['version']}" + (f" ({_describe(options)})" if options else ""))
-    _deploy(ctx, entry, options, say)
-    if state and entry.get("stack") and state.get("stackOutputs") and state["stackOutputs"] != stack_outputs(ctx, name):
-        restart(ctx, entry, say)                      # e.g. a new role: credentials are injected only when a pod starts
-    wait_ready(ctx, entry, say)
-    if not dedicated(entry, options) and entry.get("node_group") and node_stack_exists(ctx, entry["id"]):
-        delete_node_group(ctx, entry["id"], say)      # switched to the shared nodes: the pod has moved, the node group is not needed
-    rendered = render_values(ctx, entry, options)["addon"]
-    if state is None or any(state.get(key) != rendered[field] for key, field in (
-            ("schemas", "applicationTypeSchemas"), ("applications", "applications"), ("interceptors", "interceptors"),
-            ("attachments", "interceptorAttachments"))):
-        update_core(ctx, say)                         # the registration changed; usually it does not
-    _verify(ctx, entry, options, say)
-    say(f"\n{entry['display_name']} is now at {entry['version']}.")
-    return True
+    facts: dict = {}
+    run_here(upgrade_steps(ctx, name, say, given, facts))
+    return not facts.get("noop")
 
 
 def restart(ctx: Context, entry: dict, say: Say) -> None:
@@ -708,26 +847,9 @@ def repositories(ctx: Context, entry: dict) -> list[str]:
 
 def remove(ctx: Context, name: str, say: Say, *, keep_images: bool = False) -> list[str]:
     """Remove everything the add-on created. Returns what is still left (empty when clean)."""
-    entry = entry_for(name)
-    state = installed(ctx).get(name)
-    helm = ctx.release["helm_release"]
-    if state:
-        require_platform(ctx)
-        if state["schemas"] or state.get("applications") or state.get("interceptors"):
-            say(f"  Unregistering {entry['display_name']} from DIAL Core")
-            ctx.cache["addon_exclude"] = {name}       # first take it out of Core, so that Core never points at nothing
-            update_core(ctx, say)
-        say(f"  Removing the Helm release {state['release']}")
-        ctx.cloud.helm("uninstall", state["release"], "--namespace", helm["namespace"], write=True)
-    else:
-        say(f"  {entry['display_name']} is not installed in the cluster.")
-    if has_stack(entry) and node_stack_exists(ctx, name):
-        delete_node_group(ctx, name, say)
-    repos = [] if keep_images else repositories(ctx, entry)
-    for repo in repos:
-        say(f"  Deleting image repository {repo}")
-        ctx.cloud.aws("ecr", "delete-repository", "--repository-name", repo, "--force", write=True)
-    return leftovers(ctx, entry, keep_images=keep_images)
+    facts: dict = {}
+    run_here(remove_steps(ctx, name, say, facts, keep_images))
+    return facts.get("left", [])
 
 
 def leftovers(ctx: Context, entry: dict, *, keep_images: bool = False) -> list[str]:

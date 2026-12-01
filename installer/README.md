@@ -93,7 +93,9 @@ Every layer is a small module. See [docs/DEVELOPING.md](docs/DEVELOPING.md).
 - Secrets live in one AWS Secrets Manager secret that **you** create. The installer only reads it.
 - Helm is never run with `--wait`; readiness is verified separately with clear messages.
 - Every AWS call carries an explicit region; every kubectl/helm call carries an explicit context.
-- Infrastructure state is CloudFormation itself. Nothing is stored on the machine that runs the installer.
+- Infrastructure state is CloudFormation itself. `dial.yaml` and the progress of a command are kept in the installation's S3 bucket
+  (no secret), so a new or wiped CloudShell continues where the last one stopped. Nothing is needed on the machine that runs the installer.
+- A private cluster API: the same command runs in two places (your CloudShell, then a CloudShell inside the VPC) and prints what to do.
 - `apply` and `upgrade` never delete anything. Only `uninstall` deletes, only what this installation created
   (stacks carrying the installer's tag, repositories tagged with the installation name), and only after you type the name.
 

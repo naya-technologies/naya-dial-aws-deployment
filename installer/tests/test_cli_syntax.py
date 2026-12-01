@@ -92,8 +92,9 @@ class CommandSyntaxTests(Base):
             self.assertEqual(code, 0, f"kubectl {' '.join(args)} is not a real command")
             # Everything after a bare `--` is the command run inside the container, not kubectl options.
             own = argv[1:argv.index("--")] if "--" in argv else argv[1:]
+            global_options = help_text("kubectl", "options")[1]       # --context, --request-timeout ... are valid for every command
             for flag in long_flags(own):
-                if flag in ("--context", "--namespace"):
+                if flag in ("--context", "--namespace") or flag in global_options:
                     continue
                 self.assertIn(flag, text, f"kubectl {' '.join(args)} has no option {flag}")
 

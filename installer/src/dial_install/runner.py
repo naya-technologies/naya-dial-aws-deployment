@@ -45,6 +45,7 @@ class Runner:
         input_text: str | None = None,
         stream: bool = False,
         env: dict[str, str] | None = None,
+        retry: bool = True,
     ) -> Result:
         """Run a command. `stream=True` shows its output live (for slow commands) while still capturing it.
         `env` adds variables to the child's environment (never put secrets on the command line)."""
@@ -53,7 +54,7 @@ class Runner:
             return Result(0)
         try:
             result = self._stream(argv, input_text, env) if stream else self._capture(argv, input_text, env)
-            for delay in _RETRY_DELAYS if not write and not stream else ():
+            for delay in _RETRY_DELAYS if retry and not write and not stream else ():
                 if result.returncode == 0 or not _TRANSIENT.search(result.stderr or ""):
                     break
                 self._echo(f"  Network problem, trying again in {delay}s: {_display(argv)[:80]}")
@@ -111,7 +112,7 @@ class FakeRunner(Runner):
         self.writes: list[list[str]] = []        # every call that asked for write=True
         self.envs: list[dict[str, str]] = []     # extra environment of each call, parallel to `calls`
 
-    def run(self, argv, *, write=False, check=True, input_text=None, stream=False, env=None):  # type: ignore[override]
+    def run(self, argv, *, write=False, check=True, input_text=None, stream=False, env=None, retry=True):  # type: ignore[override]
         self.calls.append(list(argv))
         self.envs.append(dict(env or {}))
         if write:

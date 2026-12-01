@@ -60,7 +60,65 @@ def chart_defaults(ctx: Context) -> dict:
 
 
 def render(ctx: Context) -> dict:
-    return values_pkg.build(ctx, chart_defaults(ctx))
+    """The values for `helm upgrade`: what the installer sets, plus the settings someone changed in the cluster by hand (kept)."""
+    if "rendered" in ctx.cache:
+        return ctx.cache["rendered"]
+    defaults = chart_defaults(ctx)
+    document = values_pkg.build(ctx, defaults)
+    ctx.cache["managed_paths"] = sorted(leaf_paths(document))
+    kept = hand_made(ctx, document, defaults)
+    if kept:
+        values_pkg.layer_over(kept, document)            # the installer's own values win; the rest of the live values stay
+        document = kept
+    ctx.cache["rendered"] = document
+    return document
+
+
+def leaf_paths(node: Any, prefix: str = "") -> set[str]:
+    """Dotted paths of every value in a values tree (a list is one value)."""
+    if isinstance(node, dict) and node:
+        return set().union(*(leaf_paths(value, f"{prefix}{key}.") for key, value in node.items()))
+    return {prefix.rstrip(".")} if prefix else set()
+
+
+def _get(node: Any, path: list[str]) -> Any:
+    for part in path:
+        if not isinstance(node, dict) or part not in node:
+            return _MISSING
+        node = node[part]
+    return node
+
+
+_MISSING = object()
+
+
+def hand_made(ctx: Context, document: dict, defaults: dict) -> dict:
+    """Settings of the installed release that the installer did not set last time (someone set them by hand, for example with
+    `helm upgrade --set`): they are kept, if the new chart still has them. Without a record of what the installer set (an
+    installation from an older installer) nothing is kept, as before."""
+    if ctx.cloud.runner.dry_run or installed(ctx) is None:
+        return {}
+    from . import handoff
+    previous = handoff.load_managed_paths(ctx)
+    if previous is None:
+        return {}
+    live = live_values(ctx)
+    new = leaf_paths(document)
+    kept: dict = {}
+    names = []
+    for path in sorted(leaf_paths(live) - set(previous) - new):
+        parts = path.split(".")
+        if any(p == path or p.startswith(path + ".") or path.startswith(p + ".") for p in new):
+            continue                                     # the installer sets this value (or part of it) now
+        if _get(defaults, parts[:-1]) is _MISSING:
+            continue                                     # the new chart has no such setting any more
+        target = kept
+        for part in parts[:-1]:
+            target = target.setdefault(part, {})
+        target[parts[-1]] = _get(live, parts)
+        names.append(path)
+    ctx.cache["kept_values"] = names
+    return kept
 
 
 # ---- chart access ----------------------------------------------------------
@@ -90,6 +148,7 @@ def registry_login(cloud: Cloud, repository: str) -> None:
 def helm_upgrade(ctx: Context, say: Callable[[str], None]) -> None:
     repository, version = chart_ref(ctx)
     release = ctx.release["helm_release"]
+    ctx.cache.pop("rendered", None)                      # always from the current state (Core's configuration may have changed)
     document = render(ctx)
 
     handle, path = tempfile.mkstemp(prefix="dial-values-", suffix=".yaml")
@@ -108,6 +167,8 @@ def helm_upgrade(ctx: Context, say: Callable[[str], None]) -> None:
         )
     finally:
         os.unlink(path)
+    from . import handoff
+    handoff.save_managed_paths(ctx, ctx.cache.get("managed_paths", []))   # what the installer set: the rest is someone's own
 
 
 def installed(ctx: Context) -> dict | None:

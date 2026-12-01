@@ -542,7 +542,7 @@ class LocalChartTests(Base):
 
     def test_a_local_chart_is_installed_even_when_its_version_is_unchanged(self):
         text = Path(workflow.__file__).read_text(encoding="utf-8")
-        body = text[text.index("def cmd_upgrade"):text.index("Already up to date")]
+        body = text[text.index("def _upgrade_review"):text.index("Already up to date")]
         self.assertIn('ctx.cache.get("local_chart")', body)
 
 
@@ -622,7 +622,7 @@ class AdapterNamesTests(Base):
 
     def test_it_runs_after_the_workloads_are_ready(self):
         text = Path(workflow.__file__).read_text(encoding="utf-8")
-        body = text[text.index("def _verify_and_report"):]
+        body = text[text.index("def _cluster_report"):]
         self.assertLess(body.index("wait_until_ready"), body.index("name_adapters"))
 
 

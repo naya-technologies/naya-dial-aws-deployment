@@ -422,19 +422,34 @@ def control_parameters(ctx: Context, bucket: str, prefix: str, config_key: str, 
 
 
 # ---- deploy ------------------------------------------------------------------------------------------------------------------
-def deploy(ctx: Context, say: Say) -> None:
-    """Create or update the sleep / wake control with the current state of the installation. Safe to repeat."""
+def artifacts_bucket(ctx: Context) -> str:
+    """The name the artifacts template gives its bucket."""
+    return f"{ctx.name}-sleep-wake-artifacts-{ctx.account_id()}-{ctx.region}"
+
+
+def cluster_part(ctx: Context, say: Say) -> dict | None:
+    """What needs the cluster: the environment configuration from the live cluster, and the worker's permissions in it."""
+    if not enabled(ctx) or ctx.cloud.runner.dry_run:
+        return None
+    config = build_config(ctx, artifacts_bucket(ctx))
+    ctx.cloud.kubectl("apply", "-f", "-", input_text=yaml.safe_dump_all(rbac(ctx, config)), write=True)
+    return config
+
+
+def deploy(ctx: Context, say: Say, config: dict | None = None) -> None:
+    """Create or update the sleep / wake control with the current state of the installation. Safe to repeat. `config` comes
+    from `cluster_part` when that ran elsewhere (inside the VPC); otherwise it is built here."""
     if not enabled(ctx):
         return
     say("\nSleep / wake control")
     _deploy_stack(ctx, artifacts_stack(ctx), ASSETS / "artifacts.yaml", {"ResourcePrefix": ctx.name})
     stack = _stack(ctx, artifacts_stack(ctx)) or {}
-    bucket = next((o["OutputValue"] for o in stack.get("Outputs", []) if o["OutputKey"] == "ArtifactBucketName"),
-                  f"{ctx.name}-sleep-wake-artifacts-{ctx.account_id()}-{ctx.region}")
+    bucket = next((o["OutputValue"] for o in stack.get("Outputs", []) if o["OutputKey"] == "ArtifactBucketName"), artifacts_bucket(ctx))
     if ctx.cloud.runner.dry_run and not stack:
         say("  (dry run: the configuration is built from the live cluster when it exists)")
         return
-    config = build_config(ctx, bucket)
+    if config is None:
+        config = cluster_part(ctx, say)
     body = config_bytes(config)
     config_hash = hashlib.sha256(body).hexdigest()
     config_key = f"configurations/{ctx.name}/{config_hash}/environment.json"
@@ -442,7 +457,6 @@ def deploy(ctx: Context, say: Say) -> None:
     _upload(ctx, bucket, f"{prefix}/worker.zip", worker_zip())
     _upload(ctx, bucket, f"{prefix}/environment-control.asl.json", definition())
     _upload(ctx, bucket, config_key, body)
-    ctx.cloud.kubectl("apply", "-f", "-", input_text=yaml.safe_dump_all(rbac(ctx, config)), write=True)
     params = control_parameters(ctx, bucket, prefix, config_key, config_hash, config["eks"]["nodeGroups"])
 
     current = _stack(ctx, control_stack(ctx))
@@ -488,10 +502,14 @@ def _blockers(result: dict) -> str:
     return ("Blocked by: " + ", ".join(blockers[:10]) + ".\n") if blockers else ""
 
 
-def refresh_if_installed(ctx: Context, say: Say) -> None:
+def control_exists(ctx: Context) -> bool:
+    return bool(_stack(ctx, control_stack(ctx)))
+
+
+def refresh_if_installed(ctx: Context, say: Say, config: dict | None = None) -> None:
     """After an add-on change: the configuration must know its node group and its workloads."""
     if enabled(ctx) and _stack(ctx, control_stack(ctx)):
-        deploy(ctx, say)
+        deploy(ctx, say, config)
 
 
 # ---- asleep? -----------------------------------------------------------------------------------------------------------------
