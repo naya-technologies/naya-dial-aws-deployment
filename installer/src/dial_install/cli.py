@@ -152,6 +152,19 @@ def main(argv: list[str] | None = None) -> int:
         return 130
 
 
+def _release_problem(region: str, release: str, profile: str | None) -> str | None:
+    """Is this release in the AWS Marketplace listing, and can this account pull it? None when it can."""
+    from . import deploy, releases
+    from .cloud import Cloud
+    cloud = Cloud(Runner(), region, profile, kube_context="")
+    repository = releases.chart_repository(releases.load_defaults(), None)[1]
+    try:
+        releases.fetch_from_chart(cloud, repository, release, lambda: deploy.registry_login(cloud, repository))
+    except InstallerError as error:
+        return error.message.splitlines()[0] + ("\n" + error.hint if error.hint else "")
+    return None
+
+
 def _restore_config_if_missing(args: argparse.Namespace) -> None:
     """A new or wiped CloudShell: bring back dial.yaml from AWS (it is kept there after every apply and upgrade)."""
     from . import handoff
@@ -166,7 +179,7 @@ def _restore_config_if_missing(args: argparse.Namespace) -> None:
 
 def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "init":
-        answers = wizard.Wizard().run()
+        answers = wizard.Wizard(check_release=lambda region, release: _release_problem(region, release, getattr(args, "profile", None))).run()
         wizard.write_outputs(answers, Path.cwd(), print)
         return 0
     if args.command == "releases":
