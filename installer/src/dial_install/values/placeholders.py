@@ -83,8 +83,12 @@ def _core_config(ctx: Context) -> str:
         }
         for model in ctx.release["models"]
     }
+    keys = {ctx.secret["core_admin_api_key"]: {"project": "DIAL Admin", "roles": ["admin"]}}
+    from .. import deploy, evaluation
+    if evaluation.enabled(deploy.chart_defaults(ctx)):       # the service identity of the evaluation components
+        keys[evaluation.service_key(ctx)] = {"project": "DIAL Evaluation", "roles": ["default"]}
     document = {
-        "keys": {ctx.secret["core_admin_api_key"]: {"project": "DIAL Admin", "roles": ["admin"]}},
+        "keys": keys,
         "models": models,
         "applicationTypeSchemas": _application_type_schemas(ctx),
         # `admin` is the role of the installer's own API key; the groups are the permission levels people get (identity.groups)
