@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from typing import Callable
 
-from . import secrets as secrets_mod
+from . import releases, secrets as secrets_mod
 from .config import SERVICES
 from .errors import InstallerError
 
@@ -163,13 +163,14 @@ class Wizard:
     def _release(self, region: str) -> str:
         """The release is named by the person (as the AWS Marketplace page of the product shows it) and checked there. The
         registry of the listing does not allow subscribers to list versions, so nothing is offered, remembered or guessed."""
-        self.say("\nWhich DIAL version? Use the version shown on the product page in AWS Marketplace (for example 2026.11.1).")
+        self.say("\nWhich DIAL version? Type it as the product page in AWS Marketplace shows it (for example v202611.1).")
         while True:
-            release = self.text("DIAL version to install", pattern=r"[0-9]{4}\.[0-9]{1,2}\.[0-9]+(-[A-Za-z0-9.]+)?",
-                                hint="It looks like 2026.11.1")
+            typed = self.text("DIAL version to install", pattern=r"v?[0-9]{4}(\.[0-9]{1,2}\.[0-9]+|[0-9]{2}\.[0-9]+)(-[A-Za-z0-9.]+)?",
+                              hint="It looks like v202611.1")
+            release = releases.normalize(typed)
             problem = self._check_release(region, release) if self._check_release else None
             if not problem:
-                self.say(f"  version {release} exists in the AWS Marketplace listing")
+                self.say(f"  version {typed} exists in the AWS Marketplace listing (chart {release})")
                 return release
             self.say(f"  Could not confirm {release} in the AWS Marketplace listing:\n    " + problem.replace("\n", "\n    "))
             if self.yes_no("Use it anyway?", False):

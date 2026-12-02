@@ -108,6 +108,13 @@ class WizardTests(Base):
         self.assertEqual(answers["release"], "2026.11.1")
         self.assertEqual(asked, [("us-east-1", "2026.11.1")])
 
+    def test_the_version_is_typed_as_the_marketplace_page_shows_it(self):
+        asked = []
+        answers = self.run_with_check(["acme", "us-east-1", "v202611.1", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "y", "n", "n",
+                                       "y", "", SECRET], lambda region, release: asked.append(release))
+        self.assertEqual(answers["release"], "2026.11.1")          # the chart tag
+        self.assertEqual(asked, ["2026.11.1"])
+
     def test_a_version_that_is_not_in_the_listing_is_refused_with_the_reason_and_asked_again(self):
         def check(region, release):
             return None if release == "2026.11.1" else f"{release} is not in the listing"

@@ -118,5 +118,26 @@ class CommandTests(Base):
         self.assertIn("Marketplace", text)
 
 
+
+class NormalizeTests(unittest.TestCase):
+    def test_the_version_of_the_marketplace_page_becomes_the_chart_tag(self):
+        from dial_install import releases
+        for typed, tag in (("v202611.1", "2026.11.1"), ("202611.1", "2026.11.1"), ("2026.11.1", "2026.11.1"), ("v2026.11.1", "2026.11.1"),
+                           ("v202601.12", "2026.1.12"), ("  v202612.3 ", "2026.12.3")):
+            self.assertEqual(releases.normalize(typed), tag, typed)
+
+    def test_what_is_not_a_version_is_left_alone(self):
+        from dial_install import releases
+        self.assertEqual(releases.normalize("latest"), "latest")
+        self.assertFalse(releases.looks_like_a_version("latest"))
+        self.assertTrue(releases.looks_like_a_version("v202611.1"))
+
+    def test_a_release_in_the_config_may_be_written_either_way(self):
+        from helpers import make_ctx
+        from dial_install import releases
+        ctx = make_ctx()
+        for typed in ("v202610.4", "2026.10.4"):
+            found = releases.resolve(typed, ctx.cloud, login=lambda: None)
+            self.assertEqual(found["release"], "2026.10.4")
 if __name__ == "__main__":
     unittest.main()
