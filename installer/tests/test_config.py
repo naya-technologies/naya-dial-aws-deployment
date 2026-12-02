@@ -121,9 +121,18 @@ class SemanticTests(Base):
         cfg = resolved(sizing={"node_groups": {"dynamic": {"disk_gb": 100}}})
         self.assertTrue(any("disk_gb" in p for p in config.semantic_errors(cfg)))
 
-    def test_non_16_cidr_needs_subnets(self):
-        cfg = config.resolve({**copy.deepcopy(example()), "network": {"cidr": "10.8.0.0/20"}}, RELEASE)
-        self.assertTrue(any("subnet_cidrs" in p for p in config.semantic_errors(cfg)))
+    def test_subnets_are_derived_for_any_size(self):
+        self.assertEqual(config._default_subnet_cidrs("10.20.0.0/22"), {
+            "public": ["10.20.0.0/27", "10.20.0.32/27"], "private": ["10.20.1.0/24", "10.20.2.0/24"]})
+        self.assertEqual(config._default_subnet_cidrs("10.20.0.0/24"), {
+            "public": ["10.20.0.0/27", "10.20.0.32/27"], "private": ["10.20.0.64/26", "10.20.0.128/26"]})
+        self.assertIsNone(config._default_subnet_cidrs("10.20.0.0/26"))
+
+    def test_vpc_too_small_for_the_network_plugin(self):
+        small = {**copy.deepcopy(example()), "network": {"cidr": "10.8.0.0/24"}}
+        self.assertTrue(any("too small" in p for p in config.semantic_errors(config.resolve(small, RELEASE))))
+        small["kubernetes"] = {"cni": "cilium"}
+        self.assertFalse(any("too small" in p for p in config.semantic_errors(config.resolve(small, RELEASE))))
 
     def test_overlapping_subnets(self):
         cfg = resolved(network={"cidr": "10.8.0.0/20", "subnet_cidrs": {

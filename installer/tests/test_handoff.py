@@ -3,6 +3,7 @@ in a new CloudShell, and keeping Helm values someone changed by hand."""
 
 import io
 import json
+import time
 import tarfile
 import tempfile
 from pathlib import Path
@@ -70,7 +71,15 @@ class ProgressTests(Base):
         self.assertTrue(progress.run(self.steps(log), said.append))
         self.assertEqual(log, ["one", "two", "three"])
         self.assertEqual(s3.objects, {})
-        self.assertEqual(said, [])
+        self.assertEqual(said[0], "[0 of 3 steps done] now: one")
+        self.assertEqual(said[-1], "[2 of 3 steps done] now: three")
+
+    def test_a_long_step_reports_every_so_often(self):
+        said = []
+        progress = handoff.Progress(place(S3()), "apply", ["apply"])
+        progress.HEARTBEAT_SECONDS = 0.01
+        progress.run([("slow", handoff.OUTSIDE, lambda: time.sleep(0.1))], said.append)
+        self.assertTrue(any("still working on: slow (0 of 1 steps done" in line for line in said))
 
     def test_a_private_cluster_moves_to_the_vpc_and_back_and_each_part_runs_once(self):
         s3, log = S3(), []

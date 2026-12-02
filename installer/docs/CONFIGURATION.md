@@ -15,7 +15,7 @@ working examples are in [examples/](../examples/).
 | `domain.certificate_arn` | required | ISSUED ACM certificate covering every final host name. |
 | `secrets.arn` | required | ARN of the Secrets Manager secret you created. |
 | `network.provider` | `create` | `create`, `existing-vpc` or `shared-vpc` (RAM). |
-| `network.cidr`, `network.subnet_cidrs` | `10.0.0.0/16` | For `create`. Give the four subnet CIDRs when the VPC is not a /16. |
+| `network.cidr`, `network.subnet_cidrs` | `10.0.0.0/16` | For `create`. `init` asks for the range: /22 or larger, /24 with Cilium. Subnets are derived automatically unless you give `subnet_cidrs`. |
 | `network.vpc_id`, `network.subnets.private/public` | none | For existing/shared VPCs. Two subnets in two zones each. |
 | `network.exposure` | `internal` | Load balancer scheme: `internal` or `public`. |
 | `network.allowed_cidrs` | `[0.0.0.0/0]` | Up to 5 source networks allowed to reach the load balancer (HTTPS, and HTTP for the redirect). |

@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Callable
 
@@ -26,6 +27,7 @@ class Wizard:
         self._check_release = check_release            # (region, release id) -> why it cannot be used, or None
         self._ask = ask
         self.say = say
+        self.cni = "vpc-cni"
 
     # ---- primitives ---------------------------------------------------------
     def text(self, question: str, default: str = "", pattern: str | None = None, hint: str = "") -> str:
@@ -86,7 +88,9 @@ class Wizard:
         if not self.yes_no("Keep these host names?", True):
             hosts = {}
             for service in SERVICES:
-                hosts[service] = self.text(f"Host name for {service}", f"{service}.{domain['base']}")
+                name = self.text(f"Host name for {service} (a short name like {service}-dt is enough; {domain['base']} is added)",
+                                 f"{service}.{domain['base']}")
+                hosts[service] = name if "." in name else f"{name}.{domain['base']}"
             domain["hosts"] = hosts
         domain["certificate_arn"] = self.text(
             "ACM certificate ARN (must be ISSUED and cover all host names)",
@@ -94,6 +98,11 @@ class Wizard:
             hint="It looks like arn:aws:acm:<region>:<account>:certificate/<id>")
         answers["domain"] = domain
 
+        self.cni = "cilium" if self.choice(
+            "Network plugin of the cluster",
+            ["Amazon VPC CNI (default)", "Cilium (overlay network: pods do not use VPC addresses, so a /24 VPC is enough)"]) == 2 else "vpc-cni"
+        if self.cni == "cilium":
+            answers["cni"] = "cilium"
         answers["network"] = self._network()
         answers["identity"] = self._identity()
         if self.choice("How does DIAL Admin sign in to the database?",
@@ -123,18 +132,12 @@ class Wizard:
         kind = self.choice("Network", ["Create a new VPC", "Use an existing VPC", "Use a VPC shared with this account (AWS RAM)"])
         network: dict = {"provider": ["create", "existing-vpc", "shared-vpc"][kind - 1]}
         if kind == 1:
-            cidr = self.text("VPC CIDR", "10.0.0.0/16", r"\d+\.\d+\.\d+\.\d+/\d+")
-            try:
-                ipaddress.ip_network(cidr)
-            except ValueError:
-                raise InstallerError(f"{cidr} is not a valid CIDR") from None
-            if cidr != "10.0.0.0/16":
-                network["cidr"] = cidr
-                if not cidr.endswith("/16"):
-                    network["subnet_cidrs"] = {
-                        "public": [self.text("Public subnet 1 CIDR"), self.text("Public subnet 2 CIDR")],
-                        "private": [self.text("Private subnet 1 CIDR"), self.text("Private subnet 2 CIDR")],
-                    }
+            network["cidr"] = self._vpc_range()
+            if not self.yes_no("Split the range into subnets automatically (recommended)?", True):
+                network["subnet_cidrs"] = {
+                    "public": [self.text("Public subnet 1 CIDR"), self.text("Public subnet 2 CIDR")],
+                    "private": [self.text("Private subnet 1 CIDR"), self.text("Private subnet 2 CIDR")],
+                }
         else:
             network["vpc_id"] = self.text("VPC id", pattern=r"vpc-[0-9a-f]+", hint="Example: vpc-0123456789abcdef0")
             subnets = {"private": self.id_list("Private subnet ids (two Availability Zones)", "subnet", 2)}
@@ -159,6 +162,29 @@ class Wizard:
         if cidrs != ["0.0.0.0/0"]:
             network["allowed_cidrs"] = cidrs
         return network
+
+    def _vpc_range(self) -> str:
+        """The range of the new VPC: /24 or larger with Cilium, /22 or larger without. No default: it must not overlap the
+        customer's own networks, and only the customer knows them."""
+        smallest = 24 if self.cni == "cilium" else 22
+        while True:
+            cidr = self.text(f"VPC range (CIDR) for the new network, /{smallest} or larger (for example 10.20.0.0/22); it must not "
+                             "overlap your corporate network, VPN or any network that connects to DIAL",
+                             pattern=r"\d+\.\d+\.\d+\.\d+/\d+", hint="It looks like 10.20.0.0/22")
+            try:
+                net = ipaddress.ip_network(cidr)
+            except ValueError:
+                try:
+                    fixed = ipaddress.ip_network(cidr, strict=False)
+                    self.say(f"  {cidr} is not the start of a range; the range that contains it starts at {fixed}. Try {fixed}.")
+                except ValueError:
+                    self.say(f"  {cidr} is not a valid range.")
+                continue
+            if net.prefixlen > smallest:
+                self.say(f"  /{net.prefixlen} is too small; use /{smallest} or larger"
+                         + ("" if self.cni == "cilium" else " (or choose Cilium, which needs only a /24)") + ".")
+                continue
+            return cidr
 
     def _release(self, region: str) -> str:
         """The release is named by the person (as the AWS Marketplace page of the product shows it) and checked there. The
@@ -268,6 +294,8 @@ def render_config(answers: dict) -> str:
     if group_names:
         lines += ["  groups:                         # Cognito groups of the permission levels; users inherit their permissions"]
         lines += [f"    {level}: {_yaml_scalar(name)}" for level, name in group_names.items()]
+    if answers.get("cni") == "cilium":
+        lines += ["", "kubernetes:", "  cni: cilium                     # overlay network; pods do not use VPC addresses"]
     if answers.get("database"):
         lines += ["", "database:", f"  auth: {answers['database']['auth']}              # password | iam"]
     if answers.get("features"):
@@ -299,24 +327,48 @@ def _yaml_scalar(value: str) -> str:
     return json.dumps(value) if value.startswith("TODO") else value
 
 
-def write_outputs(answers: dict, directory: Path, say: Say) -> None:
+def create_secret_in_aws(name: str, region: str, values: dict, profile: str | None = None) -> str | None:
+    """Create the Secrets Manager secret and return its ARN, or None when that is not possible from here.
+    The values travel over stdin, so they never appear in a process list or on disk."""
+    command = ["aws", "secretsmanager", "create-secret", "--name", f"dial/{name}", "--secret-string", "file:///dev/stdin",
+               "--region", region, "--query", "ARN", "--output", "text"]
+    if profile:
+        command += ["--profile", profile]
+    try:
+        result = subprocess.run(command, input=json.dumps(values), capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    arn = result.stdout.strip()
+    return arn if result.returncode == 0 and arn.startswith("arn:") else None
+
+
+def write_outputs(answers: dict, directory: Path, say: Say, create_secret=None) -> None:
     config_path = directory / "dial.yaml"
     if config_path.exists():
         raise InstallerError(f"{config_path} already exists.", "Rename or delete it first; init never overwrites your config.")
+    values = None
+    if answers["secrets"]["arn"].startswith("TODO") and create_secret:
+        values = secrets_mod.generate()
+        arn = create_secret(answers["name"], answers["aws"]["region"], values)
+        if arn:
+            answers["secrets"]["arn"] = arn
+            say(f"\nCreated the secret dial/{answers['name']} in AWS Secrets Manager with random values (nothing is stored on disk).")
+        else:
+            say("\nCould not create the secret from here; the manual steps follow.")
     config_path.write_text(render_config(answers), encoding="utf-8")
     say(f"\nWrote {config_path}")
     if answers["secrets"]["arn"].startswith("TODO"):
-        say(write_secrets_file(directory, answers["name"], answers["aws"]["region"]))
+        say(write_secrets_file(directory, answers["name"], answers["aws"]["region"], values))
     say("\nNext: ./dial-install check")
 
 
-def write_secrets_file(directory: Path, name: str, region: str) -> str:
+def write_secrets_file(directory: Path, name: str, region: str, values: dict | None = None) -> str:
     path = directory / SECRETS_FILE
     if path.exists():
         raise InstallerError(f"{path} already exists.", "Delete it first if you want fresh random values.")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(secrets_mod.generate(), stream, indent=2)
+        json.dump(values or secrets_mod.generate(), stream, indent=2)
         stream.write("\n")
     return (
         f"\nWrote {path} (permissions 600) with random values for every secret DIAL needs.\n"

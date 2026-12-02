@@ -145,12 +145,12 @@
         },
         "cidr": {
           "type": "string",
-          "description": "VPC CIDR. Only for provider `create`. Default 10.0.0.0/16."
+          "description": "VPC CIDR. Only for provider `create`. A /22 or larger (a /24 or larger with Cilium). Default 10.0.0.0/16 when omitted."
         },
         "subnet_cidrs": {
           "type": "object",
           "additionalProperties": false,
-          "description": "Only for provider `create`. Required when `cidr` is not a /16.",
+          "description": "Only for provider `create`. Optional: by default two public and two private subnets are cut from `cidr` automatically.",
           "properties": {
             "public": {
               "type": "array",
