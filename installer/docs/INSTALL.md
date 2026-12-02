@@ -50,23 +50,19 @@ already contains them and needs no internet access at all, only access to AWS.
 Answer the questions; press Enter to accept the value in brackets. The DIAL version has no default: type the version exactly as the product page in AWS Marketplace shows it (for example `v202611.1`); the installer turns it into the chart tag (`2026.11.1`) and checks that it exists there and that your account can pull it. You will be asked for the region, the domain, the
 host name of every service (chat, admin, core, themes, grafana, superset, flows, flows-core: the proposal is `<service>.<your domain>`, and you can
 choose any other name for each one), the certificate ARN, whether to create a new network or use an existing one, whether the application is internal or public,
-how users sign in, and whether to support the DIAL Desktop application, and whether the environment should sleep and wake on a schedule ([SLEEP_WAKE.md](SLEEP_WAKE.md)). At the end it writes two files:
+how users sign in, and whether to support the DIAL Desktop application, and whether the environment should sleep and wake on a schedule ([SLEEP_WAKE.md](SLEEP_WAKE.md)). At the end it writes `dial.yaml` (your configuration, safe to read and edit) and creates the secret `dial/<name>` in AWS Secrets
+Manager with random passwords and keys, then puts its ARN in `dial.yaml`. Nothing secret is written to disk.
 
-- `dial.yaml` - your configuration. Safe to read and edit.
-- `dial-secrets.json` - random passwords and keys DIAL needs.
+### If the secret could not be created from here
 
-### Create the secret (one command)
-
-`init` prints a command like this. Run it exactly as printed:
+When the place you run `init` cannot reach Secrets Manager, `init` says so and writes `dial-secrets.json` instead, with the
+command to run from a place that can:
 
 ```
 aws secretsmanager create-secret --name dial/<name> --secret-string file://dial-secrets.json --region <region>
 ```
 
-It answers with an **ARN** (`arn:aws:secretsmanager:...`). Then:
-
-1. Open `dial.yaml` (`nano dial.yaml`) and paste the ARN after `arn:` under `secrets:` (replace the TODO text).
-2. Delete the secrets file: `rm dial-secrets.json`.
+Paste the ARN it answers with after `arn:` under `secrets:` in `dial.yaml`, then `rm dial-secrets.json`.
 
 Never change the secret's values after DIAL is installed.
 

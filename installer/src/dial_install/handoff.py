@@ -26,6 +26,8 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -103,7 +105,29 @@ def here(ctx: Context) -> str:
 
 
 # ---- progress of a command -------------------------------------------------------------------------------------------------
+class _Heartbeat:
+    """Says "still working" every so often while one long step runs, so a quiet screen is not mistaken for a hang."""
+
+    def __init__(self, speak: Callable[[], None], seconds: float) -> None:
+        self._speak = speak
+        self._seconds = seconds
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._seconds):
+            self._speak()
+
+
 class Progress:
+    HEARTBEAT_SECONDS = 300                                    # a progress line every 5 minutes during a long step
+
     """The steps of one command and what they handed over to each other, kept in S3 between the two places."""
 
     def __init__(self, ctx: Context, command: str, argv: list[str] | None = None) -> None:
@@ -145,6 +169,7 @@ class Progress:
 
     def run(self, steps: list[tuple[str, str, Callable[[], None]]], say: Say) -> bool:
         """Run the steps in order, skipping those already done. Returns False when it stopped to continue elsewhere."""
+        total = len(steps)
         for name, place, action in steps:
             if self.done(name):
                 continue
@@ -152,12 +177,19 @@ class Progress:
                 self.save()
                 say(instructions(self.ctx, place, self.command_line()))
                 return False
+            say(f"[{len(self.state['done'])} of {total} steps done] now: {name}")
+            beat = _Heartbeat(lambda: say(f"  ... still working on: {name} ({len(self.state['done'])} of {total} steps done, "
+                                          f"{(time.monotonic() - started) // 60:.0f} min so far)"), self.HEARTBEAT_SECONDS)
+            started = time.monotonic()
+            beat.start()
             try:
                 action()
             except Exception:
                 if self.state["done"]:
                     self.save()                          # the next run continues after the steps that are done
                 raise
+            finally:
+                beat.stop()
             self.mark(name)
         self.finish()
         self.finished = True

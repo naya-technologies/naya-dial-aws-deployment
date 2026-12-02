@@ -33,7 +33,7 @@ Every command that reads `dial.yaml` accepts the same options:
 
 | Command | What it does | Changes AWS? | Extra options |
 |---|---|---|---|
-| `init` | Asks a few questions, writes `dial.yaml` and `dial-secrets.json`. Never overwrites a config. | No | none |
+| `init` | Asks a few questions, writes `dial.yaml`, and creates the Secrets Manager secret itself (`dial-secrets.json` only if that is not possible). Never overwrites a config. | No | none |
 | `adopt` | Takes over an installation made by the earlier installer: finds it, reads its stacks and the live DIAL settings, creates the secret `dial/<name>` from them and writes `dial.yaml`. Nothing is rebuilt; continue with `upgrade --with-infra`. Details: [docs/UPGRADE.md](docs/UPGRADE.md#an-installation-made-by-the-earlier-installer). | Creates the secret, grants you cluster access | `--stack <name>`, `--region <region>`, `-c`, `--profile`, `-y` |
 | `install-tools` | Downloads `kubectl`, `helm` and `crane` (checksum verified). Not needed with the `-offline-` package. | No | none |
 | `check` | Verifies tools, credentials, secret, certificate, chart, quotas, images. | No | common |

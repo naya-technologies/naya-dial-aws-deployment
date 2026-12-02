@@ -54,7 +54,7 @@ class WizardTests(Base):
 
     def test_simple_flow(self):
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
-                                   "1", "", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
+                                   "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
         text = wizard.render_config(answers)
         path = self.write(text)
         cfg = config.resolve(config.load(path), RELEASE)          # passes full schema validation
@@ -67,7 +67,7 @@ class WizardTests(Base):
                  "h-grafana.example.org", "h-superset.example.org", "h-flows.example.org", "h-flows-core.example.org"]
         answers = self.run_wizard([
             "corp", "us-east-1", "2026.10.4", "example.org", "n", *hosts, CERT,
-            "2", "vpc-0123456789abcdef0", "subnet-0a1,subnet-0b2", "subnet-0c3,subnet-0d4",
+            "1", "2", "vpc-0123456789abcdef0", "subnet-0a1,subnet-0b2", "subnet-0c3,subnet-0d4",
             "2", "10.0.0.0/8, 172.16.0.0/12",
             "2", "CorpIdP", "https://idp.example.org/metadata.xml", "y",
             "2", "n", "n", "n", "n", "", SECRET])
@@ -82,19 +82,19 @@ class WizardTests(Base):
         self.assertEqual(config.semantic_errors(cfg), [])
 
     def test_desktop_support_is_a_question_and_defaults_to_no(self):
-        off = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "y", "", "", "y", "", SECRET])
+        off = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "", "", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(off))), RELEASE)
         self.assertFalse(cfg["features"]["desktop_app"])
         self.assertNotIn("desktop_app", wizard.render_config(off))
 
     def test_saying_yes_writes_the_flag(self):
-        on = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "y", "y", "n", "y", "", SECRET])
+        on = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "y", "n", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(on))), RELEASE)
         self.assertTrue(cfg["features"]["desktop_app"])
         self.assertTrue(cfg["features"]["analytics"])
 
     def test_both_features_can_be_changed_together(self):
-        both = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "n", "y", "n", "y", "", SECRET])
+        both = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "n", "y", "n", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(both))), RELEASE)
         self.assertEqual((cfg["features"]["analytics"], cfg["features"]["desktop_app"]), (False, True))
 
@@ -103,14 +103,14 @@ class WizardTests(Base):
 
     def test_the_release_is_asked_for_checked_in_the_marketplace_and_never_offered(self):
         asked = []
-        answers = self.run_with_check(["acme", "us-east-1", "2026.11.1", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "y", "n", "n",
+        answers = self.run_with_check(["acme", "us-east-1", "2026.11.1", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "n", "n",
                                        "y", "", SECRET], lambda region, release: asked.append((region, release)))
         self.assertEqual(answers["release"], "2026.11.1")
         self.assertEqual(asked, [("us-east-1", "2026.11.1")])
 
     def test_the_version_is_typed_as_the_marketplace_page_shows_it(self):
         asked = []
-        answers = self.run_with_check(["acme", "us-east-1", "v202611.1", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "y", "n", "n",
+        answers = self.run_with_check(["acme", "us-east-1", "v202611.1", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "n", "n",
                                        "y", "", SECRET], lambda region, release: asked.append(release))
         self.assertEqual(answers["release"], "2026.11.1")          # the chart tag
         self.assertEqual(asked, ["2026.11.1"])
@@ -118,56 +118,89 @@ class WizardTests(Base):
     def test_a_version_that_is_not_in_the_listing_is_refused_with_the_reason_and_asked_again(self):
         def check(region, release):
             return None if release == "2026.11.1" else f"{release} is not in the listing"
-        answers = self.run_with_check(["acme", "us-east-1", "2026.12.9", "n", "2026.11.1", "dial.acme.example", "y", CERT, "1", "", "1", "", "1",
+        answers = self.run_with_check(["acme", "us-east-1", "2026.12.9", "n", "2026.11.1", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1",
                                        "1", "y", "n", "n", "y", "", SECRET], check)
         self.assertEqual(answers["release"], "2026.11.1")
 
     def test_it_can_be_used_anyway_when_it_cannot_be_checked(self):
-        answers = self.run_with_check(["acme", "us-east-1", "2026.11.1", "y", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "y",
+        answers = self.run_with_check(["acme", "us-east-1", "2026.11.1", "y", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y",
                                        "n", "n", "y", "", SECRET], lambda region, release: "no credentials")
         self.assertEqual(answers["release"], "2026.11.1")
 
     def test_a_version_must_look_like_one(self):
-        answers = self.run_wizard(["acme", "us-east-1", "latest", "newest", "2026.11.1", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1",
+        answers = self.run_wizard(["acme", "us-east-1", "latest", "newest", "2026.11.1", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1",
                                    "y", "n", "n", "y", "", SECRET])
         self.assertEqual(answers["release"], "2026.11.1")
 
     def test_a_schedule_is_asked_with_defaults(self):
-        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "y", "n",
+        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "n",
                                    "y", "", "", "", "", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(answers))), RELEASE)
         self.assertEqual(cfg["power"]["schedule"], {"sleep": "19:30", "wake": "08:40", "days": "SUN-THU", "timezone": "Asia/Jerusalem"})
 
     def test_a_schedule_can_be_changed_and_bad_times_are_asked_again(self):
-        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "y", "n",
+        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "n",
                                    "y", "25:00", "20:15", "07:05", "MON-FRI", "UTC", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(answers))), RELEASE)
         self.assertEqual(cfg["power"]["schedule"], {"sleep": "20:15", "wake": "07:05", "days": "MON-FRI", "timezone": "UTC"})
 
     def test_without_a_schedule_the_control_is_still_created(self):
-        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
+        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(answers))), RELEASE)
         self.assertEqual(cfg["power"], {"enabled": True, "lambda_network": "auto"})
 
     def test_group_names_default_and_can_be_changed(self):
-        default = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
+        default = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(default))), RELEASE)
         self.assertEqual(cfg["identity"]["groups"], {"user": "user", "developer": "developer", "admin": "admin"})
-        named = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "y", "n", "n", "y",
+        named = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "n", "n", "y",
                                  "n", "dial-users", "bad name!", "dial-devs", "dial-admins", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(named))), RELEASE)
         self.assertEqual(cfg["identity"]["groups"], {"user": "dial-users", "developer": "dial-devs", "admin": "dial-admins"})
 
     def test_blank_secret_arn_leaves_a_todo_that_check_refuses(self):
-        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "y", "n", "n", "y", "", ""])
+        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "n", "n", "y", "", ""])
         path = self.write(wizard.render_config(answers))
         with self.assertRaises(InstallerError) as raised:
             config.load(path)
         self.assertIn("secrets.arn", raised.exception.message)
 
+    def test_cilium_accepts_a_24_and_derives_subnets(self):
+        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
+                                   "2", "1", "10.30.0.0/24", "", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
+        cfg = config.resolve(config.load(self.write(wizard.render_config(answers))), RELEASE)
+        self.assertEqual(cfg["kubernetes"]["cni"], "cilium")
+        self.assertEqual(cfg["network"]["subnet_cidrs"]["private"], ["10.30.0.64/26", "10.30.0.128/26"])
+        self.assertEqual(config.semantic_errors(cfg), [])
+
+    def test_manual_subnets(self):
+        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
+                                   "1", "1", "10.20.0.0/22", "n", "10.20.0.0/26", "10.20.0.64/26", "10.20.1.0/24", "10.20.2.0/24",
+                                   "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
+        cfg = config.resolve(config.load(self.write(wizard.render_config(answers))), RELEASE)
+        self.assertEqual(cfg["network"]["subnet_cidrs"]["public"], ["10.20.0.0/26", "10.20.0.64/26"])
+
+    def test_short_host_names_get_the_base_domain(self):
+        hosts = [f"{n}-dt" for n in ("chat", "admin", "core", "themes", "grafana", "superset", "flows", "flows-core")]
+        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "example.org", "n", *hosts, CERT,
+                                   "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
+        self.assertEqual(answers["domain"]["hosts"]["chat"], "chat-dt.example.org")
+        self.assertEqual(answers["domain"]["hosts"]["flows-core"], "flows-core-dt.example.org")
+
+    def test_init_creates_the_secret_itself(self):
+        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
+                                   "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "n", "n", "y", "", ""])
+        with tempfile.TemporaryDirectory() as directory:
+            seen = []
+            wizard.write_outputs(answers, Path(directory), lambda *_: None,
+                                 lambda name, region, values: seen.append(values) or "arn:aws:secretsmanager:us-east-1:1:secret:dial/acme-x")
+            self.assertEqual(len(seen), 1)
+            self.assertFalse((Path(directory) / "dial-secrets.json").exists())
+            self.assertIn("arn:aws:secretsmanager", (Path(directory) / "dial.yaml").read_text())
+
     def test_reasks_on_bad_input(self):
         answers = self.run_wizard(["BAD NAME", "acme", "us-east-1", "2026.10.4", "nodomain", "dial.acme.example", "y", "bad-arn", CERT,
-                                   "1", "", "1", "", "9", "1", "1", "y", "n", "n", "y", "", SECRET])
+                                   "1", "1", "bad", "10.20.0.0/28", "10.20.0.0/22", "", "1", "", "9", "1", "1", "y", "n", "n", "y", "", SECRET])
         self.assertEqual(answers["name"], "acme")
         self.assertEqual(answers["domain"]["base"], "dial.acme.example")
 
@@ -184,7 +217,7 @@ class WizardTests(Base):
     def test_init_never_overwrites_config(self):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "dial.yaml").write_text("keep me")
-            answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
+            answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
             with self.assertRaises(InstallerError):
                 wizard.write_outputs(answers, Path(directory), lambda _m: None)
             self.assertEqual((Path(directory) / "dial.yaml").read_text(), "keep me")

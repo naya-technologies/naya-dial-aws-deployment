@@ -180,7 +180,8 @@ def _restore_config_if_missing(args: argparse.Namespace) -> None:
 def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "init":
         answers = wizard.Wizard(check_release=lambda region, release: _release_problem(region, release, getattr(args, "profile", None))).run()
-        wizard.write_outputs(answers, Path.cwd(), print)
+        wizard.write_outputs(answers, Path.cwd(), print, lambda name, region, values: wizard.create_secret_in_aws(
+            name, region, values, getattr(args, "profile", None)))
         return 0
     if args.command == "releases":
         return workflow.cmd_releases(None, None, print)

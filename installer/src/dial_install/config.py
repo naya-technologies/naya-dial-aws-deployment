@@ -202,6 +202,7 @@ def semantic_errors(cfg: dict) -> list[str]:
     elif "pod_cidr" in kube:
         problems.append("kubernetes.pod_cidr: only valid with kubernetes.cni `cilium`")
     if network["provider"] == "create":
+        problems.extend(_vpc_size_problems(network, kube["cni"]))
         problems.extend(_subnet_cidr_problems(network))
         for forbidden in ("vpc_id", "subnets"):
             if forbidden in network:
@@ -225,17 +226,43 @@ def semantic_errors(cfg: dict) -> list[str]:
     return problems
 
 
+MIN_PREFIX = {"vpc-cni": 22, "cilium": 24}       # the smallest VPC a new network may have, by network plugin (a /22, a /24)
+
+
 def _default_subnet_cidrs(cidr: str) -> dict | None:
+    """Two public and two private subnets cut from the VPC range, whatever its size.
+
+    A /16 keeps the layout this installer always used (public 1 and 2, private 10 and 11, each a /24). Smaller ranges: the two
+    public subnets (load balancer, NAT) are a /27 each at the start of the range, the two private ones (nodes, and with the
+    VPC CNI the pods) come next, each a quarter of the range (a /24 in a /22, a /26 in a /24), the rest stays free."""
     try:
         net = ipaddress.ip_network(cidr)
     except ValueError:
         return None
-    if net.version != 4 or net.prefixlen != 16:
+    if net.version != 4 or net.prefixlen > 25:
         return None
     base = net.network_address.packed
-    def sub(third: int) -> str:
-        return f"{base[0]}.{base[1]}.{third}.0/24"
-    return {"public": [sub(1), sub(2)], "private": [sub(10), sub(11)]}
+    if net.prefixlen == 16:
+        def sub(third: int) -> str:
+            return f"{base[0]}.{base[1]}.{third}.0/24"
+        return {"public": [sub(1), sub(2)], "private": [sub(10), sub(11)]}
+    public = [f"{net.network_address + offset}/27" for offset in (0, 32)]
+    size = 1 << (32 - (net.prefixlen + 2))                     # a quarter of the range
+    start = ((64 + size - 1) // size) * size                   # the first aligned address after the public subnets
+    private = [f"{net.network_address + start + index * size}/{net.prefixlen + 2}" for index in range(2)]
+    return {"public": public, "private": private}
+
+
+def _vpc_size_problems(network: dict, cni: str) -> list[str]:
+    try:
+        net = ipaddress.ip_network(network["cidr"])
+    except ValueError:
+        return []                                              # reported by the subnet check
+    smallest = MIN_PREFIX[cni]
+    if net.prefixlen > smallest:
+        return [f"network.cidr: {network['cidr']} is too small; use /{smallest} or larger "
+                f"({'with Cilium' if cni == 'cilium' else 'with the Amazon VPC CNI (the default); /24 is enough with Cilium'})"]
+    return []
 
 
 def _subnet_cidr_problems(network: dict) -> list[str]:
@@ -245,7 +272,7 @@ def _subnet_cidr_problems(network: dict) -> list[str]:
         return [f"network.cidr: {network['cidr']!r} is not a valid CIDR"]
     subnets = network.get("subnet_cidrs")
     if not subnets:
-        return ["network.subnet_cidrs: required when network.cidr is not a /16 (give 2 public and 2 private CIDRs)"]
+        return ["network.subnet_cidrs: could not be worked out from network.cidr (give 2 public and 2 private CIDRs)"]
     problems = []
     seen: list[ipaddress.IPv4Network] = []
     for kind in ("public", "private"):
