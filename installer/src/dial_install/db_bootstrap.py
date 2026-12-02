@@ -12,7 +12,7 @@ from typing import Callable
 
 import yaml
 
-from . import ROOT
+from . import ROOT, evaluation
 from .context import Context
 from .errors import CommandError, InstallerError
 
@@ -46,6 +46,8 @@ def uses_jdbc_bootstrap(ctx: Context, effective_values: dict) -> bool:
 
 
 def requires_psql(ctx: Context, effective_values: dict) -> bool:
+    if evaluation.enabled(effective_values):
+        return True                                   # the evaluation databases are made with psql in every mode
     needed = uses_postgres_licensing(effective_values) or ctx.cfg["database"]["auth"] == "iam"
     return needed and not uses_jdbc_bootstrap(ctx, effective_values)
 
@@ -91,7 +93,8 @@ def image(ctx: Context, effective_values: dict | None = None) -> str:
 
 
 def manifests(
-    ctx: Context, bootstrap_image: str, *, core: bool = False, admin: bool = True, core_image: str | None = None
+    ctx: Context, bootstrap_image: str, *, core: bool = False, admin: bool = True, core_image: str | None = None,
+    evaluation_db: bool = False,
 ) -> dict[str, dict]:
     namespace = ctx.release["helm_release"]["namespace"]
     database = ctx.outputs["database"]
@@ -134,7 +137,10 @@ def manifests(
             "command": ["java", "-cp", "/app/lib/*"],
             "args": ["com.epam.aidial.core.server.security.LicensingDatabaseBootstrap"],
         })
-    elif core or admin:
+    script = "" if core_image else (core_script() if core else "") + (admin_script() if admin else "")
+    if evaluation_db:
+        script += evaluation.sql_script()
+    if script:
         containers.append({
             "name": "psql", "image": bootstrap_image, "imagePullPolicy": "IfNotPresent",
             "securityContext": security,
@@ -144,16 +150,19 @@ def manifests(
                 {"name": "PGPORT", "value": str(database.get("DBPort", "5432"))},
                 {"name": "PGDATABASE", "value": database["DBName"]},
                 *admin_environment,
+                *([{"name": "EF_DATABASE_PASSWORD", "valueFrom": {"secretKeyRef": {"name": f"{NAME}-db", "key": "ef_password"}}}]
+                  if evaluation_db else []),
             ],
             "volumeMounts": mounts,
             "command": ["/bin/sh", "-ec"],
-            "args": [(core_script() if core else "") + (admin_script() if admin else "")],
+            "args": [script],
         })
     return {
         "secret": {
             "apiVersion": "v1", "kind": "Secret", "type": "Opaque",
             "metadata": {"name": f"{NAME}-db", "namespace": namespace, "labels": labels},
-            "stringData": {"password": ctx.secret["db_master_password"]},
+            "stringData": {"password": ctx.secret["db_master_password"],
+                           **({"ef_password": evaluation.database_password(ctx)} if evaluation_db else {})},
         },
         "configmap": {
             "apiVersion": "v1", "kind": "ConfigMap",
@@ -185,14 +194,17 @@ def run(ctx: Context, effective_values: dict, say: Callable[[str], None]) -> Non
     namespace = ctx.release["helm_release"]["namespace"]
     core = uses_postgres_licensing(effective_values)
     admin = ctx.cfg["database"]["auth"] == "iam"
+    evaluation_db = evaluation.enabled(effective_values)
     core_image = None
     if uses_jdbc_bootstrap(ctx, effective_values):
         core_image_values = effective_values["dial"]["core"]["image"]
         core_image = f"{core_image_values['registry']}/{core_image_values['repository']}:{core_image_values['tag']}"
     bootstrap_image = image(ctx, effective_values) if requires_psql(ctx, effective_values) else ""
-    docs = manifests(ctx, bootstrap_image, core=core, admin=admin, core_image=core_image)
+    docs = manifests(ctx, bootstrap_image, core=core, admin=admin, core_image=core_image, evaluation_db=evaluation_db)
     if core:
         say("  Provisioning dialcore and its IAM database role")
+    if evaluation_db:
+        say("  Creating the databases of the evaluation components")
     if admin:
         say(f"  Creating the PostgreSQL role '{ctx.cfg['database']['iam_user']}' for the IAM login")
 

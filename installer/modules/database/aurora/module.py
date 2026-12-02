@@ -27,8 +27,11 @@ def before_helm(ctx, say):
     """Prepare Core licensing storage and the optional Admin IAM role before Helm starts the pods."""
     from dial_install import db_bootstrap, deploy, values
     effective = values.effective(ctx, deploy.chart_defaults(ctx))
-    if ctx.cfg["database"]["auth"] == "iam" or db_bootstrap.uses_postgres_licensing(effective):
+    from dial_install import evaluation
+    if ctx.cfg["database"]["auth"] == "iam" or db_bootstrap.uses_postgres_licensing(effective) or evaluation.enabled(effective):
         db_bootstrap.run(ctx, effective, say)
+    if evaluation.enabled(effective):
+        evaluation.create_secrets(ctx, say)
 
 
 def parameters(ctx):
