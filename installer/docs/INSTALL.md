@@ -167,6 +167,18 @@ CloudShell may delete your files (a VPC environment always does). Nothing is los
 your installation's S3 bucket. In a new CloudShell, unpack the installer and run the command you want; it finds your installation
 and asks to use it.
 
+## If CloudShell logs you out in the middle
+
+CloudShell sessions last a limited time, and the installation can take longer. Nothing is lost: CloudFormation keeps creating what it was
+asked to create. Open CloudShell again, go to the installer folder and run:
+
+```
+./dial-install apply --continue
+```
+
+It shows what is done and what is still running, waits for it, and carries on until everything is finished, without asking questions.
+Everything it prints is also kept in `~/.dial-install/logs/`.
+
 ## If something fails
 
 - Read the message: it says what to fix. Then run the same command again.
