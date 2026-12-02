@@ -62,6 +62,8 @@ def _parser() -> argparse.ArgumentParser:
     common(apply)
     apply.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     apply.add_argument("--dry-run", action="store_true", help="print the commands instead of running them")
+    apply.add_argument("--continue", dest="continue_run", action="store_true",
+                       help="carry on an installation that was interrupted (for example when CloudShell logged you out); no questions")
     apply.add_argument("--allow-missing-images", type=int, default=0, metavar="N",
                        help="continue when up to N images cannot be copied (default 0); the affected components stay down")
 
@@ -134,6 +136,26 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _logging_print(command: str):
+    """print, and the same lines into ~/.dial-install/logs/<command>-<time>.log (kept to read after a disconnect)."""
+    import time
+    directory = Path.home() / ".dial-install" / "logs"
+    path = directory / f"{command}-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        log = path.open("a", encoding="utf-8")
+    except OSError:
+        return print
+    if command in ("apply", "upgrade", "add-ons"):
+        print(f"(Everything shown here is also written to {path})")
+
+    def say(message: str = "") -> None:
+        print(message, flush=True)
+        log.write(message + "\n")
+        log.flush()
+    return say
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "remove":                     # alias of uninstall
@@ -204,6 +226,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         config_path=Path(args.config),
         profile=args.profile,
         assume_yes=getattr(args, "yes", False),
+        continue_run=getattr(args, "continue_run", False),
         dry_run=getattr(args, "dry_run", False),
         release=getattr(args, "release", None),
         chart_path=Path(args.chart) if getattr(args, "chart", None) else None,
@@ -216,6 +239,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         addon_settings=_addon_settings(args),
     )
     runner = Runner(dry_run=options.dry_run)
+    say = _logging_print(args.command)
     commands = {
         "check": workflow.cmd_check,
         "plan": workflow.cmd_plan,
@@ -230,11 +254,11 @@ def _dispatch(args: argparse.Namespace) -> int:
         if args.command == "add-ons":
             action = {"list": workflow.cmd_addons_list, "install": workflow.cmd_addons_install,
                       "upgrade": workflow.cmd_addons_upgrade, "remove": workflow.cmd_addons_remove}[args.addon_action]
-            return action(options, runner, print)
+            return action(options, runner, say)
         if args.command in ("sleep", "wake"):
-            return workflow.cmd_power(options, runner, print, args.command)
+            return workflow.cmd_power(options, runner, say, args.command)
         if args.command == "grant-access":
-            return workflow.cmd_grant_access(options, runner, print, args.principal_arn)
-        return commands[args.command](options, runner, print)
+            return workflow.cmd_grant_access(options, runner, say, args.principal_arn)
+        return commands[args.command](options, runner, say)
     except CommandError as error:
         raise InstallerError(error.message) from error

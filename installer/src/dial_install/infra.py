@@ -6,6 +6,7 @@ with the right credentials can re-read the outputs; nothing is stored locally.
 
 from __future__ import annotations
 
+import time
 from typing import Callable
 
 from . import __version__
@@ -22,6 +23,8 @@ _BLOCKING_STATES = {
 
 _MAX_INLINE_TEMPLATE_BYTES = 51_200
 REVISION_TAG = "dial-install:infra-revision"
+POLL_SECONDS = 30                                              # how often a stack that is still changing is looked at
+REPORT_SECONDS = 300                                           # and how often the customer is told it is still going
 
 
 class Pending(dict):
@@ -51,9 +54,6 @@ def state_findings(ctx: Context, modules: list[Module]) -> list[Finding]:
         if status in _BLOCKING_STATES:
             findings.append(fail(module.slot, f"stack {stack} is in state {status}",
                                  "Open CloudFormation, read the failed events, delete the stack, then run again."))
-        elif status.endswith("_IN_PROGRESS"):
-            findings.append(fail(module.slot, f"stack {stack} is still changing ({status})",
-                                 "Wait for it to finish, then run again."))
     return findings
 
 
@@ -117,7 +117,42 @@ def load_outputs(ctx: Context, modules: list[Module]) -> None:
         ctx.outputs[module.slot] = outputs
 
 
+def _describe(status: str | None) -> str:
+    if status is None:
+        return "not started"
+    if status.endswith("_IN_PROGRESS"):
+        return f"still being worked on by CloudFormation ({status})"
+    return "done" if status.endswith("_COMPLETE") and "ROLLBACK" not in status else f"needs attention ({status})"
+
+
+def resume_summary(ctx: Context, modules: list[Module], say: Callable[[str], None]) -> None:
+    """When an earlier run left stacks behind, say where it stands before continuing."""
+    states = [(module, stack_status(ctx, ctx.stack_name(module.slot))) for module in modules if module.stack_file]
+    if not any(status for _, status in states):
+        return
+    say("An earlier run of this installation was found. Where it stands:")
+    for module, status in states:
+        say(f"  {module.slot:<10} {_describe(status)}")
+    say("Continuing with what is not done yet.\n")
+
+
+def wait_for_stack(ctx: Context, stack: str, say: Callable[[str], None]) -> str | None:
+    """Wait while CloudFormation still works on a stack (started by a run whose session ended). Returns the final status."""
+    waited = 0
+    last_said = 0
+    while True:
+        status = stack_status(ctx, stack)
+        if status is None or not status.endswith("_IN_PROGRESS") or ctx.cloud.runner.dry_run:
+            return status
+        if waited == 0 or waited - last_said >= REPORT_SECONDS:
+            say(f"  {stack} is still being worked on by CloudFormation ({status}); waiting for it ({waited // 60} min so far) ...")
+            last_said = waited
+        time.sleep(POLL_SECONDS)
+        waited += POLL_SECONDS
+
+
 def deploy(ctx: Context, modules: list[Module], say: Callable[[str], None]) -> None:
+    resume_summary(ctx, modules, say)
     for module in modules:
         stack = ctx.stack_name(module.slot)
         if not module.stack_file:
@@ -140,6 +175,10 @@ def deploy(ctx: Context, modules: list[Module], say: Callable[[str], None]) -> N
 
 
 def _deploy_stack(ctx: Context, module: Module, stack: str, params: dict[str, str], say: Callable[[str], None]) -> None:
+    status = wait_for_stack(ctx, stack, say)                   # carries on from a run whose session ended
+    if status in _BLOCKING_STATES:
+        raise InstallerError(f"CloudFormation stack {stack} is in state {status}.",
+                             "Open CloudFormation, read the failed events, delete the stack, then run again.")
     argv = [
         "cloudformation", "deploy",
         "--stack-name", stack,

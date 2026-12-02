@@ -9,7 +9,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .errors import CommandError, SessionExpired, is_session_problem
 from .runner import Result, Runner
+
+
+def _expired_check(result: Result) -> None:
+    """A failed probe (check=False) must not be read as "does not exist" when the login simply ran out."""
+    if result.returncode != 0 and is_session_problem(result.stderr or ""):
+        raise SessionExpired()
 
 
 class Cloud:
@@ -28,12 +35,25 @@ class Cloud:
 
     def aws(self, *args: str, write: bool = False, check: bool = True, region: str | None = None,
             stream: bool = False) -> Result:
-        return self.runner.run(self._aws_argv(list(args), region), write=write, check=check, stream=stream)
+        try:
+            result = self.runner.run(self._aws_argv(list(args), region), write=write, check=check, stream=stream)
+        except CommandError as error:
+            if is_session_problem(error.stderr):
+                raise SessionExpired() from error
+            raise
+        _expired_check(result)
+        return result
 
     def aws_json(self, *args: str, region: str | None = None, check: bool = True) -> Any:
-        result = self.runner.run(
-            self._aws_argv([*args, "--output", "json"], region), check=check
-        )
+        try:
+            result = self.runner.run(
+                self._aws_argv([*args, "--output", "json"], region), check=check
+            )
+        except CommandError as error:
+            if is_session_problem(error.stderr):
+                raise SessionExpired() from error
+            raise
+        _expired_check(result)
         if result.returncode != 0 or not result.stdout.strip():
             return None
         return json.loads(result.stdout)

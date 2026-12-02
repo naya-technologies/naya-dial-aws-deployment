@@ -245,7 +245,7 @@ class LicenseManagerRoleTests(Base):
 
 class InfraTests(Base):
     def test_blocking_stack_states(self):
-        for state, blocked in (("ROLLBACK_COMPLETE", True), ("CREATE_IN_PROGRESS", True), ("UPDATE_COMPLETE", False)):
+        for state, blocked in (("ROLLBACK_COMPLETE", True), ("CREATE_IN_PROGRESS", False), ("UPDATE_COMPLETE", False)):
             ctx = make_ctx(responses={("aws", "cloudformation", "describe-stacks"): ok_json({"Stacks": [{"StackStatus": state}]})})
             found = infra.state_findings(ctx, modules.select(ctx.cfg)[:1])
             self.assertEqual(bool(found), blocked, state)
