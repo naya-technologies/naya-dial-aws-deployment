@@ -259,7 +259,8 @@ class ApplyTests(Base):
     def run_apply(self, runner, **kw):
         say = Capture()
         with patched_tools(), mock.patch.object(tools, "which", side_effect=lambda tool: f"/usr/bin/{tool}"), \
-                mock.patch.object(tools, "download_text", return_value=KNATIVE_SAMPLE), mock.patch("time.sleep"):
+                mock.patch.object(tools, "download_text", return_value=KNATIVE_SAMPLE), mock.patch("time.sleep"), \
+                mock.patch.object(workflow, "installation_state", return_value=workflow.NEW):
             code = workflow.cmd_apply(options(**kw), runner, say, ask=lambda _p: "y")
         return code, say
 

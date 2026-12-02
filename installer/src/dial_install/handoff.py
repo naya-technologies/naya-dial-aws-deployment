@@ -229,6 +229,14 @@ def outputs_from_state(ctx: Context) -> dict | None:
 
 
 # ---- what the other place needs --------------------------------------------------------------------------------------------
+def save_log(ctx: Context, path: Path | None, command: str) -> None:
+    """The record of the installation (what the screen showed) in the installation's bucket. Lines that mention a password are left out."""
+    if not path or not path.is_file() or ctx.cloud.runner.dry_run:
+        return
+    lines = [line for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if "password" not in line.lower()]
+    _put(ctx, f"logs/{time.strftime('%Y%m%d-%H%M%S')}-{command}.log", ("\n".join(lines) + "\n").encode())
+
+
 def save_config(ctx: Context, path: Path) -> None:
     """`dial.yaml` (it holds no secret) in S3, so a new CloudShell finds it again."""
     if path.is_file() and not ctx.cloud.runner.dry_run:
