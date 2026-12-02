@@ -124,11 +124,29 @@ def from_local_chart(chart_dir: Path, source: str | None = None) -> dict:
     return merged
 
 
+_PAGE = re.compile(r"^v?(\d{4})(\d{2})\.(\d+)$")           # as the AWS Marketplace page shows it: v202611.1
+_TAG = re.compile(r"^\d{4}\.\d{1,2}\.\d+(-[A-Za-z0-9.]+)?$")     # the chart tag: 2026.11.1
+
+
+def normalize(text: str) -> str:
+    """The release id (the chart tag) from what a person types: the version as the Marketplace page shows it (`v202611.1`,
+    year, two-digit month, number) or the tag itself (`2026.11.1`)."""
+    text = text.strip()
+    page = _PAGE.match(text)
+    if page:
+        return f"{page.group(1)}.{int(page.group(2))}.{int(page.group(3))}"
+    return text.removeprefix("v") if _TAG.match(text.removeprefix("v")) else text
+
+
+def looks_like_a_version(text: str) -> bool:
+    return bool(_PAGE.match(text.strip()) or _TAG.match(text.strip().removeprefix("v")))
+
+
 def resolve(requested: str | None, cloud: Cloud, login: Callable[[], None], source: str | None = None) -> dict:
     """Return installer defaults merged with the manifest of the requested release."""
     defaults = load_defaults()
     source, repository = chart_repository(defaults, source)
-    release_id = requested or "latest"
+    release_id = normalize(requested) if requested else "latest"
     if release_id == "latest":
         release_id = bundled_index()["latest"]
     manifest = load_bundled(release_id)
