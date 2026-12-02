@@ -9,7 +9,6 @@ import re
 from pathlib import Path
 from typing import Callable
 
-from . import releases
 from . import secrets as secrets_mod
 from .config import SERVICES
 from .errors import InstallerError
@@ -22,7 +21,9 @@ _PLACEHOLDER_ARN = "TODO: paste the ARN printed by the create-secret command"
 
 
 class Wizard:
-    def __init__(self, ask: Ask = input, say: Say = print) -> None:
+    def __init__(self, ask: Ask = input, say: Say = print,
+                 check_release: Callable[[str, str], str | None] | None = None) -> None:
+        self._check_release = check_release            # (region, release id) -> why it cannot be used, or None
         self._ask = ask
         self.say = say
 
@@ -75,10 +76,7 @@ class Wizard:
         region_default = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
         answers["aws"] = {"region": self.text("AWS region", region_default, r"[a-z]{2}(-[a-z]+)+-[0-9]")}
 
-        index = releases.bundled_index()
-        say("Available DIAL releases in this package: " + ", ".join(index["releases"]))
-        answers["release"] = self.text("DIAL release to install (any release published in AWS Marketplace also works)",
-                                       index["latest"], r"[A-Za-z0-9][A-Za-z0-9._-]*")
+        answers["release"] = self._release(answers["aws"]["region"])
 
         domain: dict = {"base": self.text("Base domain (chat., admin., core. ... are created under it)",
                                           pattern=r"[a-z0-9.-]+\.[a-z]{2,}", hint="Example: dial.example.com")}
@@ -161,6 +159,21 @@ class Wizard:
         if cidrs != ["0.0.0.0/0"]:
             network["allowed_cidrs"] = cidrs
         return network
+
+    def _release(self, region: str) -> str:
+        """The release is named by the person (as the AWS Marketplace page of the product shows it) and checked there. The
+        registry of the listing does not allow subscribers to list versions, so nothing is offered, remembered or guessed."""
+        self.say("\nWhich DIAL version? Use the version shown on the product page in AWS Marketplace (for example 2026.11.1).")
+        while True:
+            release = self.text("DIAL version to install", pattern=r"[0-9]{4}\.[0-9]{1,2}\.[0-9]+(-[A-Za-z0-9.]+)?",
+                                hint="It looks like 2026.11.1")
+            problem = self._check_release(region, release) if self._check_release else None
+            if not problem:
+                self.say(f"  version {release} exists in the AWS Marketplace listing")
+                return release
+            self.say(f"  Could not confirm {release} in the AWS Marketplace listing:\n    " + problem.replace("\n", "\n    "))
+            if self.yes_no("Use it anyway?", False):
+                return release
 
     def _power(self) -> dict:
         """The sleep / wake state machines are always created; the schedule is optional."""

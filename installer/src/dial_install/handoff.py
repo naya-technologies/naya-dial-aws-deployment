@@ -242,6 +242,21 @@ def use_saved_chart(ctx: Context) -> bool:
     return True
 
 
+def saved_chart_dir(cloud: Cloud, name: str, region: str) -> Path | None:
+    """The chart the outside part kept, unpacked (before a context exists: inside a closed VPC the Marketplace cannot be asked
+    for the release manifest, but the chart carries it)."""
+    identity = cloud.aws_json("sts", "get-caller-identity", check=False)
+    if not identity:
+        return None
+    body = _get(cloud, bucket_name(identity["Account"], region), f"dial-install/{name}/chart.tgz")
+    if not body:
+        return None
+    directory = Path(tempfile.mkdtemp(prefix="dial-chart-"))
+    with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as archive:
+        archive.extractall(directory, filter="data") if hasattr(tarfile, "data_filter") else archive.extractall(directory)  # noqa: S202
+    return next((p for p in directory.iterdir() if (p / "Chart.yaml").is_file()), None)
+
+
 def save_package(ctx: Context, config_path: Path) -> None:
     """This installer (with its tools and `dial.yaml`) for a CloudShell without internet access."""
     buffer = io.BytesIO()

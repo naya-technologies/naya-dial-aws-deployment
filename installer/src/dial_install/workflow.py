@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,8 +46,15 @@ def build_context(options: Options, runner: Runner) -> tuple[Context, list[Modul
     if options.chart_path:                      # vendor pre-publish check: the chart and its release.yaml are local
         release = releases.from_local_chart(options.chart_path, source)
     else:
-        release = releases.resolve(options.release or raw.get("release"), cloud,
-                                   login=lambda: deploy.registry_login(cloud, repository), source=source)
+        try:
+            release = releases.resolve(options.release or raw.get("release"), cloud,
+                                       login=lambda: deploy.registry_login(cloud, repository), source=source)
+        except InstallerError:
+            saved = handoff.saved_chart_dir(cloud, raw["name"], raw["aws"]["region"])    # inside a closed VPC: the kept chart
+            if saved is None:
+                raise
+            release = releases.from_local_chart(saved, source)
+            options = dataclasses.replace(options, chart_path=saved)
     resolved = config.resolve(raw, release)
     problems = config.semantic_errors(resolved)
     if problems:

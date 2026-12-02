@@ -300,3 +300,43 @@ class ApplyInTwoPlacesTests(Base):
             self.assertIn("[3/3] Finishing", text)
             self.assertIn("DIAL is installed: acme", text)
             self.assertIsNone(s3.get("progress.json"))
+
+
+class ReleaseFromTheKeptChartTests(Base):
+    """Inside a closed VPC the Marketplace cannot be asked for a release that is not in the package: the kept chart carries it."""
+
+    def test_a_release_the_package_does_not_know_comes_from_the_chart_kept_in_s3(self):
+        import test_workflow as w
+        from dial_install import workflow
+        s3 = S3()
+        chart = ROOT.parent / "charts" / "dial-platform"
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            archive.add(str(chart), arcname="naya-helm-deployment")
+        s3.objects[f"s3://dial-storage-123456789012-us-east-1/dial-install/acme/chart.tgz"] = buffer.getvalue()
+        runner = FakeRunner({**s3.responses(), ("aws", "sts", "get-caller-identity"): ok_json({"Account": "123456789012"}),
+                             ("helm", "pull"): Result(1, "", "i/o timeout"), ("aws", "ecr", "get-login-password"): Result(1, "", "timeout")})
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "dial.yaml"
+            import yaml
+            raw = yaml.safe_load((ROOT / "examples" / "dial.minimal.yaml").read_text())
+            raw["release"] = "2099.1.1"                        # not in the package
+            config.write_text(yaml.safe_dump(raw))
+            ctx, _ = workflow.build_context(workflow.Options(config_path=config), runner)
+        self.assertEqual(ctx.release["release"], "2026.10.4")      # what the kept chart says
+        self.assertTrue(Path(ctx.cache["local_chart"], "Chart.yaml").is_file())
+
+    def test_without_a_kept_chart_the_error_is_the_marketplace_one(self):
+        from dial_install import workflow
+        from dial_install.errors import InstallerError
+        runner = FakeRunner({**S3().responses(), ("aws", "sts", "get-caller-identity"): ok_json({"Account": "123456789012"}),
+                             ("helm", "pull"): Result(1, "", "unknown chart"), ("aws", "ecr", "get-login-password"): Result(0, "t")})
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "dial.yaml"
+            import yaml
+            raw = yaml.safe_load((ROOT / "examples" / "dial.minimal.yaml").read_text())
+            raw["release"] = "2099.1.1"
+            config.write_text(yaml.safe_dump(raw))
+            with self.assertRaises(InstallerError) as raised:
+                workflow.build_context(workflow.Options(config_path=config), runner)
+        self.assertIn("2099.1.1", raised.exception.message)
