@@ -24,6 +24,7 @@ class Options:
     profile: str | None = None
     assume_yes: bool = False
     continue_run: bool = False
+    log_path: Path | None = None                       # the file that keeps everything the screen showed
     dry_run: bool = False
     release: str | None = None
     chart_path: Path | None = None
@@ -278,10 +279,51 @@ def _run(progress: handoff.Progress, steps: list, say: Say) -> int:
     return 0
 
 
+NEW, PARTIAL, FINISHED = "new", "partial", "finished"
+
+
+def installation_state(ctx: Context, modules: list[Module], progress: handoff.Progress) -> str:
+    """Is this a new installation, one stopped in the middle, or one that is finished? Read from AWS, never from this machine."""
+    if not handoff.reaches(ctx, handoff.OUTSIDE):          # inside a closed VPC the stacks cannot be read: the kept progress says
+        return PARTIAL if progress.stored else NEW
+    statuses = [infra.stack_status(ctx, ctx.stack_name(m.slot)) for m in modules if m.stack_file]
+    if not any(statuses):
+        return NEW
+    if progress.stored or not all(s and s.endswith("_COMPLETE") and "ROLLBACK" not in s for s in statuses):
+        return PARTIAL
+    if handoff.reaches(ctx, handoff.CLUSTER):
+        try:
+            _outputs(ctx, modules)
+            ctx.cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", ctx.cloud.kube_context, write=True)
+            release = deploy.installed(ctx)
+        except (InstallerError, OSError):
+            return PARTIAL
+        return FINISHED if release and release["status"] == "deployed" else PARTIAL
+    return FINISHED                                    # no progress was kept, the stacks are complete: the closed part finished too
+
+
+def _already_installed(ctx: Context, say: Say) -> None:
+    say(f"\nThe installation '{ctx.name}' is complete: DIAL is installed and running. Nothing to do.\n\n"
+        "What you can do next:\n"
+        "  ./dial-install status                 show the installation, the DNS records and the sign-in file for DIAL X Desktop\n"
+        "  ./dial-install upgrade                move to a newer DIAL version (put it in dial.yaml first, or run init for a new config)\n"
+        "  ./dial-install upgrade --with-infra   also bring the AWS infrastructure (network, cluster, database) up to date\n"
+        "  ./dial-install add-ons list           optional products (AI Brain, AI RAG, ...)\n"
+        "  ./dial-install sleep / wake           stop the environment to save cost, and start it again\n"
+        "  ./dial-install uninstall              remove everything this installation created")
+
+
 def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], str] = input) -> int:
     ctx, modules = build_context(options, runner)
     progress = handoff.Progress(ctx, "apply")
     facts = progress.facts
+    state = NEW if runner.dry_run else installation_state(ctx, modules, progress)
+    if state == FINISHED:
+        _already_installed(ctx, say)
+        return 0
+    if state == PARTIAL:
+        say("An earlier installation was found that is not finished. Carrying on from where it stopped.\n")
+        options.continue_run = True
 
     def infrastructure():
         findings = collect_findings(ctx, modules)
@@ -319,6 +361,7 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
             ctx.secret = secrets_mod.fetch(ctx.cloud, ctx.secret_arn)
         say("\n[3/3] Finishing")
         _finish(ctx, say, facts, options, first_install=True)
+        handoff.save_log(ctx, options.log_path, "apply")
 
     return _run(progress, [("infrastructure", handoff.OUTSIDE, infrastructure), ("platform", handoff.CLUSTER, platform),
                            ("finish", handoff.OUTSIDE, finish)], say)
@@ -331,14 +374,35 @@ def _cluster_report(ctx: Context, say: Say, facts: dict) -> None:
     # The Istio gateway's load balancer is created by the AWS Load Balancer Controller, which is part of the chart.
     facts["istio_hostname"] = Bootstrap(ctx, say).knative_domain()
     if pending:
+        namespace = ctx.release["helm_release"]["namespace"]
+        shown = _pods_not_running(ctx, namespace)
         raise InstallerError(
             "Some workloads are not ready yet: " + ", ".join(pending),
-            f"Check them with: kubectl --context {ctx.cloud.kube_context} -n "
-            f"{ctx.release['helm_release']['namespace']} get pods\nThen run the same command again.",
+            (f"Pods that are not running:\n{shown}\n\n" if shown else "")
+            + f"Look closer: kubectl --context {ctx.cloud.kube_context} -n {namespace} describe pod <pod name>\n"
+            "Pods that are only starting (ContainerCreating, Pending) usually need a few more minutes; "
+            "ImagePullBackOff means an image cannot be pulled.\nThen run `./dial-install apply` again: it continues from here.",
         )
     facts["account"] = users.prepare(ctx, say)      # the groups of the permission levels and the first administrator
     facts["power"] = power.cluster_part(ctx, say)
     facts["records"] = {} if ctx.cloud.runner.dry_run else deploy.ingress_hostnames(ctx)
+
+
+def _pods_not_running(ctx: Context, namespace: str) -> str:
+    result = ctx.cloud.kubectl("-n", namespace, "get", "pods", check=False)
+    lines = (result.stdout or "").strip().splitlines()
+    if result.returncode != 0 or len(lines) < 2:
+        return ""
+    rows = [line for line in lines[1:] if " Completed " not in line and not _ready_pod(line)]
+    return "\n".join("  " + line for line in [lines[0], *rows]) if rows else ""
+
+
+def _ready_pod(line: str) -> bool:
+    parts = line.split()
+    if len(parts) < 3 or parts[2] != "Running":
+        return False
+    ready, _, total = parts[1].partition("/")
+    return ready == total
 
 
 def _finish(ctx: Context, say: Say, facts: dict, options: Options, *, first_install: bool) -> None:
@@ -481,6 +545,7 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
             from . import secrets as secrets_mod
             ctx.secret = secrets_mod.fetch(ctx.cloud, ctx.secret_arn)
         _finish(ctx, say, facts, options, first_install=False)
+        handoff.save_log(ctx, options.log_path, "upgrade")
 
     return _run(progress, [("prepare", handoff.OUTSIDE, prepare), ("platform", handoff.CLUSTER, platform),
                            ("finish", handoff.OUTSIDE, finish)], say)

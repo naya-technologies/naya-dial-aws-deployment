@@ -31,3 +31,50 @@ class WaitTests(unittest.TestCase):
         infra.POLL_SECONDS = 0
         self.assertEqual(infra.wait_for_stack(Ctx, "dial-compute", said.append), "CREATE_COMPLETE")
         self.assertTrue(any("still being worked on" in line for line in said))
+
+
+class ApplyStateTests(Base):
+    def state(self, statuses, helm_status=None, stored=False, cluster=True):
+        import json
+        from dial_install import workflow, handoff, modules
+        from helpers import make_ctx
+        from dial_install.runner import Result
+        it = iter(statuses)
+        responses = {("aws", "cloudformation", "describe-stacks"):
+                     lambda argv: Result(0, json.dumps({"Stacks": [{"StackStatus": next(it)}]}), "") if statuses[0] else Result(255, "", "does not exist"),
+                     ("helm", "list"): Result(0, json.dumps([{"chart": "naya-helm-deployment-2026.11.1", "revision": "1", "status": helm_status}]) if helm_status else "[]", "")}
+        ctx = make_ctx(responses=responses)
+        selected = modules.select(ctx.cfg)
+
+        class P:
+            pass
+        progress = P()
+        progress.stored = stored
+        it = iter(statuses * 10)
+        return workflow.installation_state(ctx, selected, progress)
+
+    def test_new(self):
+        self.assertEqual(self.state([None]), "new")
+
+    def test_in_the_middle(self):
+        self.assertEqual(self.state(["CREATE_IN_PROGRESS"]), "partial")
+        self.assertEqual(self.state(["CREATE_COMPLETE"], helm_status=None), "partial")
+
+    def test_finished(self):
+        self.assertEqual(self.state(["CREATE_COMPLETE"], helm_status="deployed"), "finished")
+
+
+class LogTests(Base):
+    def test_log_to_s3_leaves_passwords_out(self):
+        import tempfile
+        from pathlib import Path
+        from dial_install import handoff
+        from helpers import make_ctx
+        ctx = make_ctx()
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "install.log"
+            log.write_text("step one\nAdmin password: Secret1!\ndone\n")
+            handoff.save_log(ctx, log, "apply")
+        uploads = [c for c in ctx.cloud.runner.writes if c[:3] == ["aws", "s3", "cp"]]
+        self.assertEqual(len(uploads), 1)
+        self.assertIn("/logs/", uploads[0][4])

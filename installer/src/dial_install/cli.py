@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -137,15 +138,18 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _logging_print(command: str):
-    """print, and the same lines into ~/.dial-install/logs/<command>-<time>.log (kept to read after a disconnect)."""
+    """print, and the same lines appended to ~/.dial-install/logs/install.log. One file for the whole installation: it is never
+    reset between runs, so what happened before a logout is still there. Returns (say, path of the log or None)."""
     import time
     directory = Path.home() / ".dial-install" / "logs"
-    path = directory / f"{command}-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    path = directory / "install.log"
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        log = path.open("a", encoding="utf-8")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        log = os.fdopen(fd, "a", encoding="utf-8")
     except OSError:
-        return print
+        return print, None
+    log.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')}  ./dial-install {command} =====\n")
     if command in ("apply", "upgrade", "add-ons"):
         print(f"(Everything shown here is also written to {path})")
 
@@ -153,7 +157,7 @@ def _logging_print(command: str):
         print(message, flush=True)
         log.write(message + "\n")
         log.flush()
-    return say
+    return say, path
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -239,7 +243,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         addon_settings=_addon_settings(args),
     )
     runner = Runner(dry_run=options.dry_run)
-    say = _logging_print(args.command)
+    say, options.log_path = _logging_print(args.command)
     commands = {
         "check": workflow.cmd_check,
         "plan": workflow.cmd_plan,

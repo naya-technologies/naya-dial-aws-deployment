@@ -167,6 +167,16 @@ CloudShell may delete your files (a VPC environment always does). Nothing is los
 your installation's S3 bucket. In a new CloudShell, unpack the installer and run the command you want; it finds your installation
 and asks to use it.
 
+## Running `apply` again
+
+You never have to say whether the installation is new. `./dial-install apply` looks at AWS and decides:
+
+1. **Nothing exists yet:** a new installation, as usual (it asks before creating anything).
+2. **An installation was stopped in the middle** (logout, an error you fixed, the closed-network hand-over): it says so and carries on
+   from where it stopped, with no questions. A stack CloudFormation is still creating is waited for.
+3. **The installation is complete:** it says so and lists what you can do next (`status`, `upgrade`, `upgrade --with-infra`,
+   `add-ons list`, `sleep` / `wake`, `uninstall`). It changes nothing.
+
 ## If CloudShell logs you out in the middle
 
 CloudShell sessions last a limited time, and the installation can take longer. Nothing is lost: CloudFormation keeps creating what it was
