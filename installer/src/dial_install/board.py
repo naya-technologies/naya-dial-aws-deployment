@@ -81,3 +81,58 @@ class Board:
         with self._lock:
             self.say(text)
             self._drawn = 0
+
+
+class CopyBoard:
+    """The image copy as one short block that updates in place: how many are done, and which are being copied now.
+
+    It stays a few lines whatever the number of images (a list of all of them would not fit on a screen, and what scrolled
+    away cannot be redrawn). Without a terminal every event is printed as its own line, as before."""
+
+    BAR = 30
+
+    def __init__(self, total: int, say: Callable[[str], None], live: bool | None = None, out=None) -> None:
+        self.total = total
+        self.say = say
+        self.out = out or sys.stdout
+        self.live = self.out.isatty() if live is None else live
+        self.counts = {"copied": 0, "present": 0, "failed": 0}
+        self.active: dict[str, float] = {}                  # image -> copying since
+        self.started = time.monotonic()
+        self._drawn = 0
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    __enter__ = Board.__enter__
+    __exit__ = Board.__exit__
+    _refresh = Board._refresh
+    draw = Board.draw
+
+    def lines(self) -> list[str]:
+        done = sum(self.counts.values())
+        filled = self.BAR * done // max(self.total, 1)
+        failed = f", failed {self.counts['failed']}" if self.counts["failed"] else ""
+        result = [f"Images: [{'#' * filled}{'.' * (self.BAR - filled)}] {done} of {self.total}, "
+                  f"{int(time.monotonic() - self.started) // 60} min",
+                  f"  copied {self.counts['copied']}, already in your registry {self.counts['present']}{failed}"]
+        for name, since in list(self.active.items()):
+            short = name.rsplit("/", 1)[-1][:55]            # a line that wraps would break the redraw
+            result.append(f"  [ >> ] {short} ({int(time.monotonic() - since) // 60} min)")
+        return result
+
+    def event(self, image: str, kind: str, line: str) -> None:
+        """`kind`: copying | copied | present | failed. `line` is what is printed (or logged) for it."""
+        with self._lock:
+            if kind == "copying":
+                self.active[image] = time.monotonic()
+            else:
+                self.active.pop(image, None)
+                self.counts[kind] += 1
+            if not self.live:
+                self.say(line)
+                return
+            record = getattr(self.say, "log_only", None)
+            if record:
+                record(line)
+            self.draw()

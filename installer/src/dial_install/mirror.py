@@ -22,6 +22,7 @@ from typing import Callable
 import yaml
 
 from . import tools
+from .board import CopyBoard
 from .context import Context
 from .errors import CommandError, InstallerError
 from .values import overlay, placeholders, registry, substitute
@@ -276,23 +277,23 @@ def copy_images(ctx: Context, images: list[str], say: Callable[[str], None],
         destination = f"{target}/{path}:{tag}"
         if _preloaded(image, preloaded):
             if runner.dry_run or runner.run([crane, "digest", destination], check=False, env=env).returncode == 0:
-                say(f"  [{index}/{total}] using preloaded image {destination}")
+                board.event(image, "present", f"  [{index}/{total}] using preloaded image {destination}")
                 return False
             raise InstallerError(f"Missing preloaded image: {destination}",
                                  "Publish the local build before running the installer.")
         wanted = runner.run([crane, "digest", image], check=False, env=env).stdout.strip()
         present = runner.run([crane, "digest", destination], check=False, env=env).stdout.strip()
         if wanted and wanted == present:
-            say(f"  [{index}/{total}] {path}:{tag} already in your registry")
+            board.event(image, "present", f"  [{index}/{total}] {path}:{tag} already in your registry")
             return False
-        say(f"  [{index}/{total}] copying {path}:{tag}")
+        board.event(f"{path}:{tag}", "copying", f"  [{index}/{total}] copying {path}:{tag}")
         _ensure_repository(ctx, path)
         try:
             runner.run([crane, "copy", image, destination], write=True, env=env)
         except CommandError as error:
             if allowed:
                 failures.append(f"{path}:{tag}")
-                say(f"  [{index}/{total}] FAILED {path}:{tag} (allowed to continue)")
+                board.event(f"{path}:{tag}", "failed", f"  [{index}/{total}] FAILED {path}:{tag} (allowed to continue)")
                 return None
             raise InstallerError(
                 f"Could not copy {image}\n{error.stderr[-600:]}",
@@ -300,13 +301,16 @@ def copy_images(ctx: Context, images: list[str], say: Callable[[str], None],
                 "push to ECR (ecr:CreateRepository, ecr:PutImage, ecr:InitiateLayerUpload, ecr:UploadLayerPart, "
                 "ecr:CompleteLayerUpload, ecr:BatchCheckLayerAvailability).",
             ) from error
-        say(f"  [{index}/{total}] done {path}:{tag}")
+        board.event(f"{path}:{tag}", "copied", f"  [{index}/{total}] done {path}:{tag}")
         return True
 
+    board = CopyBoard(total, say, live=False if runner.dry_run else None)
+    ctx.cache["board"] = True
     try:
-        with ThreadPoolExecutor(max_workers=1 if runner.dry_run else COPY_WORKERS) as pool:
+        with board, ThreadPoolExecutor(max_workers=1 if runner.dry_run else COPY_WORKERS) as pool:
             results = list(pool.map(lambda pair: one(*pair), enumerate(images, 1)))
     finally:
+        ctx.cache.pop("board", None)
         shutil.rmtree(config_dir, ignore_errors=True)
     if len(failures) > allowed:
         raise InstallerError(f"{len(failures)} images could not be copied (allowed: {allowed}):\n  " + "\n  ".join(failures),
