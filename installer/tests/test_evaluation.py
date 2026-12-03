@@ -1,7 +1,7 @@
 import unittest
 
 from helpers import Base, make_ctx
-from dial_install import db_bootstrap, evaluation, releases
+from dial_install import db_bootstrap, evaluation
 
 
 class EvaluationTests(Base):
@@ -31,20 +31,17 @@ class EvaluationTests(Base):
         self.assertEqual(second["metadata"]["name"], f"{release}-eval-metrics-env")
         self.assertEqual(second["stringData"]["DIAL_API_KEY"], first["stringData"]["DIAL_EF_API_KEY"])
 
-    def test_the_database_job_makes_the_role_and_both_databases(self):
-        ctx = make_ctx()
-        self.assertTrue(db_bootstrap.requires_psql(ctx, self.VALUES))
-        docs = db_bootstrap.manifests(ctx, "psql-image", core=False, admin=False, evaluation_db=True)
-        container = docs["job"]["spec"]["template"]["spec"]["containers"][0]
-        for text in ("CREATE ROLE dial_ef", "dial_ef_meta OWNER dial_ef", "dial_ef_analytics OWNER dial_ef"):
-            self.assertIn(text, container["args"][0])
-        self.assertIn("ef_password", docs["secret"]["stringData"])
-        self.assertNotIn(docs["secret"]["stringData"]["ef_password"], container["args"][0])      # never in the script
-
-    def test_a_release_without_the_database_image_pin_still_has_one(self):
-        defaults = releases.load_defaults()
-        merged = releases.merge(defaults, {"addons": {"something_else": {"tag": "1"}}})
-        self.assertEqual(merged["addons"]["rds_iam_bootstrap_image"]["repository"], "naya-dial-postgres")
+    def test_the_database_job_uses_the_platform_analytics_image(self):
+        values = {**self.VALUES, "superset": {"image": {"registry": "r.example", "repository": "n/superset", "tag": "1"}}}
+        self.assertEqual(evaluation.image(values), "r.example/n/superset:1")
+        self.assertFalse(db_bootstrap.requires_psql(make_ctx(), values))          # no extra psql image
+        docs = db_bootstrap.manifests(make_ctx(), "", core=False, admin=False, evaluation_image=evaluation.image(values))
+        containers = docs["job"]["spec"]["template"]["spec"]["containers"]
+        self.assertEqual([c["image"] for c in containers], ["r.example/n/superset:1"])
+        for text in ("CREATE ROLE dial_ef", "dial_ef_meta", "dial_ef_analytics", "OWNER dial_ef"):
+            self.assertIn(text, containers[0]["args"][0])
+        self.assertNotIn(docs["secret"]["stringData"]["ef_password"], containers[0]["args"][0])
+        compile(containers[0]["args"][0], "evaluation", "exec")
 
 
 if __name__ == "__main__":

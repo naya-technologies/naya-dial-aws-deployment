@@ -87,9 +87,3 @@ adapters:
   bedrock:
     display_name: AWS Private Bedrock
 
-# Used when a release's own manifest does not pin it (a release manifest overrides this). It makes the databases of the
-# evaluation components, and of PostgreSQL licensing / the Admin IAM login.
-addons:
-  rds_iam_bootstrap_image:
-    repository: naya-dial-postgres
-    tag: 15-alpine

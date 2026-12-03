@@ -40,18 +40,33 @@ def service_key(ctx: Context) -> str:
     return _derive(ctx.secret["dial_api_key"], "evaluation-service-key", 48)
 
 
-def sql_script() -> str:
-    """Role and databases for EF (it migrates the schemas itself). The master user must be a member of the role to own databases for it."""
-    return r"""psql --set=ON_ERROR_STOP=1 --set=ef_password="${EF_DATABASE_PASSWORD}" <<'SQL'
-SELECT 'CREATE ROLE dial_ef LOGIN' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dial_ef')
-\gexec
-ALTER ROLE dial_ef PASSWORD :'ef_password';
-GRANT dial_ef TO CURRENT_USER;
-SELECT 'CREATE DATABASE dial_ef_meta OWNER dial_ef' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'dial_ef_meta')
-\gexec
-SELECT 'CREATE DATABASE dial_ef_analytics OWNER dial_ef' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'dial_ef_analytics')
-\gexec
-SQL
+def image(values: dict) -> str | None:
+    """The image that makes the databases: the platform's own analytics image (Python with the PostgreSQL driver, part of
+    every release in the Marketplace), so no extra image is needed."""
+    found = (values.get("superset") or {}).get("image") or {}
+    if not all(found.get(key) for key in ("registry", "repository", "tag")):
+        return None
+    return f"{found['registry']}/{found['repository']}:{found['tag']}"
+
+
+# The connection comes from the libpq variables (PGHOST, PGPASSWORD, PGSSLMODE, ...). Safe to run again.
+SCRIPT = """
+import os
+import psycopg2
+
+connection = psycopg2.connect("")
+connection.autocommit = True                      # CREATE DATABASE cannot run inside a transaction
+cursor = connection.cursor()
+cursor.execute("SELECT 1 FROM pg_roles WHERE rolname = 'dial_ef'")
+if not cursor.fetchone():
+    cursor.execute("CREATE ROLE dial_ef LOGIN")
+cursor.execute("ALTER ROLE dial_ef PASSWORD %s", (os.environ["EF_DATABASE_PASSWORD"],))
+cursor.execute("GRANT dial_ef TO CURRENT_USER")   # the master user must be a member to create databases owned by it
+for name in ("dial_ef_meta", "dial_ef_analytics"):
+    cursor.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,))
+    if not cursor.fetchone():
+        cursor.execute("CREATE DATABASE " + name + " OWNER dial_ef")
+print("evaluation databases are ready")
 """
 
 
