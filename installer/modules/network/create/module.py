@@ -12,7 +12,13 @@ _QUOTAS = (
 def check(ctx):
     findings = []
     network = ctx.cfg["network"]
-    findings.append(ok("network", f"will create a VPC {network['cidr']} (NAT gateway, 2 public + 2 private subnets)"))
+    public = network.get("public_subnets", True)
+    layout = "NAT gateway, 2 public + 2 private subnets" if public else "2 private subnets only: no internet gateway, no NAT"
+    findings.append(ok("network", f"will create a VPC {network['cidr']} ({layout})"))
+    if not public:
+        findings.append(warn("network", "the new VPC has no way out; your organization's network must provide it",
+                             "AWS services are reached through VPC endpoints. Anything without one, such as the Cognito sign-in "
+                             "domain, must be reachable through your network."))
     for service, code, label, describe, key in _QUOTAS:
         quota = ctx.cloud.aws_json("service-quotas", "get-service-quota",
                                    "--service-code", service, "--quota-code", code, check=False)
@@ -33,10 +39,12 @@ def parameters(ctx):
     subnets = network["subnet_cidrs"]
     cidrs = list(network["allowed_cidrs"]) + [""] * 5
     allowed = {"AllowedCidr": cidrs[0], **{f"AllowedCidr{n}": cidrs[n - 1] for n in range(2, 6)}}
+    public = subnets.get("public") if network.get("public_subnets", True) else None
     return {
         "VPCCidr": network["cidr"],
-        "PublicSubnet1Cidr": subnets["public"][0],
-        "PublicSubnet2Cidr": subnets["public"][1],
+        **({} if network.get("public_subnets", True) else {"PublicSubnets": "false"}),
+        "PublicSubnet1Cidr": public[0] if public else "",
+        "PublicSubnet2Cidr": public[1] if public else "",
         "PrivateSubnet1Cidr": subnets["private"][0],
         "PrivateSubnet2Cidr": subnets["private"][1],
         **allowed,
@@ -45,4 +53,5 @@ def parameters(ctx):
 
 def finalize_outputs(ctx, raw):
     placement = "PublicSubnet" if ctx.cfg["network"]["exposure"] == "public" else "PrivateSubnet"
+    raw = {"PublicSubnet1Id": "", "PublicSubnet2Id": "", **raw}       # absent without public subnets
     return {**raw, "AlbSubnetIds": f"{raw[placement + '1Id']},{raw[placement + '2Id']}"}

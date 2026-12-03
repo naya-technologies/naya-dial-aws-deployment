@@ -94,6 +94,7 @@ def resolve(raw: dict, release: dict) -> dict:
     network.setdefault("create_vpc_endpoints", network["provider"] == "create")
     if network["provider"] == "create":
         network.setdefault("cidr", "10.0.0.0/16")
+        network.setdefault("public_subnets", True)
         network.setdefault("subnet_cidrs", _default_subnet_cidrs(network["cidr"]))
 
     identity = cfg.setdefault("identity", {})
@@ -275,7 +276,8 @@ def _subnet_cidr_problems(network: dict) -> list[str]:
         return ["network.subnet_cidrs: could not be worked out from network.cidr (give 2 public and 2 private CIDRs)"]
     problems = []
     seen: list[ipaddress.IPv4Network] = []
-    for kind in ("public", "private"):
+    kinds = ("public", "private") if network.get("public_subnets", True) else ("private",)
+    for kind in kinds:
         for value in subnets.get(kind, []):
             try:
                 net = ipaddress.ip_network(value)
@@ -287,8 +289,13 @@ def _subnet_cidr_problems(network: dict) -> list[str]:
             if any(net.overlaps(other) for other in seen):
                 problems.append(f"network.subnet_cidrs.{kind}: {value} overlaps another subnet")
             seen.append(net)
-    if len(subnets.get("public", [])) != 2 or len(subnets.get("private", [])) != 2:
-        problems.append("network.subnet_cidrs: needs exactly 2 public and 2 private CIDRs")
+    if any(len(subnets.get(kind, [])) != 2 for kind in kinds):
+        problems.append("network.subnet_cidrs: needs exactly " + " and ".join(f"2 {kind}" for kind in kinds) + " CIDRs")
+    if not network.get("public_subnets", True):
+        if network["exposure"] == "public":
+            problems.append("network.exposure: `public` needs public subnets (network.public_subnets is false)")
+        if not network["create_vpc_endpoints"]:
+            problems.append("network.create_vpc_endpoints: must be true without public subnets (there is no NAT)")
     return problems
 
 
