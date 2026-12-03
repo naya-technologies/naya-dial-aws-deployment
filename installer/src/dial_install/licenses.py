@@ -1,7 +1,7 @@
 """Report account-wide consumed AWS License Manager entitlement units (read only).
 
-Core owns tier activation and provisional renewal. Historical PERPETUAL consumption may also be present and cannot be
-returned through the API. The installer only reports usage; it never checks units out or returns them.
+Core owns tier activation and provisional renewal: those checkouts expire by themselves (about an hour) once nothing renews
+them, for example after `uninstall`. Historical PERPETUAL consumption may also be present and cannot be returned through the API. The installer only reports usage; it never checks units out or returns them.
 """
 
 from __future__ import annotations

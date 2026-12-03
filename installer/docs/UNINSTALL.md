@@ -32,7 +32,8 @@ It touches only what the installation owns: stacks that carry the installer's ta
 
 Return this environment's provisional tiers in DIAL Admin under **License
 Management** before uninstalling. The installer reports account-wide usage.
-Historical perpetual checkouts cannot be returned through the API.
+DIAL's license checkouts are provisional: removing DIAL stops their renewal and AWS returns the units by itself within about an hour.
+Units still counted after that are older perpetual checkouts, which cannot be returned through the API (ask the AWS Marketplace seller).
 
 ## Removing just one add-on
 
