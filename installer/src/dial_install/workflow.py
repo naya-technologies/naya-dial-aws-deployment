@@ -328,8 +328,8 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
     if getattr(say, "is_screen", False):
         say.plan([*[(m.slot, f"AWS: {m.slot}") for m in modules], ("images", "Copy product images"),
                   ("cluster", "Prepare the cluster"), ("mesh", "Install Knative and Istio"), ("databases", "Prepare the databases"),
-                  ("platform", "Install DIAL"), ("services", "Wait for DIAL services"), ("signin", "Users and sign-in"),
-                  ("finish", "Finishing")])
+                  ("platform", "Install DIAL"), ("services", "Wait for DIAL services"), ("adapters", "Name the model adapters"),
+                  ("signin", "Users and sign-in"), ("dns", "Private DNS"), ("power", "Sleep / wake control"), ("finish", "Finishing")])
 
     def show(done: list[str]) -> None:
         if getattr(say, "is_screen", False) and not say.shown:
@@ -380,8 +380,7 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
             from . import secrets as secrets_mod
             ctx.secret = secrets_mod.fetch(ctx.cloud, ctx.secret_arn)
         say("\n[3/3] Finishing")
-        show([*infra_rows, "cluster", "mesh", "databases", "platform", "services", "signin"])
-        screen.step(say, "finish")
+        show([*infra_rows, "cluster", "mesh", "databases", "platform", "services", "adapters", "signin"])
         _finish(ctx, say, facts, options, first_install=True)
         handoff.save_log(ctx, options.log_path, "apply")
 
@@ -392,6 +391,8 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
 def _cluster_report(ctx: Context, say: Say, facts: dict) -> None:
     """The cluster part of the end of an installation or upgrade; what the outside part needs goes into `facts`."""
     pending = deploy.wait_until_ready(ctx, say)
+    if not pending:
+        screen.step(say, "adapters")
     adapters.name_adapters(ctx, say, deploy.chart_defaults(ctx))
     # The Istio gateway's load balancer is created by the AWS Load Balancer Controller, which is part of the chart.
     facts["istio_hostname"] = Bootstrap(ctx, say).knative_domain()
@@ -430,8 +431,11 @@ def _ready_pod(line: str) -> bool:
 
 def _finish(ctx: Context, say: Say, facts: dict, options: Options, *, first_install: bool) -> None:
     """The outside part: private DNS of Knative, sleep / wake, the Desktop file, and the summary."""
+    screen.step(say, "dns")
     Bootstrap(ctx, say).knative_dns_record(facts.get("istio_hostname"))
+    screen.step(say, "power")
     power.deploy(ctx, say, facts.get("power"))
+    screen.step(say, "finish")
     if getattr(say, "is_screen", False):
         say.close()                                  # the summary is read, not folded away
     _deliver_desktop_file(ctx, say)

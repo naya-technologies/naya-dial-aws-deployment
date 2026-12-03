@@ -83,7 +83,8 @@ def vpc_reaches_aws(ctx: Context) -> tuple[bool, str]:
     firewall, or VPC endpoints for every service the worker uses). Returns (yes, why)."""
     network = ctx.cfg["network"]
     if network["provider"] == "create":
-        return True, "the network created by the installer has NAT gateways"
+        return True, ("the network created by the installer has NAT gateways" if network.get("public_subnets", True)
+                      else "the installer creates VPC endpoints for every service the worker calls")
     if network.get("create_vpc_endpoints"):
         return True, "the installer creates VPC endpoints for every service the worker calls"
     subnets = network.get("subnets", {}).get("private", [])

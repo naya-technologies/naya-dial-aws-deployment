@@ -31,11 +31,19 @@ Parameters:
     Type: String
     Default: '10.0.0.0/16'
 
+  PublicSubnets:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: false = no public subnets, internet gateway or NAT (the organization's own network provides any way out)
+
   PublicSubnet1Cidr:
     Type: String
+    Default: ''
 
   PublicSubnet2Cidr:
     Type: String
+    Default: ''
 
   PrivateSubnet1Cidr:
     Type: String
@@ -44,6 +52,7 @@ Parameters:
     Type: String
 
 Conditions:
+  HasPublic: !Equals [!Ref PublicSubnets, 'true']
   UseAllowedCidr2: !Not [!Equals [!Ref AllowedCidr2, '']]
   UseAllowedCidr3: !Not [!Equals [!Ref AllowedCidr3, '']]
   UseAllowedCidr4: !Not [!Equals [!Ref AllowedCidr4, '']]
@@ -64,6 +73,7 @@ Resources:
   # Internet Gateway
   InternetGateway:
     Type: AWS::EC2::InternetGateway
+    Condition: HasPublic
     Properties:
       Tags:
         - Key: Name
@@ -71,6 +81,7 @@ Resources:
 
   AttachGateway:
     Type: AWS::EC2::VPCGatewayAttachment
+    Condition: HasPublic
     Properties:
       VpcId: !Ref VPC
       InternetGatewayId: !Ref InternetGateway
@@ -78,6 +89,7 @@ Resources:
   # Public Subnets
   PublicSubnet1:
     Type: AWS::EC2::Subnet
+    Condition: HasPublic
     Properties:
       VpcId: !Ref VPC
       CidrBlock: !Ref PublicSubnet1Cidr
@@ -91,6 +103,7 @@ Resources:
 
   PublicSubnet2:
     Type: AWS::EC2::Subnet
+    Condition: HasPublic
     Properties:
       VpcId: !Ref VPC
       CidrBlock: !Ref PublicSubnet2Cidr
@@ -130,6 +143,7 @@ Resources:
   # Public Route Table
   PublicRouteTable:
     Type: AWS::EC2::RouteTable
+    Condition: HasPublic
     Properties:
       VpcId: !Ref VPC
       Tags:
@@ -138,6 +152,7 @@ Resources:
 
   PublicRoute:
     Type: AWS::EC2::Route
+    Condition: HasPublic
     DependsOn: AttachGateway
     Properties:
       RouteTableId: !Ref PublicRouteTable
@@ -146,23 +161,27 @@ Resources:
 
   PublicSubnet1RouteTableAssociation:
     Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: HasPublic
     Properties:
       SubnetId: !Ref PublicSubnet1
       RouteTableId: !Ref PublicRouteTable
 
   PublicSubnet2RouteTableAssociation:
     Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: HasPublic
     Properties:
       SubnetId: !Ref PublicSubnet2
       RouteTableId: !Ref PublicRouteTable
 
   NatEIP:
     Type: AWS::EC2::EIP
+    Condition: HasPublic
     Properties:
       Domain: vpc
 
   NatGateway:
     Type: AWS::EC2::NatGateway
+    Condition: HasPublic
     DependsOn: AttachGateway
     Properties:
       AllocationId: !GetAtt NatEIP.AllocationId
@@ -182,6 +201,7 @@ Resources:
 
   PrivateRoute:
     Type: AWS::EC2::Route
+    Condition: HasPublic
     DependsOn: NatGateway
     Properties:
       RouteTableId: !Ref PrivateRouteTable
@@ -425,10 +445,12 @@ Outputs:
       Name: !Sub '${AWS::StackName}-VPCId'
 
   PublicSubnet1Id:
+    Condition: HasPublic
     Description: Public Subnet 1 ID
     Value: !Ref PublicSubnet1
 
   PublicSubnet2Id:
+    Condition: HasPublic
     Description: Public Subnet 2 ID
     Value: !Ref PublicSubnet2
 

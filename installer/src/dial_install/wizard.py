@@ -34,7 +34,10 @@ def _flows_backend_host(flows: str) -> str:
 
 class Wizard:
     def __init__(self, ask: Ask = input, say: Say = print,
-                 check_release: Callable[[str, str], str | None] | None = None) -> None:
+                 check_release: Callable[[str, str], str | None] | None = None,
+                 inspect_vpc: Callable[[str, str], list[dict] | None] | None = None) -> None:
+        self._inspect_vpc = inspect_vpc                # (region, VPC id) -> its subnets with `public`, or None
+        self.region = ""
         self._check_release = check_release            # (region, release id) -> why it cannot be used, or None
         self._ask = ask
         self.say = say
@@ -115,6 +118,7 @@ class Wizard:
             ["Amazon VPC CNI (default)", "Cilium (overlay network: pods do not use VPC addresses, so a /24 VPC is enough)"]) == 2 else "vpc-cni"
         if self.cni == "cilium":
             answers["cni"] = "cilium"
+        self.region = answers["aws"]["region"]
         answers["network"] = self._network()
         answers["identity"] = self._identity()
         if self.choice("How does DIAL Admin sign in to the database?",
@@ -143,22 +147,35 @@ class Wizard:
     def _network(self) -> dict:
         kind = self.choice("Network", ["Create a new VPC", "Use an existing VPC", "Use a VPC shared with this account (AWS RAM)"])
         network: dict = {"provider": ["create", "existing-vpc", "shared-vpc"][kind - 1]}
+        has_public = True
         if kind == 1:
             network["cidr"] = self._vpc_range()
+            has_public = self.yes_no("Will the VPC have public subnets (for an internet-facing load balancer, and NAT to the internet)?", True)
+            if not has_public:
+                network["public_subnets"] = False
+                self.say("  No public subnets: no internet gateway and no NAT. AWS services are reached through VPC endpoints; your "
+                         "organization's network must provide any other way out, including to the Cognito sign-in domain.")
             if not self.yes_no("Split the range into subnets automatically (recommended)?", True):
-                network["subnet_cidrs"] = {
-                    "public": [self.text("Public subnet 1 CIDR"), self.text("Public subnet 2 CIDR")],
-                    "private": [self.text("Private subnet 1 CIDR"), self.text("Private subnet 2 CIDR")],
-                }
+                cidrs = {"public": [self.text("Public subnet 1 CIDR"), self.text("Public subnet 2 CIDR")]} if has_public else {}
+                network["subnet_cidrs"] = {**cidrs, "private": [self.text("Private subnet 1 CIDR"), self.text("Private subnet 2 CIDR")]}
         else:
             network["vpc_id"] = self.text("VPC id", pattern=r"vpc-[0-9a-f]+", hint="Example: vpc-0123456789abcdef0")
-            subnets = {"private": self.id_list("Private subnet ids (two Availability Zones)", "subnet", 2)}
-            public = self.optional("Public subnet ids, needed only for an internet-facing load balancer")
-            if public:
-                subnets["public"] = [p.strip() for p in public.split(",") if p.strip()]
-            network["subnets"] = subnets
-        exposure = self.choice("Load balancer", ["Internal (private)", "Internet-facing (public)"])
-        network["exposure"] = "internal" if exposure == 1 else "public"
+            found = self._inspect_vpc(self.region, network["vpc_id"]) if self._inspect_vpc else None
+            if found:
+                has_public = self._pick_subnets(network, found)
+            else:
+                subnets = {"private": self.id_list("Private subnet ids (two Availability Zones)", "subnet", 2)}
+                public = self.optional("Public subnet ids, needed only for an internet-facing load balancer")
+                if public:
+                    subnets["public"] = [p.strip() for p in public.split(",") if p.strip()]
+                network["subnets"] = subnets
+                has_public = bool(public)
+        if has_public:
+            exposure = self.choice("Load balancer", ["Internal (private)", "Internet-facing (public)"])
+            network["exposure"] = "internal" if exposure == 1 else "public"
+        else:
+            self.say("  The load balancer is internal (there are no public subnets).")
+            network["exposure"] = "internal"
         while True:
             raw = self.text("Networks allowed to reach the application on HTTPS (CIDRs, comma separated, up to 5)", "0.0.0.0/0")
             cidrs = [part.strip() for part in raw.split(",") if part.strip()]
@@ -174,6 +191,37 @@ class Wizard:
         if cidrs != ["0.0.0.0/0"]:
             network["allowed_cidrs"] = cidrs
         return network
+
+    def _pick_subnets(self, network: dict, found: list[dict]) -> bool:
+        """Show what the VPC has, propose two private subnets in two Availability Zones (and two public ones when there are
+        any). Returns whether the VPC has public subnets that can hold an internet-facing load balancer."""
+        self.say("\n  Subnets of this VPC:")
+        for subnet in sorted(found, key=lambda s: (s["public"], s["zone"], s["id"])):
+            self.say(f"    {subnet['id']:<26} {'public ' if subnet['public'] else 'private'}  {subnet['zone']:<12} "
+                     f"{subnet['cidr']:<18} {subnet['free']} free  {subnet['name']}".rstrip())
+
+        def proposal(public: bool) -> str:
+            chosen: dict[str, str] = {}
+            for subnet in sorted(found, key=lambda s: -s["free"]):
+                if subnet["public"] == public:
+                    chosen.setdefault(subnet["zone"], subnet["id"])
+            return ",".join(list(chosen.values())[:2]) if len(chosen) >= 2 else ""
+
+        def ask_two(question: str, default: str) -> list[str]:
+            while True:
+                answer = self.text(question, default)
+                ids = [part.strip() for part in answer.split(",") if part.strip()]
+                if len(ids) >= 2 and all(i.startswith("subnet-") for i in ids):
+                    return ids
+                self.say("  Enter at least two subnet ids, separated by commas.")
+
+        network["subnets"] = {"private": ask_two("Private subnets for DIAL (two Availability Zones)", proposal(False))}
+        public = proposal(True)
+        if not public:
+            self.say("  No public subnets in two Availability Zones were found.")
+            return False
+        network["subnets"]["public"] = ask_two("Public subnets (used only by an internet-facing load balancer)", public)
+        return True
 
     def _vpc_range(self) -> str:
         """The range of the new VPC: /24 or larger with Cilium, /22 or larger without. No default: it must not overlap the
@@ -275,6 +323,8 @@ def render_config(answers: dict) -> str:
         "network:",
         f"  provider: {network['provider']}               # create | existing-vpc | shared-vpc",
     ]
+    if network.get("public_subnets") is False:
+        lines.append("  public_subnets: false")
     for key in ("cidr", "vpc_id"):
         if key in network:
             lines.append(f"  {key}: {network[key]}")
@@ -352,6 +402,36 @@ def create_secret_in_aws(name: str, region: str, values: dict, profile: str | No
         return None
     arn = result.stdout.strip()
     return arn if result.returncode == 0 and arn.startswith("arn:") else None
+
+
+def inspect_vpc_in_aws(region: str, vpc_id: str, profile: str | None = None) -> list[dict] | None:
+    """The subnets of a VPC, each marked public when its route table leads to an internet gateway. None when it cannot be read."""
+    def read(*args: str) -> dict | None:
+        command = ["aws", "ec2", *args, "--region", region, "--output", "json", *(["--profile", profile] if profile else [])]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            return json.loads(result.stdout) if result.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+
+    flt = f"Name=vpc-id,Values={vpc_id}"
+    subnets, tables = read("describe-subnets", "--filters", flt), read("describe-route-tables", "--filters", flt)
+    if not subnets or not tables:
+        return None
+    return classify_subnets(subnets.get("Subnets", []), tables.get("RouteTables", []))
+
+
+def classify_subnets(subnets: list[dict], tables: list[dict]) -> list[dict]:
+    explicit = {a["SubnetId"]: t for t in tables for a in t.get("Associations", []) if a.get("SubnetId")}
+    main = next((t for t in tables if any(a.get("Main") for a in t.get("Associations", []))), {})
+
+    def public(subnet_id: str) -> bool:                     # a subnet without its own table uses the VPC's main one
+        routes = explicit.get(subnet_id, main).get("Routes", [])
+        return any(str(route.get("GatewayId", "")).startswith("igw-") for route in routes)
+
+    return [{"id": s["SubnetId"], "zone": s["AvailabilityZone"], "cidr": s["CidrBlock"], "free": s["AvailableIpAddressCount"],
+             "name": next((t["Value"] for t in s.get("Tags", []) if t["Key"] == "Name"), ""), "public": public(s["SubnetId"])}
+            for s in subnets]
 
 
 def write_outputs(answers: dict, directory: Path, say: Say, create_secret=None) -> None:
