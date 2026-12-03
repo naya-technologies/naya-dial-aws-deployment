@@ -100,6 +100,7 @@ class Uninstaller:
             lines.append(f"{len(self.repositories())} mirrored product image repositories in your ECR")
         if not self.keep_secret:
             lines.append(f"Secret {self.ctx.secret_arn.split(':secret:')[-1]}")
+        lines.append("Disks (EBS volumes) the cluster created")
         lines.append("Log groups of the cluster and the database")
         if not self.keep_snapshot:
             lines.append("The final database snapshot")
@@ -120,6 +121,7 @@ class Uninstaller:
         self.private_zone()
         self.database_protection(stacks.get("database"))
         self.delete_stacks(stacks)
+        self.disks()
         self.mirrored_images()
         self.secret_and_logs()
         return self.leftovers()
@@ -310,6 +312,20 @@ class Uninstaller:
         for bucket in self._buckets:
             self.cloud.aws("s3api", "delete-bucket", "--bucket", bucket, write=True, check=False)
 
+    def volumes(self) -> list[dict]:
+        """EBS volumes the cluster created for its workloads (they carry the cluster's tag and outlive the cluster)."""
+        data = self.cloud.aws_json("ec2", "describe-volumes", "--filters",
+                                   f"Name=tag:kubernetes.io/cluster/{self.ctx.cluster_name},Values=owned", check=False) or {}
+        return data.get("Volumes", [])
+
+    def disks(self) -> None:
+        found = self.volumes()
+        if not found:
+            return
+        self.say(f"  Deleting {len(found)} disks the cluster left behind")
+        for volume in found:
+            self.cloud.aws("ec2", "delete-volume", "--volume-id", volume["VolumeId"], write=True, check=False)
+
     def mirrored_images(self) -> None:
         if self.keep_images:
             self.say("  Keeping the mirrored images (--keep-images)")
@@ -360,6 +376,7 @@ class Uninstaller:
             data = self.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name", stack, check=False)
             if data and data.get("Stacks"):
                 left.append(f"stack {stack}")
+        left += [f"disk {v['VolumeId']}" for v in self.volumes()]
         left += [f"image repository {r}" for r in ([] if self.keep_images else self.repositories())]
         if not self.keep_secret:
             secrets = self.cloud.aws_json("secretsmanager", "list-secrets", "--include-planned-deletion", check=False) or {}

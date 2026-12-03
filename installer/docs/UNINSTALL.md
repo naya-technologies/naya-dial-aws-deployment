@@ -22,7 +22,7 @@ What it does, in this order:
 4. Turns off the database deletion protection.
 5. Deletes the independent stacks together, then removes load balancers, target groups and security groups left
    behind, then `endpoints`, `network` and `storage` (emptying the bucket and the repositories first).
-6. Deletes the mirrored images, the secret, the log groups and the final database snapshot (unless kept).
+6. Deletes the disks (EBS volumes) the cluster left behind, the mirrored images, the secret, the log groups and the final database snapshot (unless kept).
 7. Checks that nothing of the installation is left and lists what is, exiting with an error if something is.
 
 It touches only what the installation owns: stacks that carry the installer's tag, repositories tagged

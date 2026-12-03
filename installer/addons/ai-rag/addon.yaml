@@ -6,7 +6,7 @@ description: Answers questions from your documents (retrieval-augmented generati
 version: latest                 # `latest`: the highest YYYY.M.N tag in the registry at the moment you run the command; or pin a tag
 
 source:
-  registry: 458490025663.dkr.ecr.us-east-1.amazonaws.com     # Naya's artifact registry (not the AWS Marketplace one)
+  registry: public.ecr.aws/e8r1u6x9     # Naya's public registry (Amazon ECR Public: no login, no account permission)
 
 images:
   - repository: naya-dial-ai-rag
