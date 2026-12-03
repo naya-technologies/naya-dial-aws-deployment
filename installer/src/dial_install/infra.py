@@ -148,17 +148,21 @@ def _current(ctx: Context, module: Module) -> tuple[str, str]:
 
 
 def deploy(ctx: Context, modules: list[Module], say: Callable[[str], None]) -> None:
-    board = Board([module.slot for module in modules], say, live=False if ctx.cloud.runner.dry_run else None)
+    if getattr(say, "is_screen", False):
+        board = say                                       # the parts are lines of the installation's own list
+    else:
+        board = Board([module.slot for module in modules], say, live=False if ctx.cloud.runner.dry_run else None)
     for module in modules:
         kind, text = _current(ctx, module)
         board.state[module.slot] = (kind, text, None)
+    outer = ctx.cache.get("board")
     ctx.cache["board"] = True                             # the table is the progress report: no "still working" lines
     try:
         with board:
             for module in modules:
                 _deploy_module(ctx, module, board)
     finally:
-        ctx.cache.pop("board", None)
+        ctx.cache["board"] = outer
 
 
 def _deploy_module(ctx: Context, module: Module, board: Board) -> None:

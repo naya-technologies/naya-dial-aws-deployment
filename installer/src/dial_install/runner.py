@@ -35,6 +35,7 @@ class Runner:
     def __init__(self, dry_run: bool = False, echo: Callable[[str], None] = print) -> None:
         self.dry_run = dry_run
         self._echo = echo
+        self.trace: Callable[[str], None] | None = None      # the detailed log: every command, and what a failed one answered
 
     def run(
         self,
@@ -62,6 +63,10 @@ class Runner:
                 result = self._capture(argv, input_text, env)
         except FileNotFoundError:
             raise CommandError(argv, 127, f"{argv[0]}: command not found") from None
+        if self.trace:
+            self.trace(f"$ {_display(_hidden(argv))}  -> {result.returncode}")
+            if result.returncode != 0 and not stream and result.stderr:
+                self.trace(result.stderr.strip()[-2000:])
         if check and result.returncode != 0:
             raise CommandError(argv, result.returncode, result.stderr or result.stdout)
         return result
@@ -87,6 +92,15 @@ class Runner:
         proc.wait()
         output = "".join(lines)
         return Result(proc.returncode, output, output if proc.returncode else "")
+
+
+def _hidden(argv: list[str]) -> list[str]:
+    """The command without the values of password and secret options."""
+    shown, hide = [], False
+    for part in argv:
+        shown.append("***" if hide else part)
+        hide = part.startswith("--") and "=" not in part and any(word in part for word in ("password", "secret-string", "token"))
+    return shown
 
 
 def _environment(extra: dict[str, str] | None) -> dict[str, str] | None:

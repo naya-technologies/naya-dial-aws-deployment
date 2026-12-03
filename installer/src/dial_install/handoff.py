@@ -175,6 +175,8 @@ class Progress:
                 continue
             if not reaches(self.ctx, place):
                 self.save()
+                if getattr(say, "is_screen", False):
+                    say.close()                           # what to do next must be on the screen
                 say(instructions(self.ctx, place, self.command_line()))
                 return False
             say(f"[{len(self.state['done'])} of {total} steps done] now: {name}")
@@ -235,6 +237,10 @@ def save_log(ctx: Context, path: Path | None, command: str) -> None:
         return
     lines = [line for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if "password" not in line.lower()]
     _put(ctx, f"logs/{time.strftime('%Y%m%d-%H%M%S')}-{command}.log", ("\n".join(lines) + "\n").encode())
+    detail = path.with_name("install-detail.log")
+    if detail.is_file():
+        kept = [line for line in detail.read_text(encoding="utf-8", errors="replace").splitlines() if "password" not in line.lower()]
+        _put(ctx, f"logs/{time.strftime('%Y%m%d-%H%M%S')}-{command}-detail.log", ("\n".join(kept) + "\n").encode())
 
 
 def save_config(ctx: Context, path: Path) -> None:

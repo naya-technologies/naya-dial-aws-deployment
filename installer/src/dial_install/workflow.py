@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, adapters, addons, adopt, checks, desktop, handoff, power, users, licenses, cilium as cilium_mod, config, deploy, infra, mirror, modules as modules_mod, releases, uninstall as uninstall_mod
+from . import __version__, adapters, addons, adopt, checks, desktop, handoff, screen, power, users, licenses, cilium as cilium_mod, config, deploy, infra, mirror, modules as modules_mod, releases, uninstall as uninstall_mod
 from .bootstrap import Bootstrap
 from .cloud import Cloud
 from .context import Context
@@ -325,6 +325,20 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
         say("An earlier installation was found that is not finished. Carrying on from where it stopped.\n")
         options.continue_run = True
 
+    if getattr(say, "is_screen", False):
+        say.plan([*[(m.slot, f"AWS: {m.slot}") for m in modules], ("images", "Copy product images"),
+                  ("cluster", "Prepare the cluster"), ("mesh", "Install Knative and Istio"), ("databases", "Prepare the databases"),
+                  ("platform", "Install DIAL"), ("services", "Wait for DIAL services"), ("signin", "Users and sign-in"),
+                  ("finish", "Finishing")])
+
+    def show(done: list[str]) -> None:
+        if getattr(say, "is_screen", False) and not say.shown:
+            say.done_before(done)
+            say.start()
+            ctx.cache["board"] = True
+
+    infra_rows = [*[m.slot for m in modules], "images"]
+
     def infrastructure():
         findings = collect_findings(ctx, modules)
         for finding in findings:
@@ -340,6 +354,7 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
             "  ./dial-install apply\nIt checks what is done, says what it carries on with, and waits until everything is finished.")
         power.require_awake(ctx)                    # an installation put to sleep has no nodes: wake it first
         say("\n[1/3] Infrastructure")
+        show([])
         infra.deploy(ctx, modules, say)
         deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
         _before_platform(ctx, say)                  # copies the images: needs the Marketplace, so it happens outside
@@ -348,10 +363,15 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
     def platform():
         _cluster_ready(ctx, modules)
         say("\n[2/3] Platform")
+        show(infra_rows)
+        screen.step(say, "cluster")
         deploy.prepare(ctx)
         Bootstrap(ctx, say).run()
+        screen.step(say, "databases")
         _before_helm(ctx, say)
+        screen.step(say, "platform")
         deploy.helm_upgrade(ctx, say)
+        screen.step(say, "services")
         _cluster_report(ctx, say, facts)
 
     def finish():
@@ -360,6 +380,8 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
             from . import secrets as secrets_mod
             ctx.secret = secrets_mod.fetch(ctx.cloud, ctx.secret_arn)
         say("\n[3/3] Finishing")
+        show([*infra_rows, "cluster", "mesh", "databases", "platform", "services", "signin"])
+        screen.step(say, "finish")
         _finish(ctx, say, facts, options, first_install=True)
         handoff.save_log(ctx, options.log_path, "apply")
 
@@ -383,6 +405,7 @@ def _cluster_report(ctx: Context, say: Say, facts: dict) -> None:
             "Pods that are only starting (ContainerCreating, Pending) usually need a few more minutes; "
             "ImagePullBackOff means an image cannot be pulled.\nThen run `./dial-install apply` again: it continues from here.",
         )
+    screen.step(say, "signin")
     facts["account"] = users.prepare(ctx, say)      # the groups of the permission levels and the first administrator
     facts["power"] = power.cluster_part(ctx, say)
     facts["records"] = {} if ctx.cloud.runner.dry_run else deploy.ingress_hostnames(ctx)
@@ -409,6 +432,8 @@ def _finish(ctx: Context, say: Say, facts: dict, options: Options, *, first_inst
     """The outside part: private DNS of Knative, sleep / wake, the Desktop file, and the summary."""
     Bootstrap(ctx, say).knative_dns_record(facts.get("istio_hostname"))
     power.deploy(ctx, say, facts.get("power"))
+    if getattr(say, "is_screen", False):
+        say.close()                                  # the summary is read, not folded away
     _deliver_desktop_file(ctx, say)
     handoff.save_config(ctx, options.config_path)
     if not ctx.cloud.runner.dry_run:

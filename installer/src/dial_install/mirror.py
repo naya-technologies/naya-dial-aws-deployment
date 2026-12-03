@@ -23,6 +23,7 @@ import yaml
 
 from . import tools
 from .board import CopyBoard
+from .screen import ScreenCopy
 from .context import Context
 from .errors import CommandError, InstallerError
 from .values import overlay, placeholders, registry, substitute
@@ -304,13 +305,18 @@ def copy_images(ctx: Context, images: list[str], say: Callable[[str], None],
         board.event(f"{path}:{tag}", "copied", f"  [{index}/{total}] done {path}:{tag}")
         return True
 
-    board = CopyBoard(total, say, live=False if runner.dry_run else None)
+    if getattr(say, "is_screen", False):
+        say.step("images", f"0 of {total}")
+        board = ScreenCopy(say, total)
+    else:
+        board = CopyBoard(total, say, live=False if runner.dry_run else None)
+    outer = ctx.cache.get("board")
     ctx.cache["board"] = True
     try:
         with board, ThreadPoolExecutor(max_workers=1 if runner.dry_run else COPY_WORKERS) as pool:
             results = list(pool.map(lambda pair: one(*pair), enumerate(images, 1)))
     finally:
-        ctx.cache.pop("board", None)
+        ctx.cache["board"] = outer
         shutil.rmtree(config_dir, ignore_errors=True)
     if len(failures) > allowed:
         raise InstallerError(f"{len(failures)} images could not be copied (allowed: {allowed}):\n  " + "\n  ".join(failures),
