@@ -1,7 +1,7 @@
 import unittest
 
 from helpers import Base, make_ctx
-from dial_install import db_bootstrap, evaluation
+from dial_install import db_bootstrap, evaluation, releases
 
 
 class EvaluationTests(Base):
@@ -40,6 +40,11 @@ class EvaluationTests(Base):
             self.assertIn(text, container["args"][0])
         self.assertIn("ef_password", docs["secret"]["stringData"])
         self.assertNotIn(docs["secret"]["stringData"]["ef_password"], container["args"][0])      # never in the script
+
+    def test_a_release_without_the_database_image_pin_still_has_one(self):
+        defaults = releases.load_defaults()
+        merged = releases.merge(defaults, {"addons": {"something_else": {"tag": "1"}}})
+        self.assertEqual(merged["addons"]["rds_iam_bootstrap_image"]["repository"], "naya-dial-postgres")
 
 
 if __name__ == "__main__":
