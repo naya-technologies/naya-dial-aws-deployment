@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
@@ -62,6 +63,9 @@ class CommandSyntaxTests(Base):
 
     def test_aws_commands(self):
         seen = set()
+        wanted = {("aws", argv[1], argv[2], "help") for argv in self.runner.calls if argv[0] == "aws"}
+        with ThreadPoolExecutor(max_workers=8) as pool:      # each `aws ... help` takes seconds; ask for them together
+            list(pool.map(lambda argv: help_text(*argv), wanted))
         for argv in self.runner.calls:
             if argv[0] != "aws":
                 continue

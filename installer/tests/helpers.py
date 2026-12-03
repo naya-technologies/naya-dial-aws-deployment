@@ -4,12 +4,13 @@ import copy
 import json
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from dial_install import config, releases  # noqa: E402
+from dial_install import config, releases, uninstall  # noqa: E402
 from dial_install.cloud import Cloud  # noqa: E402
 from dial_install.context import Context  # noqa: E402
 from dial_install.runner import FakeRunner, Result  # noqa: E402
@@ -92,5 +93,25 @@ def ok_json(payload):
     return Result(0, json.dumps(payload))
 
 
+class FakeClock:
+    """Stands in for the `time` module where code waits for AWS: sleeping moves the clock instead of the wall."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    time = monotonic
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
 class Base(unittest.TestCase):
     maxDiff = None
+
+    def setUp(self) -> None:
+        patcher = mock.patch.object(uninstall, "time", FakeClock())     # its waits are minutes long
+        patcher.start()
+        self.addCleanup(patcher.stop)
