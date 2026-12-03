@@ -224,16 +224,22 @@ def wait_until_ready(ctx: Context, say: Callable[[str], None], timeout_minutes: 
     namespace = ctx.release["helm_release"]["namespace"]
     pending: list[str] = []
     deadline = time.monotonic() + timeout_minutes * 60
-    for kind in ("deployment", "statefulset"):
-        listing = ctx.cloud.kubectl_json("-n", namespace, "get", kind, check=False) or {"items": []}
+    listings = {kind: ctx.cloud.kubectl_json("-n", namespace, "get", kind, check=False) or {"items": []}
+                for kind in ("deployment", "statefulset")}
+    total, ready = sum(len(found["items"]) for found in listings.values()), 0
+    for kind, listing in listings.items():
         for item in listing["items"]:
             name = item["metadata"]["name"]
             remaining = max(int(deadline - time.monotonic()), 30)
             say(f"  waiting for {kind}/{name}")
+            if getattr(say, "is_screen", False):
+                say.note("services", f"{ready} of {total}, {name}")
             result = ctx.cloud.kubectl("-n", namespace, "rollout", "status", f"{kind}/{name}",
                                        f"--timeout={remaining}s", check=False)
             if result.returncode != 0:
                 pending.append(f"{kind}/{name}")
+            else:
+                ready += 1
     return pending
 
 

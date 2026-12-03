@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
 from pathlib import Path
 
 from . import __version__, tools, wizard, workflow
 from .releases import load_defaults
 from .errors import CommandError, InstallerError
 from .runner import Runner
+from .screen import Screen
 
 
 _BUILT_IN_FLAGS = {"--model", "--version", "--instance-type", "--nodes", "--no-dedicated-nodes"}
@@ -137,33 +139,46 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _logging_print(command: str):
-    """print, and the same lines appended to ~/.dial-install/logs/install.log. One file for the whole installation: it is never
-    reset between runs, so what happened before a logout is still there. Returns (say, path of the log or None)."""
+def _logs(command: str):
+    """The two record files of an installation, kept in ~/.dial-install/logs and never reset between runs: install.log (what
+    the screen showed) and install-detail.log (everything). Returns (write, write_detail, path, detail path)."""
     import time
     directory = Path.home() / ".dial-install" / "logs"
-    path = directory / "install.log"
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        log = os.fdopen(fd, "a", encoding="utf-8")
-    except OSError:
-        return print, None
-    log.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')}  ./dial-install {command} =====\n")
+    paths = [directory / "install.log", directory / "install-detail.log"]
+    lock = threading.Lock()
+    writers = []
+    for path in paths:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            stream = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a", encoding="utf-8")
+        except OSError:
+            writers.append(lambda _message: None)
+            continue
+        stream.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')}  ./dial-install {command} =====\n")
+
+        def write(message: str, stream=stream) -> None:
+            with lock:
+                stream.write(message + "\n")
+                stream.flush()
+        writers.append(write)
+    return writers[0], writers[1], paths[0], paths[1]
+
+
+def _output(command: str, dry_run: bool):
+    """What the command says things with: the status list for `apply` on a terminal, otherwise plain lines. Both are logged."""
+    write, detail, path, detail_path = _logs(command)
     if command in ("apply", "upgrade", "add-ons"):
-        print(f"(Everything shown here is also written to {path})")
+        print(f"(Logs: {path} and, with every detail, {detail_path.name} next to it)")
+    if command == "apply" and not dry_run and sys.stdout.isatty():
+        return Screen(write, detail), detail, path
 
     def say(message: str = "") -> None:
         print(message, flush=True)
-        log.write(message + "\n")
-        log.flush()
+        write(message)
+        detail(message)
 
-    def log_only(message: str) -> None:
-        log.write(message + "\n")
-        log.flush()
-
-    say.log_only = log_only
-    return say, path
+    say.log_only = write
+    return say, detail, path
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -248,8 +263,9 @@ def _dispatch(args: argparse.Namespace) -> int:
         addon=getattr(args, "addon", None),
         addon_settings=_addon_settings(args),
     )
-    runner = Runner(dry_run=options.dry_run)
-    say, options.log_path = _logging_print(args.command)
+    say, detail, options.log_path = _output(args.command, options.dry_run)
+    runner = Runner(dry_run=options.dry_run, echo=say)
+    runner.trace = detail
     commands = {
         "check": workflow.cmd_check,
         "plan": workflow.cmd_plan,
@@ -270,5 +286,11 @@ def _dispatch(args: argparse.Namespace) -> int:
         if args.command == "grant-access":
             return workflow.cmd_grant_access(options, runner, say, args.principal_arn)
         return commands[args.command](options, runner, say)
-    except CommandError as error:
+    except BaseException as error:
+        if getattr(say, "is_screen", False):
+            say.close(failed=True)                      # the line that was running is the one that failed
+        if isinstance(error, InstallerError):
+            detail(f"ERROR: {error.message}\n{error.hint}")
+        if not isinstance(error, CommandError):
+            raise
         raise InstallerError(error.message) from error

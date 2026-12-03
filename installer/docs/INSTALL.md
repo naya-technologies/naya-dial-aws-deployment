@@ -187,7 +187,7 @@ asked to create. Open CloudShell again, go to the installer folder and run:
 ```
 
 It shows what is done and what is still running, waits for it, and carries on until everything is finished, without asking questions.
-Everything it prints is also kept in `~/.dial-install/logs/`.
+In `~/.dial-install/logs/`, `install.log` keeps what the screen showed and `install-detail.log` keeps every detail (for debugging).
 
 ## If something fails
 

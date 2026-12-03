@@ -16,6 +16,7 @@ import yaml
 from . import ROOT, charts, cilium, deploy, mirror, tools
 from . import values as values_pkg
 from .values import placeholders
+from . import screen
 from .context import Context
 from .errors import CommandError, InstallerError
 
@@ -42,6 +43,7 @@ class Bootstrap:
         self.pin_coredns()
         self.cluster_autoscaler()
         self.cluster_base()
+        screen.step(self.say, "mesh")
         self.knative_with_istio()
 
     def grant_caller(self) -> None:
