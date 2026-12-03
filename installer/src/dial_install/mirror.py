@@ -140,6 +140,9 @@ def discover(ctx: Context, chart_values: dict) -> list[str]:
     from . import db_bootstrap
     if db_bootstrap.requires_psql(ctx, effective) and not database.get("bootstrap_image"):
         extra.add(db_bootstrap.pinned_image(ctx, host))
+    from . import evaluation
+    if evaluation.enabled(effective) and evaluation.image(effective):      # also needed when analytics is off
+        extra.add(evaluation.image(effective))
     return sorted(found | set(named) | extra)
 
 

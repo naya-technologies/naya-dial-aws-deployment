@@ -195,7 +195,7 @@ class BootstrapJobTests(Base):
         rendered = db_bootstrap.manifests(ctx, "", core=True, admin=False, core_image=expected)
         with mock.patch.object(db_bootstrap, "manifests", return_value=rendered) as manifests:
             self.run_bootstrap(ctx=ctx)
-        manifests.assert_called_once_with(ctx, "", core=True, admin=False, core_image=expected, evaluation_db=False)
+        manifests.assert_called_once_with(ctx, "", core=True, admin=False, core_image=expected, evaluation_image=None)
         docs = rendered
         containers = docs["job"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual(len(containers), 1)
