@@ -10,8 +10,9 @@ import time
 from typing import Callable
 
 from . import __version__
+from .board import Board
 from .context import Context
-from .errors import CommandError, InstallerError
+from .errors import CommandError, InstallerError, SessionExpired
 from .findings import Finding, fail
 from .modules import Module
 
@@ -117,25 +118,6 @@ def load_outputs(ctx: Context, modules: list[Module]) -> None:
         ctx.outputs[module.slot] = outputs
 
 
-def _describe(status: str | None) -> str:
-    if status is None:
-        return "not started"
-    if status.endswith("_IN_PROGRESS"):
-        return f"still being worked on by CloudFormation ({status})"
-    return "done" if status.endswith("_COMPLETE") and "ROLLBACK" not in status else f"needs attention ({status})"
-
-
-def resume_summary(ctx: Context, modules: list[Module], say: Callable[[str], None]) -> None:
-    """When an earlier run left stacks behind, say where it stands before continuing."""
-    states = [(module, stack_status(ctx, ctx.stack_name(module.slot))) for module in modules if module.stack_file]
-    if not any(status for _, status in states):
-        return
-    say("An earlier run of this installation was found. Where it stands:")
-    for module, status in states:
-        say(f"  {module.slot:<10} {_describe(status)}")
-    say("Continuing with what is not done yet.\n")
-
-
 def wait_for_stack(ctx: Context, stack: str, say: Callable[[str], None]) -> str | None:
     """Wait while CloudFormation still works on a stack (started by a run whose session ended). Returns the final status."""
     waited = 0
@@ -151,18 +133,46 @@ def wait_for_stack(ctx: Context, stack: str, say: Callable[[str], None]) -> str 
         waited += POLL_SECONDS
 
 
-def deploy(ctx: Context, modules: list[Module], say: Callable[[str], None]) -> None:
-    resume_summary(ctx, modules, say)
-    for module in modules:
-        stack = ctx.stack_name(module.slot)
-        if not module.stack_file:
-            ctx.outputs[module.slot] = module.finalize_outputs(ctx, {})
-            say(f"  {module.slot}: nothing to deploy ({module.label})")
-            continue
+def _current(ctx: Context, module: Module) -> tuple[str, str]:
+    """How a part stands before this run touches it: (kind, text) for the status table."""
+    if not module.stack_file:
+        return "waiting", "not started"
+    status = stack_status(ctx, ctx.stack_name(module.slot))
+    if status is None:
+        return "waiting", "not started"
+    if status in _BLOCKING_STATES:
+        return "failed", status
+    if status.endswith("_IN_PROGRESS"):
+        return "waiting", "CloudFormation is still creating it"
+    return "waiting", "exists, will be checked"
 
-        say(f"  {module.slot}: {planned_action(ctx, module)} stack {stack} ...")
+
+def deploy(ctx: Context, modules: list[Module], say: Callable[[str], None]) -> None:
+    board = Board([module.slot for module in modules], say, live=False if ctx.cloud.runner.dry_run else None)
+    for module in modules:
+        kind, text = _current(ctx, module)
+        board.state[module.slot] = (kind, text, None)
+    ctx.cache["board"] = True                             # the table is the progress report: no "still working" lines
+    try:
+        with board:
+            for module in modules:
+                _deploy_module(ctx, module, board)
+    finally:
+        ctx.cache.pop("board", None)
+
+
+def _deploy_module(ctx: Context, module: Module, board: Board) -> None:
+    stack = ctx.stack_name(module.slot)
+    if not module.stack_file:
+        ctx.outputs[module.slot] = module.finalize_outputs(ctx, {})
+        board.set(module.slot, "done", "nothing to deploy")
+        return
+
+    action = planned_action(ctx, module)
+    board.set(module.slot, "running", "creating" if action == "create" else "checking and updating")
+    try:
         for phase in module.deploy_phases(ctx):
-            _deploy_stack(ctx, module, stack, {**module.parameters(ctx), **phase.get("parameters", {})}, say)
+            _deploy_stack(ctx, module, stack, {**module.parameters(ctx), **phase.get("parameters", {})}, lambda _m: None)
             outputs = read_outputs(ctx, module)
             if outputs is None:
                 if not ctx.cloud.runner.dry_run:
@@ -171,7 +181,13 @@ def deploy(ctx: Context, modules: list[Module], say: Callable[[str], None]) -> N
             ctx.outputs[module.slot] = outputs
             after = phase.get("after")
             if after:
-                after(ctx, say)
+                after(ctx, board.message)
+    except SessionExpired:
+        raise
+    except InstallerError:
+        board.set(module.slot, "failed", f"stack {stack}")
+        raise
+    board.set(module.slot, "done", "done")
 
 
 def _deploy_stack(ctx: Context, module: Module, stack: str, params: dict[str, str], say: Callable[[str], None]) -> None:
@@ -192,7 +208,7 @@ def _deploy_stack(ctx: Context, module: Module, stack: str, params: dict[str, st
     if params:
         argv += ["--parameter-overrides", *[f"{k}={v}" for k, v in params.items()]]
     try:
-        ctx.cloud.aws(*argv, write=True, stream=True)
+        ctx.cloud.aws(*argv, write=True)               # quiet: the status table reports it
     except CommandError as error:
         raise InstallerError(
             f"CloudFormation stack {stack} failed.\n{error.stderr}",

@@ -337,7 +337,7 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
             say("Cancelled. Nothing was changed.")
             raise _Stop(0)
         say("\nIf this window is closed or CloudShell logs you out, nothing is lost: open CloudShell again and run\n"
-            "  ./dial-install apply --continue\nIt checks what is done, says what it carries on with, and waits until everything is finished.")
+            "  ./dial-install apply\nIt checks what is done, says what it carries on with, and waits until everything is finished.")
         power.require_awake(ctx)                    # an installation put to sleep has no nodes: wake it first
         say("\n[1/3] Infrastructure")
         infra.deploy(ctx, modules, say)

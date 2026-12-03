@@ -157,6 +157,12 @@ def _logging_print(command: str):
         print(message, flush=True)
         log.write(message + "\n")
         log.flush()
+
+    def log_only(message: str) -> None:
+        log.write(message + "\n")
+        log.flush()
+
+    say.log_only = log_only
     return say, path
 
 

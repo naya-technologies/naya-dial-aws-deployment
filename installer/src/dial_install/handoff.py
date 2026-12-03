@@ -178,7 +178,7 @@ class Progress:
                 say(instructions(self.ctx, place, self.command_line()))
                 return False
             say(f"[{len(self.state['done'])} of {total} steps done] now: {name}")
-            beat = _Heartbeat(lambda: say(f"  ... still working on: {name} ({len(self.state['done'])} of {total} steps done, "
+            beat = _Heartbeat(lambda: None if self.ctx.cache.get("board") else say(f"  ... still working on: {name} ({len(self.state['done'])} of {total} steps done, "
                                           f"{(time.monotonic() - started) // 60:.0f} min so far)"), self.HEARTBEAT_SECONDS)
             started = time.monotonic()
             beat.start()
