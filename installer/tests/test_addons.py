@@ -53,7 +53,7 @@ class Cluster:
             ("aws", "ecr", "list-tags-for-resource"): ok_json({"tags": [{"Key": "dial-install:installation", "Value": "acme"}]}),
             ("aws", "ecr", "create-repository"): self.create_repository,
             ("aws", "ecr", "delete-repository"): self.delete_repository,
-            ("/usr/bin/crane", "digest"): lambda argv: Result(0, "sha256:" + "a" * 64) if argv[2].startswith("458490025663") or argv[2] in self.copied else Result(1, "", "MANIFEST_UNKNOWN"),
+            ("/usr/bin/crane", "digest"): lambda argv: Result(0, "sha256:" + "a" * 64) if argv[2].startswith("public.ecr.aws") or argv[2] in self.copied else Result(1, "", "MANIFEST_UNKNOWN"),
             ("/usr/bin/crane", "copy"): self.crane_copy,
             ("helm", "registry", "login"): Result(0),
             ("helm", "show", "values"): Result(0, CHART_VALUES_TEXT),
@@ -190,7 +190,7 @@ class CatalogTests(Base):
     def test_with_the_public_registry_provider_the_cluster_pulls_from_naya(self):
         from helpers import resolved
         ctx = make_ctx(cfg=resolved(registry={"provider": "public"}))
-        self.assertEqual(addons.render_values(ctx, addons.entry_for("ai-brain"))["image"]["registry"], "458490025663.dkr.ecr.us-east-1.amazonaws.com")
+        self.assertEqual(addons.render_values(ctx, addons.entry_for("ai-brain"))["image"]["registry"], "public.ecr.aws/e8r1u6x9")
 
     def test_the_registered_schema_is_the_one_the_add_on_owner_specified(self):
         schema = addons.render_values(make_ctx(), addons.entry_for("ai-brain"))["addon"]["applicationTypeSchemas"][0]
@@ -282,7 +282,7 @@ class InstallTests(Base):
         version = LATEST
         self.assertEqual(cluster.events, [
             "create-repository",
-            f"copy 458490025663.dkr.ecr.us-east-1.amazonaws.com/naya-dial-ai-brain:{version} -> 123456789012.dkr.ecr.us-east-1.amazonaws.com/naya-dial-ai-brain:{version}",
+            f"copy public.ecr.aws/e8r1u6x9/naya-dial-ai-brain:{version} -> 123456789012.dkr.ecr.us-east-1.amazonaws.com/naya-dial-ai-brain:{version}",
             "helm addon dial-addon-ai-brain", "helm platform", "restart core"])
         self.assertEqual(cluster.releases["dial-addon-ai-brain"]["addon"]["version"], version)
         self.assertIn(SCHEMA_ID, json.dumps(cluster.platform_core_config[-1]))      # Core's configuration now has the type
@@ -340,7 +340,7 @@ class InstallTests(Base):
         ctx = make_ctx(responses=responses)
         with tools_patch(), mock.patch("time.sleep"), self.assertRaises(InstallerError) as raised:
             addons.install(ctx, "ai-brain", lambda _m: None)
-        self.assertIn("458490025663", raised.exception.hint)
+        self.assertIn("public.ecr.aws", raised.exception.hint)
         self.assertEqual(cluster.releases, {})
         self.assertEqual(cluster.platform_core_config, [])
 
@@ -592,7 +592,7 @@ class RagTests(Base):
         ctx = self.install_rag(cluster)
         self.assertEqual(self.values_of(cluster)["env"]["DIAL_API_KEY"], ctx.secret["dial_api_key"])
         copy = next(e for e in cluster.events if e.startswith("copy"))
-        self.assertIn("458490025663.dkr.ecr.us-east-1.amazonaws.com/naya-dial-ai-rag:" + LATEST, copy)
+        self.assertIn("public.ecr.aws/e8r1u6x9/naya-dial-ai-rag:" + LATEST, copy)
 
     def test_upgrade_keeps_the_chosen_settings_unless_new_ones_are_given(self):
         cluster = self.cluster_after(Cluster(), model="my.model", instance_type="c6i.2xlarge")
