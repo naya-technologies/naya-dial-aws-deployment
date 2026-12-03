@@ -130,8 +130,8 @@ class Uninstaller:
         rows = licenses.consumed(self.cloud)
         if rows:
             self.say("  License usage in this account: " + licenses.describe(rows) + ".")
-            self.say("  DIAL's checkouts are provisional: once DIAL is removed nothing renews them, and AWS returns them by itself "
-                     "within about an hour.\n  Units still counted after that are older perpetual checkouts, which only the "
+            self.say("  DIAL's checkouts are provisional: once DIAL is removed nothing renews them and AWS returns them by itself. "
+                     "It can take days until the numbers show it.\n  Units that stay counted are perpetual checkouts, which only the "
                      "AWS Marketplace seller can return.")
         else:
             self.say("  License usage: nothing consumed.")
