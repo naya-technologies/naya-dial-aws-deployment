@@ -21,6 +21,17 @@ SECRETS_FILE = "dial-secrets.json"
 _PLACEHOLDER_ARN = "TODO: paste the ARN printed by the create-secret command"
 
 
+# The Flow Builder backend is not asked about: the customer never opens it. The editor calls it from the browser, so it still
+# has a host name (and a DNS record), derived from the editor's.
+ASKED_SERVICES = tuple(service for service in SERVICES if service != "flows-core")
+
+
+def _flows_backend_host(flows: str) -> str:
+    label, _, rest = flows.partition(".")
+    label = "flows-core" + label[len("flows"):] if label.startswith("flows") else f"{label}-core"
+    return f"{label}.{rest}"
+
+
 class Wizard:
     def __init__(self, ask: Ask = input, say: Say = print,
                  check_release: Callable[[str, str], str | None] | None = None) -> None:
@@ -83,14 +94,15 @@ class Wizard:
         domain: dict = {"base": self.text("Base domain (chat., admin., core. ... are created under it)",
                                           pattern=r"[a-z0-9.-]+\.[a-z]{2,}", hint="Example: dial.example.com")}
         say("\nEvery service gets its own host name (the DNS records you create later). Proposed:")
-        for service in SERVICES:
+        for service in ASKED_SERVICES:
             say(f"  {service:<9} {service}.{domain['base']}")
         if not self.yes_no("Keep these host names?", True):
             hosts = {}
-            for service in SERVICES:
+            for service in ASKED_SERVICES:
                 name = self.text(f"Host name for {service} (a short name like {service}-dt is enough; {domain['base']} is added)",
                                  f"{service}.{domain['base']}")
                 hosts[service] = name if "." in name else f"{name}.{domain['base']}"
+            hosts["flows-core"] = _flows_backend_host(hosts["flows"])
             domain["hosts"] = hosts
         domain["certificate_arn"] = self.text(
             "ACM certificate ARN (must be ISSUED and cover all host names)",

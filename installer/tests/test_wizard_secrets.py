@@ -64,7 +64,7 @@ class WizardTests(Base):
 
     def test_existing_vpc_saml_custom_hosts(self):
         hosts = ["h-chat.example.org", "h-admin.example.org", "h-core.example.org", "h-themes.example.org",
-                 "h-grafana.example.org", "h-superset.example.org", "h-flows.example.org", "h-flows-core.example.org"]
+                 "h-grafana.example.org", "h-superset.example.org", "h-flows.example.org"]
         answers = self.run_wizard([
             "corp", "us-east-1", "2026.10.4", "example.org", "n", *hosts, CERT,
             "1", "2", "vpc-0123456789abcdef0", "subnet-0a1,subnet-0b2", "subnet-0c3,subnet-0d4",
@@ -181,11 +181,15 @@ class WizardTests(Base):
         self.assertEqual(cfg["network"]["subnet_cidrs"]["public"], ["10.20.0.0/26", "10.20.0.64/26"])
 
     def test_short_host_names_get_the_base_domain(self):
-        hosts = [f"{n}-dt" for n in ("chat", "admin", "core", "themes", "grafana", "superset", "flows", "flows-core")]
+        hosts = [f"{n}-dt" for n in ("chat", "admin", "core", "themes", "grafana", "superset", "flows")]
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "example.org", "n", *hosts, CERT,
                                    "1", "1", "10.20.0.0/22", "", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
         self.assertEqual(answers["domain"]["hosts"]["chat"], "chat-dt.example.org")
         self.assertEqual(answers["domain"]["hosts"]["flows-core"], "flows-core-dt.example.org")
+
+    def test_the_flows_backend_host_is_derived(self):
+        self.assertEqual(wizard._flows_backend_host("flows-dt.example.org"), "flows-core-dt.example.org")
+        self.assertEqual(wizard._flows_backend_host("h-flows.example.org"), "h-flows-core.example.org")
 
     def test_init_creates_the_secret_itself(self):
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
