@@ -48,7 +48,7 @@ already contains them and needs no internet access at all, only access to AWS.
 ```
 
 Answer the questions; press Enter to accept the value in brackets. The DIAL version has no default: type the version exactly as the product page in AWS Marketplace shows it (for example `v202611.1`); the installer turns it into the chart tag (`2026.11.1`) and checks that it exists there and that your account can pull it. You will be asked for the region, the domain, the
-host name of every service (chat, admin, core, themes, grafana, superset, flows, flows-core: the proposal is `<service>.<your domain>`, and you can
+host name of every service (chat, admin, core, themes, grafana, superset, flows; the Flow Builder backend `flows-core` is named from `flows` by itself: the proposal is `<service>.<your domain>`, and you can
 choose any other name for each one), the certificate ARN, whether to create a new network or use an existing one, whether the application is internal or public,
 how users sign in, and whether to support the DIAL Desktop application, and whether the environment should sleep and wake on a schedule ([SLEEP_WAKE.md](SLEEP_WAKE.md)). At the end it writes `dial.yaml` (your configuration, safe to read and edit) and creates the secret `dial/<name>` in AWS Secrets
 Manager with random passwords and keys, then puts its ARN in `dial.yaml`. Nothing secret is written to disk.
