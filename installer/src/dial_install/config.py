@@ -21,6 +21,7 @@ from .errors import InstallerError
 from .schema import validate
 
 SERVICES = ("chat", "admin", "core", "themes", "grafana", "superset", "flows", "flows-core")
+FULL_ADMIN_GROUP = "FULL_ADMIN"
 NODE_GROUPS = ("core", "dynamic", "system")
 _HOSTNAME = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
 
@@ -131,12 +132,14 @@ def resolve(raw: dict, release: dict) -> dict:
     features.setdefault("analytics", True)
     features.setdefault("deployment_manager", True)
     features.setdefault("desktop_app", False)
+    features.setdefault("user_management", False)
     # Container Insights puts a webhook on the control plane's path to the pods, which an overlay network cannot reach.
     features.setdefault("container_logs", kube["cni"] != "cilium")
 
     groups = cfg["identity"].setdefault("groups", {})
-    for level in ("user", "developer", "admin"):
+    for level in ("user", "developer"):
         groups.setdefault(level, level)
+    groups.setdefault("admin", FULL_ADMIN_GROUP)
 
     power = cfg.setdefault("power", {})
     power.setdefault("enabled", True)
@@ -172,8 +175,11 @@ def semantic_errors(cfg: dict) -> list[str]:
     if cfg.get("adopt") and cfg["features"].get("desktop_app"):
         problems.append("features.desktop_app is not available for an adopted installation (its Cognito pool belongs to the earlier installer)")
     names = list(cfg["identity"].get("groups", {}).values())
-    if len(names) != len(set(names)):
+    if len(names) != len({name.casefold() for name in names}):
         problems.append("identity.groups: the user, developer and admin groups need three different names")
+    for level in ("user", "developer"):
+        if cfg["identity"]["groups"][level].casefold() in {"admin", FULL_ADMIN_GROUP.casefold()}:
+            problems.append(f"identity.groups.{level}: admin and {FULL_ADMIN_GROUP} are reserved for administrator access")
     if cfg.get("power", {}).get("lambda_network") == "public" and not cfg["kubernetes"]["public_endpoint"]:
         problems.append("power.lambda_network: public needs kubernetes.public_endpoint: true (the worker would run outside the VPC "
                         "and could not reach a private cluster API)")

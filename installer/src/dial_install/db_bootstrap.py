@@ -60,6 +60,7 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dial_core_licensing_ia
 \gexec
 GRANT rds_iam TO dial_core_licensing_iam;
 GRANT CONNECT ON DATABASE dialcore TO dial_core_licensing_iam;
+GRANT CREATE ON DATABASE dialcore TO dial_core_licensing_iam;
 \connect dialcore
 BEGIN;
 DO $guard$

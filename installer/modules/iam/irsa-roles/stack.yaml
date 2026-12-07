@@ -29,6 +29,9 @@ Parameters:
     Default: dial_admin_iam
     AllowedPattern: '^[a-z_][a-z0-9_]{0,62}$'
     ConstraintDescription: Must be a lowercase PostgreSQL identifier containing at most 63 characters
+  CognitoUserPoolId:
+    Type: String
+
   KubernetesNamespace:
     Type: String
     Default: dial
@@ -99,6 +102,19 @@ Resources:
               - Effect: Allow
                 Action: 'rds-db:connect'
                 Resource: !Sub 'arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${AdminDatabaseClusterResourceId}/dial_core_licensing_iam'
+        - PolicyName: ManagedUserProvisioning
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cognito-idp:AdminCreateUser
+                  - cognito-idp:AdminGetUser
+                  - cognito-idp:AdminUpdateUserAttributes
+                  - cognito-idp:AdminDisableUser
+                  - cognito-idp:AdminEnableUser
+                  - cognito-idp:AdminDeleteUser
+                Resource: !Sub 'arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/${CognitoUserPoolId}'
         - PolicyName: LicenseManagerReadAccess
           PolicyDocument:
             Version: '2012-10-17'

@@ -11,6 +11,7 @@ import json
 from typing import Callable
 from urllib.parse import quote, urlencode
 
+from .. import users
 from ..context import Context
 from ..errors import InstallerError
 
@@ -92,7 +93,7 @@ def _core_config(ctx: Context) -> str:
         "models": models,
         "applicationTypeSchemas": _application_type_schemas(ctx),
         # `admin` is the role of the installer's own API key; the groups are the permission levels people get (identity.groups)
-        "roles": {name: {"limits": {}} for name in ("admin", "default", *ctx.cfg["identity"]["groups"].values())},
+        "roles": {name: {"limits": {}} for name in ("default", *users.groups(ctx.cfg).values(), *users.admin_roles(ctx.cfg))},
     }
     if ctx.cache.get("addon_applications"):             # applications of the installed add-ons (deploy.prepare reads them)
         document["applications"] = dict(ctx.cache["addon_applications"])
@@ -181,7 +182,14 @@ def table(ctx: Context) -> dict[str, Callable[[], str]]:
         "ADMIN_DB_USER": lambda: "postgres",
         "USER_GROUP": lambda: cfg["identity"]["groups"]["user"],
         "DEVELOPER_GROUP": lambda: cfg["identity"]["groups"]["developer"],
-        "ADMIN_GROUP": lambda: cfg["identity"]["groups"]["admin"],
+        "ADMIN_GROUP": lambda: users.groups(cfg)["admin"],
+        "ADMIN_SIGNIN_GROUPS": lambda: ",".join(users.admin_roles(cfg)),
+        "CORE_ADMIN_RULES": lambda: json.dumps([{"source": "roles", "function": "EQUAL", "targets": users.admin_roles(cfg)}]),
+        "ADMIN_BACKEND_ROLE_MAPPING": lambda: json.dumps(json.dumps({
+            **{role: ["FULL_ADMIN"] for role in users.admin_roles(cfg)},
+            cfg["identity"]["groups"]["user"]: [],
+            cfg["identity"]["groups"]["developer"]: [],
+        })),
         "ADMIN_DB_IAM_USER": lambda: cfg["database"]["iam_user"],
         "ADMIN_BACKEND_RDS_ROLE_ARN": lambda: out["iam"]["AdminBackendRDSRoleArn"],
         # host names
@@ -209,6 +217,10 @@ def table(ctx: Context) -> dict[str, Callable[[], str]]:
         "ADMIN_DB_NAME": lambda: out["database"]["DBName"],
         "SUPERSET_METADATA_DATABASE_URI": lambda: _superset_database_uri(ctx),
         # identity
+        "BOOTSTRAP_ADMIN_SUBJECT": lambda: ctx.cache.get("bootstrap_admin_subject", ""),
+        "USER_MANAGEMENT_ENABLED": lambda: _bool(cfg["features"]["user_management"]),
+        "USER_MANAGEMENT_AUTH_MODE": lambda: "EXTERNAL_SSO" if ctx.cfg["identity"]["provider"] == "cognito-saml" else "LOCAL_COGNITO",
+        "USER_MANAGEMENT_REQUIRE_VERIFIED_EMAIL": lambda: "false" if ctx.cfg["identity"]["provider"] == "cognito-saml" else "true",
         "COGNITO_USER_POOL_ID": lambda: out["identity"]["UserPoolId"],
         "COGNITO_CLIENT_ID": lambda: out["identity"]["ClientId"],
         "COGNITO_DESKTOP_CLIENT_ID": lambda: _desktop_client_id(ctx),

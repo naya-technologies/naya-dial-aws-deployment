@@ -274,6 +274,14 @@
           "type": "string",
           "description": "Cognito hosted UI prefix. Default: dial-users-<account id>."
         },
+        "invitation_sender_arn": {
+          "type": "string",
+          "description": "Verified SES identity ARN for Cognito invitation templates."
+        },
+        "invitation_sender_email": {
+          "type": "string",
+          "description": "Verified Cognito invitation sender email address."
+        },
         "saml": {
           "type": "object",
           "additionalProperties": false,
@@ -313,8 +321,8 @@
             "admin": {
               "type": "string",
               "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$",
-              "default": "admin",
-              "description": "Administrators of DIAL Admin, Flow Builder and the Deployment Manager."
+              "default": "FULL_ADMIN",
+              "description": "Legacy administrator group alias. New bootstrap administrators are assigned to FULL_ADMIN."
             }
           }
         }
@@ -470,6 +478,11 @@
         "deployment_manager": {
           "type": "boolean",
           "default": true
+        },
+        "user_management": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the DIAL user registry and enforce registered-user access."
         },
         "desktop_app": {
           "type": "boolean",

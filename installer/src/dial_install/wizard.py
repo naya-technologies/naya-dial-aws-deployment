@@ -135,10 +135,10 @@ class Wizard:
         if not self.yes_no("Copy the product images into your own private ECR (recommended)?", True):
             answers["registry"] = {"provider": "public"}
 
-        if not self.yes_no("Keep the default names of the DIAL groups (user, developer, admin)?", True):
+        if not self.yes_no("Keep the default names of the user and developer groups? The administrator group is FULL_ADMIN.", True):
             answers["groups"] = {level: self.text(f"Name of the {level} group", level, r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}",
                                                   "Letters, digits and _ . @ - only.")
-                                 for level in ("user", "developer", "admin")}
+                                 for level in ("user", "developer")}
 
         secret_arn = self.optional("ARN of the Secrets Manager secret, if you already created it")
         answers["secrets"] = {"arn": secret_arn or _PLACEHOLDER_ARN}

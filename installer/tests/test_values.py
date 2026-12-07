@@ -394,7 +394,7 @@ class RealHelmTests(Base):
 
     def test_admin_reads_core_in_the_schema_version_of_the_core_image(self):
         """Admin shows every model as OUT OF SYNC when CORE_CONFIG_VERSION is older than the dial-core it manages."""
-        core_server_version = {"2026.10.2": "0.45.7", "postgres-licensing-7": "0.45.7"}   # dial-core image tag -> server (config schema) version
+        core_server_version = {"2026.10.2": "0.45.7", "postgres-licensing-7": "0.45.7", "user-management-bootstrap-test-20261206-1": "0.45.7"}   # dial-core image tag -> server (config schema) version
         tag = CHART_VALUES["dial"]["core"]["image"]["tag"]
         self.assertIn(tag, core_server_version, f"dial-core {tag}: add its server version to this table")
         env = CHART_VALUES["admin"]["backend"]["env"]

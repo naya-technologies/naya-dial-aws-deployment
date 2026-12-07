@@ -152,11 +152,11 @@ class WizardTests(Base):
     def test_group_names_default_and_can_be_changed(self):
         default = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(default))), RELEASE)
-        self.assertEqual(cfg["identity"]["groups"], {"user": "user", "developer": "developer", "admin": "admin"})
+        self.assertEqual(cfg["identity"]["groups"], {"user": "user", "developer": "developer", "admin": "FULL_ADMIN"})
         named = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "", "1", "", "1", "1", "y", "n", "n", "y",
-                                 "n", "dial-users", "bad name!", "dial-devs", "dial-admins", SECRET])
+                                 "n", "dial-users", "bad name!", "dial-devs", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(named))), RELEASE)
-        self.assertEqual(cfg["identity"]["groups"], {"user": "dial-users", "developer": "dial-devs", "admin": "dial-admins"})
+        self.assertEqual(cfg["identity"]["groups"], {"user": "dial-users", "developer": "dial-devs", "admin": "FULL_ADMIN"})
 
     def test_blank_secret_arn_leaves_a_todo_that_check_refuses(self):
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "", "1", "", "1", "1", "y", "n", "n", "y", "", ""])

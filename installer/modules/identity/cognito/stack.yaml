@@ -49,6 +49,16 @@ Parameters:
     AllowedValues: ['true', 'false']
     Description: Whether Cognito should send SAML logout requests to the IdP.
 
+  InvitationSenderArn:
+    Type: String
+    Default: ''
+    Description: Verified SES sender identity ARN for Cognito-managed invitation email.
+
+  InvitationSenderEmail:
+    Type: String
+    Default: ''
+    Description: Verified sender address for Cognito invitation email.
+
   ChatAppClientName:
     Type: String
     Default: ''
@@ -67,6 +77,7 @@ Conditions:
   HasSAMLMetadataURL: !Not [!Equals [!Ref SAMLMetadataURL, '']]
   SAMLProviderEnabled: !And [!Condition HasSAMLProviderName, !Condition HasSAMLMetadataURL]
   HasChatAppClientName: !Not [!Equals [!Ref ChatAppClientName, '']]
+  InvitationEmailEnabled: !Not [!Equals [!Ref InvitationSenderArn, '']]
   DesktopAppEnabled: !Equals [!Ref EnableDesktopApp, 'true']
 
 Resources:
@@ -82,7 +93,21 @@ Resources:
         - email
       AdminCreateUserConfig:
         AllowAdminCreateUserOnly: !If [SelfRegistrationDisabled, true, false]
+      EmailConfiguration: !If
+        - InvitationEmailEnabled
+        - EmailSendingAccount: DEVELOPER
+          SourceArn: !Ref InvitationSenderArn
+          From: !Ref InvitationSenderEmail
+        - !Ref AWS::NoValue
+      LambdaConfig: !If
+        - InvitationEmailEnabled
+        - CustomMessage: !GetAtt UserInvitationMessage.Arn
+        - !Ref AWS::NoValue
       Schema:
+        - Name: dial_user_id
+          AttributeDataType: String
+          Required: false
+          Mutable: false
         - Name: email
           AttributeDataType: String
           Required: true
@@ -115,6 +140,78 @@ Resources:
       UserPoolTags:
         Name: !Sub '${UserPoolName}-chat'
         Type: 'EndUsers'
+
+  UserInvitationMessageRole:
+    Type: AWS::IAM::Role
+    Condition: InvitationEmailEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvitationLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/*'
+
+  UserInvitationMessage:
+    Type: AWS::Lambda::Function
+    Condition: InvitationEmailEnabled
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt UserInvitationMessageRole.Arn
+      Timeout: 5
+      Environment:
+        Variables:
+          CHAT_LOGIN_URL: !Sub 'https://${ChatHost}'
+      Code:
+        ZipFile: |
+          """Cognito formats and delivers the invitation; this function only supplies placeholders."""
+          import html
+          import os
+
+
+          def handler(event, context):
+              if event.get("triggerSource") != "CustomMessage_AdminCreateUser":
+                  return event
+              request = event["request"]
+              attributes = request.get("userAttributes", {})
+              personalized = request.get("clientMetadata", {}).get("invitationTemplate") == "personalized"
+              name = attributes.get("given_name") or ""
+              greeting = f"Hello {html.escape(name)}," if personalized and name else "Hello,"
+              # The URL is deployment configuration, never user-supplied ClientMetadata.
+              login_url = os.environ["CHAT_LOGIN_URL"]
+              if not login_url.startswith("https://"):
+                  raise ValueError("CHAT_LOGIN_URL must use HTTPS")
+              event.setdefault("response", {}).update({
+                  "emailSubject": "Your DIAL invitation",
+                  "emailMessage": (
+                      f"<p>{greeting}</p><p>You have been invited to DIAL.</p>"
+                      f"<p>Username: {request['usernameParameter']}<br>"
+                      f"Temporary password: {request['codeParameter']}</p>"
+                      f'<p><a href="{html.escape(login_url, quote=True)}">Sign in to DIAL</a></p>'
+                      "<p>You will be asked to choose a new password when you first sign in. "
+                      "If the temporary password has expired, contact your administrator.</p>"
+                  ),
+              })
+              return event
+
+  UserInvitationInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: InvitationEmailEnabled
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt UserInvitationMessage.Arn
+      Principal: cognito-idp.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt UserPool.Arn
 
   UserPoolDomain:
     Type: AWS::Cognito::UserPoolDomain
