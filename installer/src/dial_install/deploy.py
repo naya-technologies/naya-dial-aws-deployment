@@ -28,8 +28,9 @@ _SENSITIVE = re.compile(r"(secret|password|token|api_?key|signing|salt|database_
 # ---- inputs ---------------------------------------------------------------
 def prepare(ctx: Context) -> None:
     """Resolve the values that only exist at runtime (Cognito client secrets) and the registrations of the installed add-ons."""
-    from . import addons                      # imported late: addons uses this module
+    from . import addons, users               # imported late: addons uses this module
     addons.remember_registrations(ctx)
+    ctx.cache["bootstrap_admin_subject"] = users.bootstrap_subject(ctx)
     identity = ctx.outputs["identity"]
     pool = identity["UserPoolId"]
 

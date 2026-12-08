@@ -112,6 +112,27 @@ placeholders:
   COGNITO_USER_POOL_ID:
     source: stack-output
     description: Cognito user pool id.
+  ADMIN_SIGNIN_GROUPS:
+    source: derived
+    description: FULL_ADMIN and supported legacy administrator groups for DIAL Admin sign-in.
+  CORE_ADMIN_RULES:
+    source: derived
+    description: Core authorization rules for FULL_ADMIN and existing administrative roles.
+  ADMIN_BACKEND_ROLE_MAPPING:
+    source: derived
+    description: JSON string for the Cognito groups to DIAL Admin roles mapping.
+  BOOTSTRAP_ADMIN_SUBJECT:
+    source: derived
+    description: Subject of the verified Cognito bootstrap administrator, or empty if absent.
+  USER_MANAGEMENT_ENABLED:
+    source: derived
+    description: Enable the DIAL user registry and admission checks when features.user_management is true.
+  USER_MANAGEMENT_AUTH_MODE:
+    source: derived
+    description: LOCAL_COGNITO or EXTERNAL_SSO, from identity.provider.
+  USER_MANAGEMENT_REQUIRE_VERIFIED_EMAIL:
+    source: derived
+    description: Require Cognito email_verified for local accounts; enterprise SSO trusts the configured provider email mapping.
   CORE_ADMIN_API_KEY:
     source: secret
     description: key core_admin_api_key

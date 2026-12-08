@@ -7,6 +7,7 @@ def parameters(ctx):
     oidc_url = compute["OIDCProviderUrl"]
     return {
         "DeploymentName": ctx.name,
+        "CognitoUserPoolId": ctx.outputs["identity"]["UserPoolId"],
         "OIDCProviderArn": compute["OIDCProviderArn"],
         "OIDCProviderUrl": oidc_url,
         "OIDCProviderIssuer": oidc_url.split("https://", 1)[-1],

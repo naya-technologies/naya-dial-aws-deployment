@@ -13,7 +13,8 @@ from dial_install.errors import InstallerError
 from dial_install.runner import Result
 
 HAVE_HELM = subprocess.run(["which", "helm"], capture_output=True).returncode == 0
-ADMIN = "admin@dial.acme.example"
+ADMIN = "admin@dial.ai"
+SUBJECT = "bootstrap-test-subject"
 
 
 class Pool:
@@ -30,7 +31,6 @@ class Pool:
             ("aws", "cognito-idp", "list-groups"): lambda argv: ok_json({"Groups": [{"GroupName": g} for g in sorted(self.groups)]}),
             ("aws", "cognito-idp", "create-group"): self.create_group,
             ("aws", "cognito-idp", "list-users-in-group"): self.list_members,
-            ("aws", "cognito-idp", "admin-get-user"): self.get_user,
             ("aws", "cognito-idp", "admin-create-user"): Result(1, "", "InvalidPasswordException") if fail_create else self.create_user,
             ("aws", "cognito-idp", "admin-add-user-to-group"): self.add,
         }
@@ -46,18 +46,20 @@ class Pool:
     def list_members(self, argv):
         group = self.arg(argv, "--group-name")
         return ok_json({"Users": [{"Username": u, "UserStatus": self.users.get(u, "CONFIRMED"),
-                                   "Attributes": [{"Name": "email", "Value": u}]} for u in self.members.get(group, [])]})
+                                   "Attributes": self.attributes(u)} for u in self.members.get(group, [])]})
 
-    def get_user(self, argv):
-        name = self.arg(argv, "--username")
-        return ok_json({"Username": name, "UserStatus": self.users[name]}) if name in self.users else Result(254, "", "UserNotFoundException")
+    def attributes(self, name):
+        return [{"Name": "email", "Value": name}, {"Name": "email_verified", "Value": "true"},
+                {"Name": "sub", "Value": SUBJECT}]
 
     def create_user(self, argv):
         name = self.arg(argv, "--username")
+        if name in self.users:
+            return Result(254, "", "UsernameExistsException")
         self.users[name] = "FORCE_CHANGE_PASSWORD"
         self.events.append(("create-user", name))
         self.created = argv
-        return Result(0)
+        return ok_json({"User": {"Username": name, "Attributes": self.attributes(name)}})
 
     def add(self, argv):
         self.members.setdefault(self.arg(argv, "--group-name"), []).append(self.arg(argv, "--username"))
@@ -75,10 +77,10 @@ class GroupTests(Base):
         pool = Pool()
         run(pool)
         self.assertEqual(sorted(e for e in pool.events if e[0] == "create-group"),
-                         [("create-group", "admin", "1"), ("create-group", "developer", "2"), ("create-group", "user", "3")])
+                         [("create-group", "FULL_ADMIN", "1"), ("create-group", "developer", "2"), ("create-group", "user", "3")])
 
     def test_names_come_from_the_configuration_and_existing_groups_are_kept(self):
-        pool = Pool(groups={"dial-admins"})
+        pool = Pool(groups={"FULL_ADMIN"})
         run(pool, cfg=resolved(identity={"groups": {"user": "dial-users", "developer": "dial-devs", "admin": "dial-admins"}}))
         self.assertEqual({e[1] for e in pool.events if e[0] == "create-group"}, {"dial-users", "dial-devs"})
 
@@ -86,44 +88,62 @@ class GroupTests(Base):
         problems = config.semantic_errors(resolved(identity={"groups": {"user": "x", "developer": "x", "admin": "a"}}))
         self.assertTrue(any("three different names" in p for p in problems))
 
+    def test_non_admin_group_names_cannot_match_administrator_roles(self):
+        cfg = resolved(identity={"groups": {"user": "full_admin", "developer": "ADMIN", "admin": "legacy"}})
+        problems = config.semantic_errors(cfg)
+        self.assertTrue(any("identity.groups.user" in error for error in problems))
+        self.assertTrue(any("identity.groups.developer" in error for error in problems))
+
 
 class FirstAdministratorTests(Base):
     def test_created_with_the_initial_password_and_put_in_the_admin_group(self):
         pool = Pool()
         _, account = run(pool)
-        self.assertEqual(account, {"username": ADMIN, "password": "DialXWelcome123!", "created": True})
+        self.assertEqual(account["username"], ADMIN)
+        self.assertEqual(account["subject"], SUBJECT)
+        self.assertTrue(account["created"])
         argv = pool.created
-        self.assertEqual(argv[argv.index("--temporary-password") + 1], "DialXWelcome123!")
+        self.assertEqual(argv[argv.index("--temporary-password") + 1], account["password"])
+        self.assertNotEqual(account["password"], run(Pool())[1]["password"])
         self.assertEqual(argv[argv.index("--message-action") + 1], "SUPPRESS")                # no e-mail to an address that may not exist
         self.assertIn("Name=email_verified,Value=true", argv)
-        self.assertIn(("add", ADMIN, "admin"), pool.events)
+        self.assertIn(("add", ADMIN, "FULL_ADMIN"), pool.events)
 
-    def test_the_admin_group_follows_its_configured_name(self):
+    def test_a_legacy_admin_alias_does_not_change_the_bootstrap_group(self):
         pool = Pool()
         run(pool, cfg=resolved(identity={"groups": {"user": "u", "developer": "d", "admin": "dial-admins"}}))
-        self.assertIn(("add", ADMIN, "dial-admins"), pool.events)
+        self.assertIn(("add", ADMIN, "FULL_ADMIN"), pool.events)
+        self.assertNotIn(("create-group", "dial-admins", "1"), pool.events)
 
-    def test_a_second_run_creates_nothing_and_shows_the_password_until_it_is_changed(self):
-        pool = Pool(groups={"user", "developer", "admin"}, members={"admin": [ADMIN]}, users_={ADMIN: "FORCE_CHANGE_PASSWORD"})
-        _, account = run(pool)
+    def test_resume_preserves_only_the_matching_pending_accounts_password(self):
+        pool = Pool()
+        ctx, first = run(pool)
+        pool.events.clear()
+        resumed = users.prepare(ctx, lambda _m: None, first)
         self.assertEqual(pool.events, [])
-        self.assertEqual(account["password"], "DialXWelcome123!")
+        self.assertEqual(resumed["password"], first["password"])
+        self.assertIsNone(users.prepare(ctx, lambda _m: None, {**first, "subject": "other"})["password"])
         pool.users[ADMIN] = "CONFIRMED"
-        _, account = run(pool)
-        self.assertIsNone(account["password"])
+        self.assertIsNone(users.prepare(ctx, lambda _m: None, first)["password"])
 
     def test_when_the_customer_has_administrators_nothing_is_created(self):
-        pool = Pool(groups={"user", "developer", "admin"}, members={"admin": ["boss@corp.example"]})
+        pool = Pool(groups={"user", "developer", "FULL_ADMIN"}, members={"FULL_ADMIN": ["boss@corp.example"]})
         _, account = run(pool)
         self.assertEqual(pool.events, [])
         self.assertIsNone(account["username"])
 
-    def test_an_existing_user_is_put_back_in_the_group_not_recreated(self):
-        pool = Pool(groups={"user", "developer", "admin"}, users_={ADMIN: "CONFIRMED"})
-        _, account = run(pool)
-        self.assertNotIn(("create-user", ADMIN), pool.events)
-        self.assertIn(("add", ADMIN, "admin"), pool.events)
-        self.assertIsNone(account["password"])
+    def test_upgrade_creates_the_group_without_adding_an_account(self):
+        pool = Pool(groups={"user", "developer", "admin"}, members={"admin": ["boss@corp.example"]})
+        ctx = make_ctx(responses=pool.responses())
+        account = users.prepare(ctx, lambda _m: None, create=False)
+        self.assertIsNone(account["username"])
+        self.assertEqual(pool.events, [("create-group", "FULL_ADMIN", "1")])
+
+    def test_an_existing_non_admin_is_not_promoted(self):
+        pool = Pool(groups={"user", "developer", "FULL_ADMIN"}, users_={ADMIN: "CONFIRMED"})
+        with self.assertRaisesRegex(InstallerError, "already exists outside"):
+            run(pool)
+        self.assertEqual(pool.events, [])
 
     def test_a_failure_is_explained(self):
         with self.assertRaises(InstallerError) as raised:
@@ -142,15 +162,15 @@ class SummaryTests(Base):
 
     def test_interfaces_dns_and_the_sign_in_in_plain_text(self):
         ctx = make_ctx()
-        text = users.summary(ctx, self.RECORDS, {"username": ADMIN, "password": "DialXWelcome123!", "created": True})
+        text = users.summary(ctx, self.RECORDS, {"username": ADMIN, "password": "ExampleTemporaryPassword!", "created": True})
         for url in ("https://chat.dial.acme.example", "https://admin.dial.acme.example", "https://flows.dial.acme.example",
                     "https://core.dial.acme.example", "https://grafana.dial.acme.example", "https://superset.dial.acme.example"):
             self.assertIn(url, text)
         self.assertRegex(text, r"chat\.dial\.acme\.example +->  k8s-alb-1\.elb\.amazonaws\.com")
         self.assertIn(f"User name   {ADMIN}", text)
-        self.assertIn("Password    DialXWelcome123!", text)
+        self.assertIn("Password    ExampleTemporaryPassword!", text)
         self.assertIn("new password at the first sign-in", text)
-        self.assertIn("user (user), developer (developer), admin (admin)", text)
+        self.assertIn("user (user), developer (developer), FULL_ADMIN (admin)", text)
 
     def test_a_first_installation_reminds_to_activate_the_license_tiers(self):
         ctx = make_ctx()
@@ -161,7 +181,7 @@ class SummaryTests(Base):
         ctx = make_ctx(cfg=resolved(features={"analytics": False}))
         text = users.summary(ctx, {}, {"username": ADMIN, "password": None, "created": False})
         self.assertNotIn("grafana", text)
-        self.assertNotIn("DialXWelcome123!", text)
+        self.assertNotIn("ExampleTemporaryPassword!", text)
         self.assertIn("status in a few minutes", text)
 
 
@@ -170,24 +190,47 @@ class ChartTests(Base):
 
     def built(self):
         ctx = make_ctx(cfg=resolved(identity={"groups": self.CUSTOM}))
+        ctx.cache["bootstrap_admin_subject"] = SUBJECT
         return ctx, values.build(ctx, yaml.safe_load(CHART_VALUES_TEXT))
 
     def test_the_admin_group_is_the_administrator_everywhere(self):
         _, built = self.built()
         text = json.dumps(built)
-        self.assertEqual(built["admin"]["frontend"]["env"]["ADMIN_ROLE_NAMES"], "dial-admins")
-        self.assertEqual(built["admin"]["frontend"]["env"]["AUTH_COGNITO_ADMIN_ROLE_NAMES"], "dial-admins")
-        self.assertEqual(built["flows-core"]["env"]["ADMIN_ROLE_NAMES"], "dial-admins")
+        self.assertEqual(built["admin"]["frontend"]["env"]["ADMIN_ROLE_NAMES"], "FULL_ADMIN,admin,dial-admins")
+        self.assertEqual(built["admin"]["frontend"]["env"]["AUTH_COGNITO_ADMIN_ROLE_NAMES"], "FULL_ADMIN,admin,dial-admins")
+        self.assertEqual(built["flows-core"]["env"]["ADMIN_ROLE_NAMES"], "FULL_ADMIN")
         manager = json.loads(built["deployment-manager"]["env"]["SPRING_APPLICATION_JSON"])
-        self.assertEqual(json.loads(manager["providers"]["cognito"]["rolesMapping"])["dial-admins"], ["FULL_ADMIN"])   # Deployment Manager
+        self.assertEqual(json.loads(manager["providers"]["cognito"]["rolesMapping"])["FULL_ADMIN"], ["FULL_ADMIN"])   # Deployment Manager
+        admin_provider = json.loads(built["admin"]["backend"]["env"]["SPRING_APPLICATION_JSON"])["providers"]["cognito"]
+        self.assertEqual(json.loads(admin_provider["rolesMapping"]), {
+            "FULL_ADMIN": ["FULL_ADMIN"], "admin": ["FULL_ADMIN"], "dial-admins": ["FULL_ADMIN"], "dial-users": [], "dial-devs": [],
+        })
+        env = built["dial"]["core"]["env"]
+        self.assertEqual(env["aidial.userManagement.bootstrapAdmin.subject"], SUBJECT)
+        self.assertEqual(env["aidial.userManagement.bootstrapAdmin.group"], "FULL_ADMIN")
+        self.assertEqual(env["aidial.userManagement.bootstrapAdmin.issuer"], admin_provider["issuer"])
+        self.assertEqual(json.loads(env["aidial.access.admin.rules"]), [
+            {"source": "roles", "function": "EQUAL", "targets": ["FULL_ADMIN", "admin", "dial-admins"]},
+        ])
         self.assertNotIn("PLACEHOLDER_", text)
 
     def test_core_knows_every_group_and_the_chat_application_allows_them(self):
         _, built = self.built()
         roles = json.loads(built["dial"]["core"]["secrets"]["aidial.config.json"])["roles"]
-        self.assertTrue({"admin", "default", "dial-users", "dial-devs", "dial-admins"} <= set(roles))
+        self.assertTrue({"admin", "default", "dial-users", "dial-devs", "dial-admins", "FULL_ADMIN"} <= set(roles))
         chat_app = built["dial"]["core"]["extraDeploy"][0]["data"]["managed-model-chat.json"]
-        self.assertIn('"userRoles": ["default", "dial-users", "dial-devs", "dial-admins"]', chat_app)
+        self.assertIn('"userRoles": ["default", "dial-users", "dial-devs", "FULL_ADMIN"]', chat_app)
+
+    def test_user_registry_can_be_enabled_for_a_fresh_bootstrap_test(self):
+        ctx = make_ctx(cfg=resolved(features={"user_management": True}))
+        ctx.cache["bootstrap_admin_subject"] = SUBJECT
+        built = values.build(ctx, yaml.safe_load(CHART_VALUES_TEXT))
+        core = built["dial"]["core"]["env"]
+        self.assertEqual(core["aidial.userManagement.enabled"], "true")
+        self.assertEqual(core["aidial.userManagement.enforceRequests"], "true")
+        self.assertEqual(core["aidial.userManagement.bootstrapAdmin.subject"], SUBJECT)
+        for component in (built["dial"]["chat"], built["admin"]["backend"], built["admin"]["frontend"]):
+            self.assertEqual(component["env"]["USER_MANAGEMENT_ENFORCE_ACCESS"], "true")
 
     @unittest.skipUnless(HAVE_HELM, "helm is not installed")
     def test_the_chart_renders_with_the_group_names(self):
@@ -197,4 +240,4 @@ class ChartTests(Base):
             handle.flush()
             result = subprocess.run(["helm", "template", "dial", str(PLATFORM_CHART), "-n", "dial", "-f", handle.name], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("dial-admins", result.stdout)
+        self.assertIn("FULL_ADMIN", result.stdout)

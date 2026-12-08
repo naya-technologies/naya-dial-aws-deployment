@@ -13,7 +13,7 @@ installer:
   # dial-install replaces it with registry.source, or with the customer's own ECR when images are copied.
   registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam
   # These build tags are published directly to the installation account before mirroring.
-  preloadedImages: [naya-dial-core, naya-dial-admin-backend, naya-dial-admin-frontend, naya-dial-postgres]
+  preloadedImages: [naya-dial-core, naya-dial-ui, naya-dial-admin-backend, naya-dial-admin-frontend, naya-dial-postgres]
   # Optional value sets. `profiles.rdsIam.values` is merged into the values when dial-install runs with
   # database.auth: iam (DIAL Admin signs in to the database with its IAM role instead of a password).
   profiles:
@@ -96,7 +96,7 @@ dial:
     image:
       registry: "709825985650.dkr.ecr.us-east-1.amazonaws.com"
       repository: naya-technologies-by-epam/naya-dial-core
-      tag: '2026.10.2'
+      tag: 'user-management-bootstrap-test-20261206-1'
     serviceAccount:
       create: true
       name: dial-core
@@ -124,6 +124,16 @@ dial:
       aidial.applications.includeCustomApps: 'true'
       aidial.applications.controllerTimeout: '600000'
       aidial.applications.controllerEndpoint: 'http://{{ .Release.Name }}-app-controller.{{ .Release.Namespace }}.svc.cluster.local:80'
+      aidial.access.admin.rules: 'PLACEHOLDER_CORE_ADMIN_RULES'
+      aidial.userManagement.enabled: 'PLACEHOLDER_USER_MANAGEMENT_ENABLED'
+      aidial.userManagement.enforceRequests: 'PLACEHOLDER_USER_MANAGEMENT_ENABLED'
+      aidial.userManagement.bootstrapAdmin.issuer: 'PLACEHOLDER_COGNITO_HOST'
+      aidial.userManagement.bootstrapAdmin.subject: 'PLACEHOLDER_BOOTSTRAP_ADMIN_SUBJECT'
+      aidial.userManagement.bootstrapAdmin.group: 'PLACEHOLDER_ADMIN_GROUP'
+      aidial.userManagement.authMode: 'PLACEHOLDER_USER_MANAGEMENT_AUTH_MODE'
+      aidial.userManagement.requireVerifiedEmail: 'PLACEHOLDER_USER_MANAGEMENT_REQUIRE_VERIFIED_EMAIL'
+      aidial.userManagement.cognito.userPoolId: 'PLACEHOLDER_COGNITO_USER_POOL_ID'
+      aidial.userManagement.cognito.region: 'PLACEHOLDER_AWS_REGION'
       aidial.identityProviders.cognito.obfuscateUserEmail: "false"
       aidial.codeInterpreter.sessionImage: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-code-interpreter:2026.10.1
       aidial.config.files: '["/mnt/secrets-store/aidial.config.json", "/mnt/system-config/managed-model-chat.json"]'
@@ -264,7 +274,7 @@ dial:
     image:
       registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
       repository: naya-technologies-by-epam/naya-dial-ui
-      tag: '2026.10.1'
+      tag: 'user-management-ux-dev-20261201-1'
     env:
       BFF_PORT: '3001'
       APP_MANAGED_CHAT_APPLICATION_ID: managed-model-chat
@@ -272,6 +282,7 @@ dial:
       APP_DIAL_API_BASE: http://PLACEHOLDER_DIAL_RELEASE_NAME-core.dial.svc.cluster.local
       APP_DIAL_ADMIN_API_BASE: http://PLACEHOLDER_DIAL_RELEASE_NAME-admin-backend.dial.svc.cluster.local/
       APP_THEMES_HOST: 'https://PLACEHOLDER_THEMES_PUBLIC_HOST'
+      USER_MANAGEMENT_ENFORCE_ACCESS: 'PLACEHOLDER_USER_MANAGEMENT_ENABLED'
       APP_COGNITO_REGION: 'PLACEHOLDER_AWS_REGION'
       APP_COGNITO_USER_POOL_ID: 'PLACEHOLDER_COGNITO_USER_POOL_ID'
       APP_COGNITO_CLIENT_ID: 'PLACEHOLDER_COGNITO_CLIENT_ID'
@@ -420,7 +431,7 @@ admin:
     image:
       registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
       repository: naya-technologies-by-epam/naya-dial-admin-backend
-      tag: '2026.10.1'
+      tag: 'user-management-ux-dev-20261201-1'
     replicaCount: 1
     containerPorts:
       http: 8080
@@ -519,6 +530,7 @@ admin:
     terminationGracePeriodSeconds: ''
     lifecycleHooks: {}
     env:
+      USER_MANAGEMENT_ENFORCE_ACCESS: 'PLACEHOLDER_USER_MANAGEMENT_ENABLED'
       # Version of DIAL Core's configuration schema = the server version inside the dial-core image of this chart
       # (postgres-licensing-7 -> 0.45.7). With an older value DIAL Admin reads Core's state in the old schema and shows every
       # model as OUT OF SYNC. Change it together with the dial-core image tag (a test checks the pair).
@@ -526,7 +538,7 @@ admin:
       CONFIG_REST_SECURITY_MODE: oidc
       SECURITY_REQUIRE_EMAIL: 'true'
       SPRING_APPLICATION_JSON: >-
-        {"providers":{"cognito":{"issuer":"PLACEHOLDER_COGNITO_HOST","jwkSetUri":"PLACEHOLDER_COGNITO_JWKS_URL","principalClaim":"sub","audiences":["PLACEHOLDER_COGNITO_CLIENT_ID"],"roleClaims":["cognito:groups"],"emailClaims":["email"]}},
+        {"providers":{"cognito":{"issuer":"PLACEHOLDER_COGNITO_HOST","jwkSetUri":"PLACEHOLDER_COGNITO_JWKS_URL","principalClaim":"sub","audiences":["PLACEHOLDER_COGNITO_CLIENT_ID"],"roleClaims":["cognito:groups"],"emailClaims":["email"],"rolesMapping":PLACEHOLDER_ADMIN_BACKEND_ROLE_MAPPING}},
         "spring":{"cloud":{"openfeign":{"client":{"config":{"licenseClient":{"connectTimeout":10000,"readTimeout":300000}}}}}}}
       CORE_CLIENT_URL: "http://{{ .Release.Name }}-core.{{ .Release.Namespace }}.svc.cluster.local"
       PLUGINS_DEPLOYMENT_MANAGER_CLIENT_URL: "http://dial-deployment-manager.{{ .Release.Namespace }}.svc.cluster.local"
@@ -644,7 +656,7 @@ admin:
     image:
       registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
       repository: naya-technologies-by-epam/naya-dial-admin-frontend
-      tag: '2026.10.1'
+      tag: 'user-import-alignment-dev-20261202-1'
       pullPolicy: Always
     resources:
       requests:
@@ -658,15 +670,16 @@ admin:
       naya.ai/deployment-manager-client: "true"
     env:
       GRAFANA_LINK: 'https://PLACEHOLDER_GRAFANA_PUBLIC_HOST'
+      USER_MANAGEMENT_ENFORCE_ACCESS: 'PLACEHOLDER_USER_MANAGEMENT_ENABLED'
       NEXTAUTH_URL: 'PLACEHOLDER_ADMIN_PUBLIC_URL'
       DIAL_ADMIN_API_URL: http://PLACEHOLDER_DIAL_RELEASE_NAME-admin-backend.dial.svc.cluster.local/
       THEMES_CONFIG_URL: 'PLACEHOLDER_THEMES_PUBLIC_URL'
-      ADMIN_ROLE_NAMES: 'PLACEHOLDER_ADMIN_GROUP'
+      ADMIN_ROLE_NAMES: 'PLACEHOLDER_ADMIN_SIGNIN_GROUPS'
       AUTH_COGNITO_CLIENT_ID: 'PLACEHOLDER_COGNITO_CLIENT_ID'
       AUTH_COGNITO_HOST: 'PLACEHOLDER_COGNITO_HOST'
       AUTH_COGNITO_SECRET: 'PLACEHOLDER_COGNITO_CLIENT_SECRET'
       AUTH_COGNITO_DIAL_ROLES_FIELD: cognito:groups
-      AUTH_COGNITO_ADMIN_ROLE_NAMES: 'PLACEHOLDER_ADMIN_GROUP'
+      AUTH_COGNITO_ADMIN_ROLE_NAMES: 'PLACEHOLDER_ADMIN_SIGNIN_GROUPS'
       AUTH_IDTOKEN_PROVIDERS: cognito
       DEPLOYMENTS_ENABLED: 'PLACEHOLDER_DEPLOYMENT_MANAGER_ENABLED'
       MCP_REGISTRY_ENABLED: 'PLACEHOLDER_DEPLOYMENT_MANAGER_ENABLED'

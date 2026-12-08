@@ -127,17 +127,17 @@ Superset), the DNS records to create for the load balancer, and the first sign-i
 ```
   First sign-in
     Open        https://admin.<your domain>
-    User name   admin@<your domain>
-    Password    DialXWelcome123!
+    User name   admin@dial.ai
+    Password    <unique temporary password printed by the installer>
 ```
 
 The installer creates this first administrator in Cognito (when the admin group has no member yet) and the three groups of the
-permission levels: `user`, `developer` and `admin` (or the names you chose in `init`). Users get their permissions from their group.
+permission levels: `user`, `developer` and `FULL_ADMIN`. The first administrator is the only account the installer adds. Users get their permissions from their group.
 Cognito asks for a new password at the first sign-in; the initial one is valid for 7 days. The user name is an e-mail address because
-the user pool signs users in by e-mail; no e-mail is sent to it.
+the user pool signs users in by e-mail; no e-mail is sent to it. This administrator can open DIAL Admin and activate licenses even before its user record exists.
 
 Then add users in Cognito, or set up federated sign-in (your identity provider), and put each user in a group. Once real
-administrators exist you can delete `admin@<your domain>`; the installer never creates it again while the admin group has members.
+administrators exist you can delete `admin@dial.ai`; the installer never creates it again while `FULL_ADMIN` has members. Upgrades do not create an administrator account.
 
 ## 9. DIAL X Desktop (optional)
 

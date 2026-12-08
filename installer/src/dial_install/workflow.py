@@ -370,6 +370,7 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
         screen.step(say, "databases")
         _before_helm(ctx, say)
         screen.step(say, "platform")
+        _prepare_admin(ctx, say, progress)
         deploy.helm_upgrade(ctx, say)
         screen.step(say, "services")
         _cluster_report(ctx, say, facts)
@@ -386,6 +387,14 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
 
     return _run(progress, [("infrastructure", handoff.OUTSIDE, infrastructure), ("platform", handoff.CLUSTER, platform),
                            ("finish", handoff.OUTSIDE, finish)], say)
+
+
+def _prepare_admin(ctx: Context, say: Say, progress: handoff.Progress, *, create: bool = True) -> None:
+    account = users.prepare(ctx, say, progress.facts.get("account"), create=create)
+    progress.facts["account"] = account
+    ctx.cache["bootstrap_admin_subject"] = (account or {}).get("subject", "")
+    if account and account.get("created"):
+        progress.save()  # retain the temporary password if the Helm stage has to resume
 
 
 def _cluster_report(ctx: Context, say: Say, facts: dict) -> None:
@@ -407,7 +416,6 @@ def _cluster_report(ctx: Context, say: Say, facts: dict) -> None:
             "ImagePullBackOff means an image cannot be pulled.\nThen run `./dial-install apply` again: it continues from here.",
         )
     screen.step(say, "signin")
-    facts["account"] = users.prepare(ctx, say)      # the groups of the permission levels and the first administrator
     facts["power"] = power.cluster_part(ctx, say)
     facts["records"] = {} if ctx.cloud.runner.dry_run else deploy.ingress_hostnames(ctx)
 
@@ -563,6 +571,7 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
             if facts.get("noop"):
                 return
         _before_helm(ctx, say)
+        _prepare_admin(ctx, say, progress, create=False)
         deploy.helm_upgrade(ctx, say)
         _cluster_report(ctx, say, facts)
 

@@ -46,6 +46,9 @@ def aws_fakes(secret_doc=None, deployed=True):
         ("aws", "ec2", "describe-instance-type-offerings"): ok_json({"InstanceTypeOfferings": [
             {"InstanceType": t} for t in ("c6i.xlarge", "c6i.large")]}),
         ("aws", "ecr", "get-login-password"): Result(0, "token"),
+        ("aws", "cognito-idp", "admin-create-user"): ok_json({"User": {
+            "Username": "admin@dial.ai", "Attributes": [{"Name": "sub", "Value": "bootstrap-test-subject"}],
+        }}),
         ("aws", "cognito-idp", "describe-user-pool-client"): ok_json({"UserPoolClient": {"ClientSecret": "cognito-secret"}}),
         ("aws", "route53", "create-hosted-zone"): ok_json({"HostedZone": {"Id": "/hostedzone/Z1"}}),
     }
@@ -85,7 +88,8 @@ def crane_copy(argv):
 
 def registry_fakes():
     prefix = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
-    for image in (CHART_VALUES["dial"]["core"]["image"], CHART_VALUES["admin"]["backend"]["image"],
+    for image in (CHART_VALUES["dial"]["core"]["image"], CHART_VALUES["dial"]["chat"]["image"],
+                  CHART_VALUES["admin"]["backend"]["image"],
                   CHART_VALUES["admin"]["frontend"]["image"]):
         MIRRORED.add(f"{prefix}/{image['repository']}:{image['tag']}")
     pin = RELEASE["addons"]["rds_iam_bootstrap_image"]
@@ -276,8 +280,18 @@ class ApplyTests(Base):
                 kinds.append("helm:dial")
             elif argv[0] == "helm" and "cluster-autoscaler" in argv:
                 kinds.append("helm:autoscaler")
-        self.assertEqual(kinds[:9], [f"stack:acme-{s}" for s in ("network", "endpoints", "storage", "compute", "links", "cache", "database", "iam", "identity")])
+        # The IAM policy uses the user pool ARN produced by the identity stack.
+        self.assertEqual(kinds[:9], [f"stack:acme-{s}" for s in ("network", "endpoints", "storage", "compute", "links", "cache", "database", "identity", "iam")])
         self.assertLess(kinds.index("helm:autoscaler"), kinds.index("helm:dial"))
+        creates = runner.called("aws", "cognito-idp", "admin-create-user")
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0][creates[0].index("--username") + 1], "admin@dial.ai")
+        assignments = runner.called("aws", "cognito-idp", "admin-add-user-to-group")
+        self.assertEqual(len(assignments), 1)
+        self.assertEqual(assignments[0][assignments[0].index("--group-name") + 1], "FULL_ADMIN")
+        administrator = runner.writes.index(assignments[0])
+        platform = next(i for i, argv in enumerate(runner.writes) if argv[:2] == ["helm", "upgrade"] and "dial" in argv[3:4])
+        self.assertLess(administrator, platform)
         self.assertIn("DIAL is installed: acme", say.text)
         self.assertIn("chat.dial.acme.example", say.text)
         self.assertIn("alb-1.elb.amazonaws.com", say.text)

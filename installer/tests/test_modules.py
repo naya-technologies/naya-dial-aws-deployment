@@ -60,7 +60,7 @@ class DiscoveryTests(Base):
 
     def test_default_selection_order(self):
         order = [m.slot for m in modules.select(resolved())]
-        self.assertEqual(order, ["network", "endpoints", "storage", "compute", "cni", "links", "cache", "database", "iam", "identity", "registry"])
+        self.assertEqual(order, ["network", "endpoints", "storage", "compute", "cni", "links", "cache", "database", "identity", "iam", "registry"])
 
     def test_every_requirement_precedes_its_user(self):
         chosen = modules.select(resolved())
@@ -257,7 +257,7 @@ class InfraTests(Base):
         deploys = ctx.cloud.runner.called("aws", "cloudformation", "deploy")
         self.assertEqual(len(deploys), 9)
         self.assertEqual([c[c.index("--stack-name") + 1] for c in deploys],
-                         [f"acme-{s}" for s in ("network", "endpoints", "storage", "compute", "links", "cache", "database", "iam", "identity")])
+                         [f"acme-{s}" for s in ("network", "endpoints", "storage", "compute", "links", "cache", "database", "identity", "iam")])
         for call in deploys:
             self.assertIn("--region", call)
             self.assertIn("CAPABILITY_NAMED_IAM", call)

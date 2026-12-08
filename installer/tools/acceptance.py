@@ -3,11 +3,10 @@
 
 It uses only what a customer would have: the AWS account, the load balancer, a Cognito user. Run it after `apply`:
 
-    python3 tools/acceptance.py -c dial.yaml --profile <aws-profile> [--create-user]
+    python3 tools/acceptance.py -c dial.yaml --profile <aws-profile>
 
-Without --create-user it expects ADMIN_EMAIL / ADMIN_PASSWORD in the environment (an existing user of the group `admin`).
-`--create-user` creates admin@<base domain> with a random password that it prints (a throw-away test user; never use it in production).
-It prints PASS or FAIL for every check and exits with 1 if any failed. It changes nothing except the optional test user.
+It uses the existing administrator admin@dial.ai (or ADMIN_EMAIL) and ADMIN_PASSWORD from the environment.
+It prints PASS or FAIL for every check and exits with 1 if any failed. It does not create or change Cognito users.
 """
 
 from __future__ import annotations
@@ -18,7 +17,6 @@ import hashlib
 import hmac
 import json
 import os
-import secrets
 import socket
 import ssl
 import subprocess
@@ -113,19 +111,13 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def get_token(env: Env, args) -> str | None:
+def get_token(env: Env) -> str | None:
     identity = stack_outputs(env, "identity")
     pool, client = identity["UserPoolId"], identity["ClientId"]
-    email = os.environ.get("ADMIN_EMAIL") or f"admin@{env.base}"
-    password = os.environ.get("ADMIN_PASSWORD") or "Aa1!" + secrets.token_urlsafe(12)
-    if args.create_user:
-        print(f"      test user {email} / password {password}")
-    if args.create_user:
-        env.aws("cognito-idp", "admin-create-user", "--user-pool-id", pool, "--username", email, "--user-attributes",
-                f"Name=email,Value={email}", "Name=email_verified,Value=true", "--message-action", "SUPPRESS")
-        env.aws("cognito-idp", "admin-set-user-password", "--user-pool-id", pool, "--username", email, "--password", password, "--permanent")
-        env.aws("cognito-idp", "create-group", "--user-pool-id", pool, "--group-name", "admin")
-        env.aws("cognito-idp", "admin-add-user-to-group", "--user-pool-id", pool, "--username", email, "--group-name", "admin")
+    email = os.environ.get("ADMIN_EMAIL", "admin@dial.ai")
+    password = os.environ.get("ADMIN_PASSWORD")
+    if not password:
+        return None
     secret = env.aws_json("cognito-idp", "describe-user-pool-client", "--user-pool-id", pool, "--client-id", client)["UserPoolClient"]["ClientSecret"]
     digest = base64.b64encode(hmac.new(secret.encode(), (email + client).encode(), hashlib.sha256).digest()).decode()
     out = env.aws_json("cognito-idp", "initiate-auth", "--auth-flow", "USER_PASSWORD_AUTH", "--client-id", client, "--auth-parameters",
@@ -142,7 +134,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-c", "--config", default="dial.yaml")
     parser.add_argument("--profile", required=True)
-    parser.add_argument("--create-user", action="store_true")
     args = parser.parse_args()
     env = Env(args)
 
@@ -156,7 +147,7 @@ def main() -> int:
 
     name, ip = load_balancer_ip(env)
     print(f"      load balancer {name} ({ip})")
-    token = get_token(env, args)
+    token = get_token(env)
     check(bool(token), "sign in with a Cognito user")
     if not token:
         return 1

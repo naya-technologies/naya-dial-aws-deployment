@@ -35,6 +35,8 @@ def parameters(ctx):
         "FlowsCoreHost": hosts["flows-core"],
         "DisableSelfRegistration": str(not identity["self_registration"]).lower(),
         "HostedUIDomainPrefix": identity.get("hosted_ui_domain_prefix", ""),
+        "InvitationSenderArn": identity.get("invitation_sender_arn", ""),
+        "InvitationSenderEmail": identity.get("invitation_sender_email", ""),
         "EnableDesktopApp": str(ctx.cfg["features"]["desktop_app"]).lower(),
     }
     if identity["provider"] == "cognito-saml":
