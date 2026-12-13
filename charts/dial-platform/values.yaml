@@ -212,7 +212,6 @@ dial:
               "managed-model-chat": {
                 "displayName": "Managed model chat",
                 "description": "Internal execution application for the model selected in chat.",
-                "userRoles": ["default", "PLACEHOLDER_USER_GROUP", "PLACEHOLDER_DEVELOPER_GROUP", "PLACEHOLDER_ADMIN_GROUP"],
                 "forwardAuthToken": true,
                 "inputAttachmentTypes": ["*/*"],
                 "features": {

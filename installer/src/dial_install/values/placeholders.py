@@ -180,8 +180,6 @@ def table(ctx: Context) -> dict[str, Callable[[], str]]:
         "ANALYTICS_ENABLED": lambda: _bool(cfg["features"]["analytics"]),
         "DEPLOYMENT_MANAGER_ENABLED": lambda: _bool(cfg["features"]["deployment_manager"]),
         "ADMIN_DB_USER": lambda: "postgres",
-        "USER_GROUP": lambda: cfg["identity"]["groups"]["user"],
-        "DEVELOPER_GROUP": lambda: cfg["identity"]["groups"]["developer"],
         "ADMIN_GROUP": lambda: users.groups(cfg)["admin"],
         "ADMIN_SIGNIN_GROUPS": lambda: ",".join(users.admin_roles(cfg)),
         "CORE_ADMIN_RULES": lambda: json.dumps([{"source": "roles", "function": "EQUAL", "targets": users.admin_roles(cfg)}]),

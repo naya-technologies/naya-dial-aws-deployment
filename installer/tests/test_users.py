@@ -214,12 +214,14 @@ class ChartTests(Base):
         ])
         self.assertNotIn("PLACEHOLDER_", text)
 
-    def test_core_knows_every_group_and_the_chat_application_allows_them(self):
+    def test_core_knows_every_group_without_requiring_one_for_managed_chat(self):
         _, built = self.built()
         roles = json.loads(built["dial"]["core"]["secrets"]["aidial.config.json"])["roles"]
         self.assertTrue({"admin", "default", "dial-users", "dial-devs", "dial-admins", "FULL_ADMIN"} <= set(roles))
-        chat_app = built["dial"]["core"]["extraDeploy"][0]["data"]["managed-model-chat.json"]
-        self.assertIn('"userRoles": ["default", "dial-users", "dial-devs", "FULL_ADMIN"]', chat_app)
+        core = values.layer_over(yaml.safe_load(CHART_VALUES_TEXT), built)["dial"]["core"]
+        chat = next(item["data"]["managed-model-chat.json"] for item in core["extraDeploy"]
+                    if "managed-model-chat.json" in item.get("data", {}))
+        self.assertNotIn("userRoles", json.loads(chat)["applications"]["managed-model-chat"])
 
     def test_user_registry_can_be_enabled_for_a_fresh_bootstrap_test(self):
         ctx = make_ctx(cfg=resolved(features={"user_management": True}))

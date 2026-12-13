@@ -383,6 +383,7 @@ class RealHelmTests(Base):
         config_map = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "dial-managed-model-chat")
         applications = json.loads(config_map["data"]["managed-model-chat.json"])["applications"]
         self.assertEqual(list(applications), [app_id])
+        self.assertNotIn("userRoles", applications[app_id])
         self.assertIn("-quickapps.", applications[app_id]["endpoint"])
         core = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "dial-core")
         spec = core["spec"]["template"]["spec"]
