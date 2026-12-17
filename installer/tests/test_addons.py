@@ -10,7 +10,7 @@ from unittest import mock
 
 import yaml
 
-from helpers import Base, HELM_DIR, RELEASE, ROOT, CHART_VALUES_TEXT, make_ctx, ok_json
+from helpers import Base, HELM_DIR, RELEASE, ROOT, CHART_VALUES_TEXT, make_ctx, ok_json, resolved
 from dial_install import addons, cli, deploy, tools, uninstall, workflow
 from dial_install.errors import InstallerError
 from dial_install.runner import FakeRunner, Result
@@ -23,9 +23,9 @@ REGISTRY_TAGS = ["2026.11.1", "sha-781d641", "2026.11.3", "2026.11.2", "sha-54a7
 LATEST = "2026.11.3"
 APP = "dial-x-rag"
 RAG_VERSION = "2026.12.1"
-RAG_SOURCE = "458490025663.dkr.ecr.us-east-1.amazonaws.com/naya-dial-rag"
+RAG_SOURCE = "public.ecr.aws/e8r1u6x9/naya-dial-ai-rag"
 RAG_DIGEST = "sha256:18244c9c308cb1263106b85fbf50ddf371191dacf6c0ab6e1ca533f62f478708"
-RAG_TARGET = f"123456789012.dkr.ecr.us-east-1.amazonaws.com/naya-dial-rag:{RAG_VERSION}"
+RAG_TARGET = f"123456789012.dkr.ecr.us-east-1.amazonaws.com/naya-dial-ai-rag:{RAG_VERSION}"
 SAMPLE_REQUIRED = {"guardrail_id": "abc123def456", "guardrail_version": "1"}      # a value for every required catalog setting
 
 
@@ -107,7 +107,7 @@ class Cluster:
 
     def crane_digest(self, argv):
         ref = argv[2]
-        if ref == f"{RAG_SOURCE}:{RAG_VERSION}" or (ref in self.copied and ref.endswith(f"/naya-dial-rag:{RAG_VERSION}")):
+        if ref == f"{RAG_SOURCE}:{RAG_VERSION}" or (ref in self.copied and ref.endswith(f"/naya-dial-ai-rag:{RAG_VERSION}")):
             return Result(0, RAG_DIGEST)
         if ref.startswith("public.ecr.aws") or ref in self.copied:
             return Result(0, "sha256:" + "a" * 64)
@@ -200,9 +200,9 @@ class CatalogTests(Base):
         self.assertNotIn("secrets", document)
 
     def test_with_the_public_registry_provider_the_cluster_pulls_from_naya(self):
-        from helpers import resolved
         ctx = make_ctx(cfg=resolved(registry={"provider": "public"}))
-        self.assertEqual(addons.render_values(ctx, addons.entry_for("ai-brain"))["image"]["registry"], "public.ecr.aws/e8r1u6x9")
+        image = addons.render_values(ctx, addons.entry_for("ai-brain"))["image"]
+        self.assertEqual((image["registry"], image["repository"]), ("public.ecr.aws", "e8r1u6x9/naya-dial-ai-brain"))
 
     def test_the_registered_schema_is_the_one_the_add_on_owner_specified(self):
         schema = addons.render_values(make_ctx(), addons.entry_for("ai-brain"))["addon"]["applicationTypeSchemas"][0]
@@ -607,7 +607,7 @@ class RagTests(Base):
         with self.assertRaises(InstallerError):
             addons.resolve_options(addons.entry_for("ai-brain"), None, {"instance_type": "c6i.large"})
 
-    def test_it_mirrors_only_the_pinned_private_image_and_uses_the_installation_key(self):
+    def test_it_mirrors_only_the_pinned_public_image_and_uses_the_installation_key(self):
         cluster = Cluster()
         ctx = self.install_rag(cluster)
         self.assertEqual(self.values_of(cluster)["env"]["DIAL_API_KEY"], ctx.secret["dial_api_key"])
@@ -619,26 +619,47 @@ class RagTests(Base):
             ["/usr/bin/crane", "copy", f"{RAG_SOURCE}@{RAG_DIGEST}", RAG_TARGET]])
         self.assertEqual(len(runner.called("/usr/bin/crane", "digest", RAG_TARGET)), 2)
 
-    def test_private_source_and_destination_use_the_customers_profile_in_each_region(self):
+    def test_only_the_destination_needs_the_customers_profile(self):
         ctx = new_ctx(Cluster())
         ctx.cfg["aws"]["region"] = ctx.cloud.region = "eu-west-1"
         ctx.cloud.profile = "customer"
         with tools_patch():
             addons.copy_images(ctx, addons.entry_for("ai-rag"), lambda _m: None)
         calls = ctx.cloud.runner.called("aws", "ecr", "get-login-password")
-        self.assertEqual({c[c.index("--region") + 1] for c in calls}, {"us-east-1", "eu-west-1"})
-        self.assertTrue(all(c[c.index("--profile") + 1] == "customer" for c in calls))
+        self.assertEqual(calls, [["aws", "ecr", "get-login-password", "--region", "eu-west-1", "--profile", "customer"]])
 
-    def test_public_provider_cannot_skip_verification_of_a_private_addon(self):
-        from helpers import resolved
+    def test_public_provider_checks_the_pinned_tag_anonymously_and_pulls_directly(self):
         cluster = Cluster()
         ctx = new_ctx(cluster, cfg=resolved(registry={"provider": "public"}))
-        with tools_patch(), self.assertRaises(InstallerError) as raised:
+        ctx.cache["local_chart"] = HELM_DIR / "dial-platform"
+        runner = ctx.cloud.runner
+
+        def digest(argv):
+            config = Path(runner.envs[-1]["DOCKER_CONFIG"]) / "config.json"
+            self.assertEqual(json.loads(config.read_text())["auths"], {})
+            return cluster.crane_digest(argv)
+
+        runner.responses[("/usr/bin/crane", "digest")] = digest
+        with tools_patch(), mock.patch("time.sleep"):
             addons.install(ctx, "ai-rag", lambda _m: None)
+        expected = f"{RAG_SOURCE}:{RAG_VERSION}"
+        self.assertEqual(runner.called("/usr/bin/crane"), [["/usr/bin/crane", "digest", expected]])
+        self.assertFalse(runner.called("aws", "ecr"))
+        self.assertFalse(runner.called("aws", "ecr-public"))
+        image = self.values_of(cluster)["image"]
+        self.assertEqual(f"{image['registry']}/{image['repository']}:{image['tag']}", expected)
+
+    def test_public_provider_cannot_skip_verification_of_a_private_addon(self):
+        cluster = Cluster()
+        ctx = new_ctx(cluster, cfg=resolved(registry={"provider": "public"}))
+        entry = addons.entry_for("ai-rag")
+        entry["source"]["registry"] = "111111111111.dkr.ecr.us-east-1.amazonaws.com"
+        with tools_patch(), self.assertRaises(InstallerError) as raised:
+            addons.copy_images(ctx, entry, lambda _m: None)
         self.assertIn("ecr-mirror", raised.exception.hint)
         self.assertEqual(cluster.events, [])
         with self.assertRaises(InstallerError):
-            addons.render_values(ctx, addons.entry_for("ai-rag"))
+            addons.render_values(ctx, entry)
 
     def test_no_version_override_or_stale_handoff_can_bypass_the_catalog_pin(self):
         ctx = new_ctx(Cluster())
@@ -651,15 +672,17 @@ class RagTests(Base):
                 addons._from_facts(ctx, entry, {"version": version, "options": {}})
         self.assertFalse(ctx.cloud.runner.calls)
 
-    def test_unreadable_or_changed_private_source_stops_before_provisioning(self):
-        for result in (Result(1, "", "access denied"), Result(0, "sha256:" + "0" * 64)):
-            cluster = Cluster()
-            ctx = new_ctx(cluster)
-            ctx.cloud.runner.responses[("/usr/bin/crane", "digest", f"{RAG_SOURCE}:{RAG_VERSION}")] = result
-            with tools_patch(), self.assertRaises(InstallerError):
-                addons.install(ctx, "ai-rag", lambda _m: None)
-            self.assertEqual(cluster.events, [])
-            self.assertFalse(ctx.cloud.runner.called("/usr/bin/crane", "ls"))
+    def test_unreadable_or_changed_public_source_stops_before_provisioning(self):
+        for provider in ("public", "ecr-mirror"):
+            for result in (Result(1, "", "access denied"), Result(0, "sha256:" + "0" * 64)):
+                with self.subTest(provider=provider, result=result):
+                    cluster = Cluster()
+                    ctx = new_ctx(cluster, cfg=resolved(registry={"provider": provider}))
+                    ctx.cloud.runner.responses[("/usr/bin/crane", "digest", f"{RAG_SOURCE}:{RAG_VERSION}")] = result
+                    with tools_patch(), self.assertRaisesRegex(InstallerError, "not the image"):
+                        addons.install(ctx, "ai-rag", lambda _m: None)
+                    self.assertEqual(cluster.events, [])
+                    self.assertFalse(ctx.cloud.runner.called("/usr/bin/crane", "ls"))
 
     def test_mismatched_copy_never_reaches_the_node_group_or_helm(self):
         cluster = Cluster()
@@ -693,8 +716,13 @@ class RagTests(Base):
         self.assertEqual(cluster.releases["dial-addon-ai-rag"]["env"]["CHAT_MODEL"], "other")
 
     @unittest.skipUnless(HAVE_HELM, "helm is not installed")
-    def test_the_generic_chart_renders_it_like_the_old_subchart_did(self):
-        ctx = new_ctx(Cluster())
+    def test_the_generic_chart_renders_rag_in_both_registry_modes(self):
+        for provider, image in (("ecr-mirror", RAG_TARGET), ("public", f"{RAG_SOURCE}:{RAG_VERSION}")):
+            with self.subTest(provider=provider):
+                self.check_rendered_chart(provider, image)
+
+    def check_rendered_chart(self, provider, image):
+        ctx = new_ctx(Cluster(), cfg=resolved(registry={"provider": provider}))
         with tools_patch():
             entry = addons.pin(ctx, addons.entry_for("ai-rag"))
         document = addons.render_values(ctx, entry)
@@ -709,7 +737,7 @@ class RagTests(Base):
         pod = deployment["spec"]["template"]["spec"]
         container = pod["containers"][0]
         self.assertEqual(deployment["metadata"]["name"], "dial-rag")
-        self.assertEqual(container["image"], RAG_TARGET)
+        self.assertEqual(container["image"], image)
         env = {item["name"]: item.get("value") for item in container["env"]}
         self.assertEqual(env["DIAL_RAG__CONFIG_PATH"], "/config/aws_embedding.yaml")
         self.assertEqual(env["DIAL_RAG__INDEX_STORAGE__USE_DIAL_FILE_STORAGE"], "True")
@@ -997,6 +1025,7 @@ class RagIsNotInTheBasePlatformTests(Base):
         self.assertNotIn("rag", {d["metadata"]["name"].removeprefix("dial-") for d in yaml.safe_load_all(rendered.stdout)
                                  if d and d["kind"] == "Deployment"})
         self.assertNotIn("naya-dial-rag", rendered.stdout)
+        self.assertNotIn("naya-dial-ai-rag", rendered.stdout)
 
 
 if __name__ == "__main__":

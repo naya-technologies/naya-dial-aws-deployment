@@ -14,8 +14,9 @@ Collect these before you start. `./dial-install check` verifies every item it ca
 
 ## Network access of the machine that runs the installer
 
-The installer needs to reach only **AWS service endpoints** (and the registry that hosts the product, which is also an AWS
-endpoint). It downloads nothing else: Istio, Knative and the Cluster Autoscaler chart are inside the package.
+The package includes the Istio and Knative manifests and the Cilium and Cluster Autoscaler charts.
+The installer needs AWS service endpoints and access to the selected image registries below. A private ECR
+endpoint alone cannot serve ECR Public images. Run the copy step on a machine with access to the source registry.
 
 - **Package `dial-install-<version>-offline-<arch>.tar.gz`** also contains `kubectl`, `helm` and `crane`: use it when the machine
   has no internet access. `./dial-install install-tools` is not needed.
@@ -24,29 +25,36 @@ endpoint). It downloads nothing else: Istio, Knative and the Cluster Autoscaler 
 
 ## Container images
 
-The standard profile copies 29 product image variants from AWS Marketplace into your ECR.
-For cluster setup it copies 10 images for Istio, Knative and Cluster Autoscaler from
-`458490025663.dkr.ecr.us-east-1.amazonaws.com`. Choosing Cilium adds two images from the same registry.
-RAG is installed only when requested. The installer needs connectivity to both source registries and the destination.
-It streams the copies directly between registries.
+For 2026.12.1 the default installation copies 38 image variants from AWS Marketplace into your ECR.
+These include both Istio images and all seven Knative images. The Knative autoscaler is part of Knative in every profile.
+
+New clusters also need access from the installer to `public.ecr.aws/e8r1u6x9` for Cluster Autoscaler.
+All images below use the tag `2026.12.1`. Pulls are anonymous.
+
+| Selection | Additional repositories |
+|---|---|
+| New EKS cluster, including fixed node counts | `naya-dial-cluster-autoscaler` |
+| `kubernetes.cni: cilium` | `naya-dial-cilium`, `naya-dial-cilium-operator` |
+| Separate `ai-rag` add-on | `naya-dial-ai-rag` |
 
 - Your installation identity needs `ecr:GetAuthorizationToken`, read access to the source repositories
   and permission to read back the destination. Read operations include `ecr:BatchGetImage`,
   `ecr:GetDownloadUrlForLayer` and `ecr:BatchCheckLayerAvailability`.
-- The Artifacts registry owner must authorize the purchasing account to pull the selected repositories.
-  Confirm access in advance. The installer checks the image tags and expected digests before fresh setup.
+- The installer checks image digests against the release catalog. The RAG add-on has its own digest.
 - Your own ECR requires `ecr:DescribeRepositories`, `ecr:CreateRepository`, `ecr:TagResource`,
   `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload` and `ecr:PutImage`.
-- With `registry.provider: public`, pods pull product images directly from Marketplace. The installer still copies
-  infrastructure images and, with Deployment Manager enabled, the Alpine and Debian MCP proxy bases used by BuildKit.
-  The RAG add-on requires `ecr-mirror`.
+- With `registry.provider: public`, pods pull Marketplace images directly, including Istio and Knative.
+  The installer still copies the selected Cilium and Cluster Autoscaler images to your ECR, along with
+  the two MCP proxy bases when Deployment Manager is enabled. RAG pods pull directly from ECR Public
+  in this mode. Use `ecr-mirror` for nodes without internet access.
 
 ## Add-ons (optional)
 
 Add-ons (`./dial-install add-ons`, see [ADDONS.md](ADDONS.md)) come from Naya's registry, not from the Marketplace. For them:
 
 - the machine that runs the installer must reach that registry. A public one (Amazon ECR Public, `public.ecr.aws`) needs no account or login; for a private one your AWS account must be allowed to pull (`ecr:GetAuthorizationToken` for you; Naya allows your account on its side);
-- the ECR permissions listed above (the images are copied into your registry);
+- with `registry.provider: ecr-mirror`, grant the ECR permissions listed above for copying images to your registry.
+  For direct public pulls the nodes must reach ECR Public.
 - an add-on that has its own nodes (AI RAG) creates a CloudFormation stack with a node group: `cloudformation:*` on that stack, `eks:*Nodegroup*`, and EC2 quota
   for its instance type (for the default, 4 vCPU of On-Demand standard instances).
 

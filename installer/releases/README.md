@@ -11,10 +11,11 @@ release: 2026.10.1     # or `latest`
 ## What a release pins
 
 The platform chart contains product image references. For 2026.12.1 the installer also ships
-`releases/2026.12.1.images.yaml`, with the expected digests for 29 Marketplace image variants
-and the private sources of 12 cluster images. RAG has a separate digest in `addons/ai-rag/addon.yaml`.
-The optional Cilium agent and operator are staged only when Cilium is selected.
-Older charts can still supply their original `installer.addons` settings.
+`releases/2026.12.1.images.yaml`, with the expected digests for 38 Marketplace image variants
+across 36 repositories, including the nine Istio and Knative images in `installer.addons`.
+The same file pins three ECR Public images. The installer copies Cluster Autoscaler for every
+new cluster and both Cilium images when Cilium is selected.
+The optional public RAG image has a separate digest in `addons/ai-rag/addon.yaml`.
 
 The manifest in the chart and `releases/<id>.yaml` must agree.
 

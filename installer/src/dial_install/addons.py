@@ -2,7 +2,7 @@
 
 An add-on is described by a catalog entry, `addons/<id>/addon.yaml` (see docs/ADDONS.md). Installing one:
 
-1. copies its images from Naya's registry into the customer's private ECR (the Marketplace is not involved);
+1. checks pinned images and either copies them to the customer's ECR or uses the public registry directly;
 2. installs it as its own Helm release, `<platform release>-addon-<id>`, in the platform namespace;
 3. registers its application types in DIAL Core, by upgrading the platform release with the add-on's schemas added
    to Core's configuration, and restarts Core so that it reads them.
@@ -362,13 +362,14 @@ def render_values(ctx: Context, entry: dict, options: dict[str, str] | None = No
     """Helm values of the add-on's release, including the `addon` marker that records what it registered in Core."""
     helm = ctx.release["helm_release"]
     options = resolve_options(entry, None, None) if options is None else options
+    host, _, prefix = image_registry(ctx, entry).partition("/")
     mapping = {
         "DIAL_RELEASE_NAME": helm["name"],
         "DIAL_NAMESPACE": helm["namespace"],
         "DIAL_CORE_URL": placeholders._service_url(ctx, "core"),
         "SERVICE_URL": placeholders._service_url(ctx, entry.get("service") or _component(entry)),
         "THEMES_HOST": ctx.cfg["domain"]["hosts"]["themes"],
-        "IMAGE_REGISTRY": image_registry(ctx, entry),
+        "IMAGE_REGISTRY": host,
         "ADDON_VERSION": str(entry["version"]),
         "AWS_REGION": ctx.region,
         **{name.upper(): value for name, value in options.items()},
@@ -388,6 +389,8 @@ def render_values(ctx: Context, entry: dict, options: dict[str, str] | None = No
     except substitute.UnresolvedPlaceholders as error:
         raise InstallerError(f"Add-on {entry['id']} uses values this installer cannot provide: {', '.join(error.names)}",
                              "Download the latest installer package.") from error
+    if prefix:                                      # dial-extension requires a hostname in image.registry
+        document["image"]["repository"] = f"{prefix}/{document['image']['repository']}"
     if dedicated(entry, options):                    # only this add-on runs on its own nodes, and it tolerates exactly their taint
         label = entry["node_group"]["workload"]
         layer_over(document, {"nodeSelector": {"workload": label},
@@ -423,12 +426,13 @@ def _service(ctx: Context, entry: dict) -> str:
 
 # ---- steps -------------------------------------------------------------------------------------------------------
 def copy_images(ctx: Context, entry: dict, say: Say) -> None:
-    if ctx.cfg["registry"]["provider"] != "ecr-mirror":
-        source = image_registry(ctx, entry)
-        say(f"  registry.provider is `public`: the cluster pulls directly from {source}, nothing to copy.")
-        return
     pairs = source_images(entry)
     digests = {source: image["digest"] for (source, _), image in zip(pairs, entry["images"]) if image.get("digest")}
+    if ctx.cfg["registry"]["provider"] != "ecr-mirror":
+        source = image_registry(ctx, entry)
+        mirror.verify_sources(ctx, digests)
+        say(f"  registry.provider is `public`: the cluster pulls directly from {source}, nothing to copy.")
+        return
     say(f"  Copying {len(pairs)} image(s) from {entry['source']['registry']} into your registry")
     copied, skipped = mirror.copy_pairs(
         ctx, pairs, lambda text: say("  " + text.strip()), source_hosts=(entry["source"]["registry"],),

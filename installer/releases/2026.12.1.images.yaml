@@ -1,4 +1,5 @@
-# Manifest digests of the release inputs. The optional RAG add-on has its own catalog.
+# Platform and cluster images are pinned to the manifests selected for this release.
+# The optional RAG add-on has its own catalog.
 marketplace:
   naya-dial-admin-backend:2026.12.1: sha256:834cda3c68f11e64ce8e9dbe8ce835873aa9ad75a33a1e8de16de88259c11837
   naya-dial-admin-frontend:2026.12.1: sha256:ddb937b47867b70fc31ba1541d153689f755b2c9cee3b574dbe74b2f14cdcd2f
@@ -29,8 +30,17 @@ marketplace:
   naya-dial-syft:2026.12.1: sha256:9c2563b5fb56e9f5e9cb5b6cf10b9ab0dc6a6d1c1b1e24165bcdf9c8c85a9584
   naya-dial-themes:2026.12.1: sha256:322a47a24d8238f6660aeeb2f05af0c0acd2e7677b2c5b56c057224fcc4b7aa8
   naya-dial-realtime-analytics-vector:2026.12.1: sha256:2c63e7695dbe4adc0cf1744d2f9172573dec0c2cfdb8289b58b53d3bbec93613
+  naya-dial-istio-pilot:2026.12.1: sha256:2c95dff5a510bde1623ef086c3dc3b2f0b2217a28bac83a22c379d6094b176f4
+  naya-dial-istio-proxyv2:2026.12.1: sha256:d48897c8ba861dfaf29b7afeab861a1ad35da466eb23bdb80f8637e5afd14e22
+  naya-dial-knative-activator:2026.12.1: sha256:14821a7295c72a1b5ae9325cb9a21fbe5e3e70afbc25bc6552cc0e8f90f31757
+  naya-dial-knative-autoscaler:2026.12.1: sha256:fff8d0e1fb5c60499d480f58dbcfb68c14bf55948dc9b55d15cd70868ebc1679
+  naya-dial-knative-controller:2026.12.1: sha256:1e7fbbdca8997f5e83a2160a99db81daf01f2829c8c5610d4232e2273a750dcf
+  naya-dial-knative-queue-proxy:2026.12.1: sha256:5e2d387b5a6a59719ff6c2741501d2f6fe95a720b39e4cbc323ff5d522988e1a
+  naya-dial-knative-webhook:2026.12.1: sha256:d7db236b4ac3a94df6f71ef24a9d047743fe95c8257268cf17f0a61557c78ff6
+  naya-dial-net-istio-controller:2026.12.1: sha256:8dd2b3b47bee130b9dd5903c6cdc231fc6fab0424f930c397165bcd11b5a4af7
+  naya-dial-net-istio-webhook:2026.12.1: sha256:c466e1a360576fcd0118dcaaecee76f1e07f91437dd883198c55716890808f51
 artifacts:
-  registry: 458490025663.dkr.ecr.us-east-1.amazonaws.com
+  registry: public.ecr.aws/e8r1u6x9
   images:
     cilium/agent:
       image: naya-dial-cilium:2026.12.1
@@ -41,30 +51,3 @@ artifacts:
     clusterAutoscaler:
       image: naya-dial-cluster-autoscaler:2026.12.1
       digest: sha256:de00cc92aa99dc3292b78e5af842f4a8436c7ebcfa997a2a70555ddb245f9184
-    istio/pilot:
-      image: naya-dial-istio-pilot:1.31.5-distroless
-      digest: sha256:2c95dff5a510bde1623ef086c3dc3b2f0b2217a28bac83a22c379d6094b176f4
-    istio/proxy:
-      image: naya-dial-istio-proxyv2:1.31.5-distroless
-      digest: sha256:d48897c8ba861dfaf29b7afeab861a1ad35da466eb23bdb80f8637e5afd14e22
-    knative/serving-activator:
-      image: naya-dial-knative-activator:2026.12.1
-      digest: sha256:14821a7295c72a1b5ae9325cb9a21fbe5e3e70afbc25bc6552cc0e8f90f31757
-    knative/serving-autoscaler:
-      image: naya-dial-knative-autoscaler:2026.12.1
-      digest: sha256:fff8d0e1fb5c60499d480f58dbcfb68c14bf55948dc9b55d15cd70868ebc1679
-    knative/serving-controller:
-      image: naya-dial-knative-controller:2026.12.1
-      digest: sha256:1e7fbbdca8997f5e83a2160a99db81daf01f2829c8c5610d4232e2273a750dcf
-    knative/serving-queue:
-      image: naya-dial-knative-queue-proxy:2026.12.1
-      digest: sha256:5e2d387b5a6a59719ff6c2741501d2f6fe95a720b39e4cbc323ff5d522988e1a
-    knative/serving-webhook:
-      image: naya-dial-knative-webhook:2026.12.1
-      digest: sha256:d7db236b4ac3a94df6f71ef24a9d047743fe95c8257268cf17f0a61557c78ff6
-    knative/net-istio-controller:
-      image: naya-dial-net-istio-controller:2026.12.1
-      digest: sha256:8dd2b3b47bee130b9dd5903c6cdc231fc6fab0424f930c397165bcd11b5a4af7
-    knative/net-istio-webhook:
-      image: naya-dial-net-istio-webhook:2026.12.1
-      digest: sha256:c466e1a360576fcd0118dcaaecee76f1e07f91437dd883198c55716890808f51

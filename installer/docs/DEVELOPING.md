@@ -129,8 +129,9 @@ Hardening backlog (needs a validated install first, because narrowing a policy c
 - Core uses its dedicated IAM database login. Admin IAM authentication is optional. Deployment Manager and Superset use password authentication.
 - Changing the instance type of an existing node group fails in CloudFormation (the node group has a fixed name, so the
   replacement collides). Create a new group or reinstall.
-- Cluster Autoscaler manages the `dynamic` node group only, by design; the other groups keep `min = max`.
-- For release 2026.12.1 the Cilium agent and operator come from the pinned Artifacts inventory.
+- Cluster Autoscaler manages only the `dynamic` group. New clusters get it even when `min = max`.
+- The 2026.12.1 catalog pins Istio and Knative in Marketplace and the Cilium and Cluster Autoscaler
+  images in ECR Public. AI RAG is pinned separately in `addons/ai-rag/addon.yaml`.
 - Several allowed source networks (`network.allowed_cidr`) are limited to five.
 
 Validate new installs on a clean cluster and upgrades from the previous release separately.

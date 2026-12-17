@@ -20,8 +20,7 @@ from test_workflow import SOURCE_HOST, crane_copy, crane_digest, MIRRORED, real_
 CHART_VALUES = yaml.safe_load(CHART_VALUES_TEXT)
 TARGET = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
 HAVE_HELM = shutil.which("helm") is not None
-ADDONS = 10
-TOTAL = 29  # 21 workload images, one interpreter and 7 Deployment Manager helpers
+TOTAL = 38  # 21 workload images, one interpreter, 7 Deployment Manager helpers, 2 Istio and 7 Knative
 
 
 # The repositories published in the Marketplace listing (provided by the vendor).
@@ -207,17 +206,33 @@ class CopyTests(Base):
             ctx = context({("/usr/bin/crane", "digest"): digest})
             with mock.patch.object(tools, "which", return_value="/usr/bin/crane"):
                 with self.assertRaises(InstallerError):
-                    mirror.copy_artifacts(ctx, Say())
+                    mirror.copy_artifacts(ctx, Say(), cilium=True)
                 with self.assertRaises(InstallerError):
                     mirror.copy_images(ctx, [CHART_VALUES["dial"]["core"]["env"]["aidial.codeInterpreter.sessionImage"]], Say())
             self.assertEqual(ctx.cloud.runner.writes, [])
 
     def test_stale_artifact_or_missing_access_stops_before_first_copy(self):
         for result in (Result(1, "", "DENIED"), Result(0, "sha256:" + "0" * 64)):
-            ctx = context({("/usr/bin/crane", "digest"): lambda argv: result if "net-istio-webhook" in argv[2] else crane_digest(argv)})
+            ctx = context({("/usr/bin/crane", "digest"): lambda argv: result if "cilium-operator" in argv[2] else crane_digest(argv)})
             with mock.patch.object(tools, "which", return_value="/usr/bin/crane"), self.assertRaises(InstallerError):
-                mirror.copy_artifacts(ctx, Say())
+                mirror.copy_artifacts(ctx, Say(), cilium=True)
             self.assertEqual(ctx.cloud.runner.writes, [])
+
+    def test_adopted_cluster_needs_no_cluster_autoscaler_image(self):
+        ctx = context()
+        ctx.cfg["adopt"] = {"stack": "original"}
+        mirror.check_artifacts(ctx)
+        self.assertEqual(mirror.copy_artifacts(ctx, Say()), (0, 0))
+        self.assertFalse(ctx.cloud.runner.calls)
+
+    def test_public_source_digest_check_does_not_request_private_credentials(self):
+        ctx = context()
+        with mock.patch.object(tools, "which", return_value="/usr/bin/crane"):
+            mirror.check_artifacts(ctx, cilium=True)
+        self.assertFalse(ctx.cloud.runner.called("aws", "ecr", "get-login-password"))
+        refs = [c[2] for c in ctx.cloud.runner.called("/usr/bin/crane", "digest")]
+        self.assertEqual(set(refs), {"public.ecr.aws/e8r1u6x9/naya-dial-cilium:2026.12.1",
+                                     "public.ecr.aws/e8r1u6x9/naya-dial-cilium-operator:2026.12.1"})
 
     def test_another_variant_can_create_the_repository_during_the_first_copy(self):
         replies = iter([Result(1, "", "RepositoryNotFoundException"), Result(0)])
@@ -289,15 +304,16 @@ if __name__ == "__main__":
 
 
 class AddonTests(Base):
-    def images(self):
-        return mirror.cluster_images(make_ctx())
+    def images(self, provider="ecr-mirror"):
+        cfg = resolved(registry={"provider": provider})
+        return mirror.cluster_images(make_ctx(cfg=cfg))
 
     def test_add_on_images_are_pinned_by_the_installer(self):
         refs = self.images()
         self.assertEqual(refs["clusterAutoscaler"], f"{TARGET}/naya-technologies-by-epam/naya-dial-cluster-autoscaler:2026.12.1")
         self.assertEqual(set(refs["knative"]), {"serving-activator", "serving-autoscaler", "serving-controller", "serving-webhook",
                                                 "serving-queue", "net-istio-controller", "net-istio-webhook"})
-        self.assertEqual(len(mirror.artifact_pairs(make_ctx())), ADDONS)
+        self.assertEqual(set(mirror.artifact_pairs(make_ctx())), {"clusterAutoscaler"})
 
     def test_a_chart_without_the_section_is_a_clear_error(self):
         with self.assertRaises(InstallerError):
@@ -308,11 +324,11 @@ class AddonTests(Base):
         flat = [refs["clusterAutoscaler"], *refs["istio"].values(), *refs["knative"].values()]
         self.assertTrue(all(r.startswith(TARGET + "/naya-technologies-by-epam/naya-dial-") for r in flat), flat)
 
-    def test_direct_platform_pulls_still_use_local_infrastructure_copies(self):
-        ctx = make_ctx(cfg=resolved(registry={"provider": "public"}))
-        refs = mirror.cluster_images(ctx)
+    def test_direct_platform_pulls_use_marketplace_for_istio_and_knative(self):
+        refs = self.images("public")
         self.assertTrue(refs["clusterAutoscaler"].startswith(TARGET + "/"))
-        self.assertTrue(refs["istio"]["busybox"].startswith(SOURCE_HOST + "/"))
+        for image in [*refs["istio"].values(), *refs["knative"].values()]:
+            self.assertTrue(image.startswith(SOURCE_HOST + "/naya-technologies-by-epam/"), image)
 
     def test_installer_section_never_reaches_helm(self):
         built = values.build(make_ctx(), CHART_VALUES)
@@ -347,7 +363,7 @@ class AddonTests(Base):
         self.assertEqual(found, {images["pilot"], images["proxy"]})
         # the sidecar injector builds proxy images from the same values
         self.assertIn(f'"hub": "{TARGET}/naya-technologies-by-epam"', out)
-        self.assertIn('"tag": "1.31.5-distroless"', out)
+        self.assertIn('"tag": "2026.12.1"', out)
         self.assertIn("image: " + images["busybox"], out)
         self.assertNotIn("image: busybox:", out)
 
@@ -392,6 +408,24 @@ class BootstrapRedirectTests(Base):
         autoscaler = next(c for c in runner.writes if "cluster-autoscaler" in " ".join(c) and c[0] == "helm")
         self.assertIn(f"image.repository={TARGET}/naya-technologies-by-epam/naya-dial-cluster-autoscaler", autoscaler)
         self.assertIn("image.tag=2026.12.1", autoscaler)
+
+    @unittest.skipUnless(HAVE_HELM, "helm is not installed")
+    def test_fixed_size_installation_has_one_autoscaler_for_dynamic_nodes(self):
+        group = resolved()["sizing"]["node_groups"]["dynamic"]
+        self.assertEqual((group["min"], group["desired"], group["max"]), (3, 3, 3))
+        runner = self.run_bootstrap("ecr-mirror")
+        cmd = next(c for c in runner.writes if c[:4] == ["helm", "upgrade", "--install", "cluster-autoscaler"])
+        self.assertEqual(cmd[cmd.index("--namespace") + 1], "kube-system")
+        rendered = subprocess.check_output(["helm", "template", *cmd[3:]], text=True)
+        [controller] = [obj for obj in yaml.safe_load_all(rendered) if obj and obj["kind"] == "Deployment"]
+        self.assertEqual(controller["spec"]["replicas"], 1)
+        pod = controller["spec"]["template"]["spec"]
+        self.assertEqual(pod["nodeSelector"]["workload"], "core")
+        self.assertEqual(pod["serviceAccountName"], "cluster-autoscaler")
+        [container] = pod["containers"]
+        self.assertEqual(container["image"], mirror.cluster_images(make_ctx())["clusterAutoscaler"])
+        [discovery] = [arg for arg in container["command"] if arg.startswith("--node-group-auto-discovery=")]
+        self.assertIn("eks:nodegroup-name=acme-cluster-dynamic", discovery)
 
     def test_direct_platform_pull_uses_customer_autoscaler(self):
         runner = self.run_bootstrap("public")

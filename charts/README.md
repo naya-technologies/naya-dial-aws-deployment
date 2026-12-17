@@ -5,8 +5,8 @@
 | `dial-platform` (published as `naya-helm-deployment`) | `dial-install` from the AWS Marketplace registry | Everything DIAL runs: Core, Chat, Admin, Themes, Bedrock adapter, QuickApps, App Controller, Deployment Manager, analytics (InfluxDB, Grafana, Superset), load balancer controller |
 | `dial-cluster-base` | `dial-install` from inside the installer package | Cluster prerequisites: namespace, gp3 storage class, App Controller permissions, load balancer controller CRDs |
 
-Cluster add-ons that come from upstream (Cluster Autoscaler, Knative, Istio) are installed by the installer at the
-versions pinned in the release manifest; they are not repackaged here.
+The separate installer applies the bundled Istio and Knative manifests using the Marketplace images
+listed in the platform chart. The installer also carries the charts for Cilium and Cluster Autoscaler.
 
 ## Why two charts
 
@@ -40,8 +40,7 @@ What not to do: do not move a prerequisite into `dial-platform` because it is ea
 base chart. If an object is cluster-scoped, shared with other workloads, or must survive an uninstall of DIAL, it belongs in the
 base chart; otherwise it belongs in the platform chart.
 
-Upstream add-ons (Cluster Autoscaler, Knative, Istio, Cilium) are a third category: they are not repackaged; the installer applies
-the upstream release pinned in the release manifest.
+The installer manages the cluster add-ons outside the platform Helm release.
 
 ## The placeholder rule
 
@@ -95,9 +94,10 @@ Never put a real secret, an account id, a region or a host name in `values.yaml`
 ## Image versions
 
 Every image reference in `values.yaml` is a full Marketplace reference with its tag, and the section `installer.addons`
-pins the images of the cluster add-ons (Cluster Autoscaler, Istio, Knative). No template reads that section; `dial-install`
-does. Tagging the chart in the Marketplace therefore tags the whole distribution. `./dial-install verify-release` checks that
-every referenced repository and tag exists.
+lists two Istio and seven Knative images for `dial-install`. The platform templates do not deploy these services.
+`./dial-install verify-release` checks Marketplace references. The installer catalog pins Cluster Autoscaler
+for new clusters and Cilium for the optional overlay network. AI RAG has its own add-on entry.
+These four images come from ECR Public.
 
 ## Releasing a chart
 

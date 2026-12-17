@@ -20,8 +20,8 @@ selects (`./dial-install status` shows it). If it is not, the command says so an
 
 **install** does, in this order, and stops at the first problem:
 
-1. copies the add-on's images from Naya's registry into your private ECR, skipping matching images. Where supported,
-   `registry.provider: public` lets the cluster pull public images directly. AI RAG requires `ecr-mirror`.
+1. checks any image digests pinned in the catalog. With `registry.provider: ecr-mirror`, it copies the images to your
+   private ECR and skips matching images. With `registry.provider: public`, the cluster pulls from ECR Public directly.
 2. installs the add-on as its own Helm release `dial-addon-<id>` in the DIAL namespace, and waits until it is ready;
 3. registers its application type(s) in DIAL Core: it upgrades the platform release with Core's configuration extended, and restarts
    Core once so that it reads it (about a minute; users may see a short interruption). Nothing else in the platform changes.
@@ -46,11 +46,14 @@ in the installer catalog. For these add-ons, omit `--version` or specify the exa
 
 ### AI RAG prerequisites
 
-Set `registry.provider: ecr-mirror` in `dial.yaml`. The installer identity needs pull access to
-`458490025663.dkr.ecr.us-east-1.amazonaws.com/naya-dial-rag:2026.12.1` and push access to your ECR.
-The installer checks the source tag against the [catalog digest](../addons/ai-rag/addon.yaml), copies by digest
-and verifies the destination. The pod uses `naya-dial-rag:2026.12.1` in your ECR. The CUDA-enabled image also runs on CPU
-using its bundled OpenVINO model. The default node group requires no GPU.
+The installer checks `public.ecr.aws/e8r1u6x9/naya-dial-ai-rag:2026.12.1` against the
+[catalog digest](../addons/ai-rag/addon.yaml) before provisioning RAG. The public registry requires no login.
+
+- With `registry.provider: ecr-mirror`, the installer copies the image by digest and verifies
+  `naya-dial-ai-rag:2026.12.1` in your ECR. The installer needs read and write access to the destination.
+- With `registry.provider: public`, the nodes must be able to pull the image directly from ECR Public.
+
+The CUDA-enabled image also runs on CPU using its bundled OpenVINO model. The default node group requires no GPU.
 
 Before indexing documents, register and authorize `amazon.titan-embed-image-v1` in DIAL Core. The bundled
 `/config/aws_embedding.yaml` uses this deployment for page images. The base installer registers only `default.model`.
@@ -133,7 +136,7 @@ for QuickApps and Flows) is shipped once in `addons/charts/` and is the default 
 | `stack` | Optional. `template:` (relative to `addons/`) of the add-on's own CloudFormation stack `<name>-addon-<id>`, for example an IAM role. Its parameters come from `stack_parameters` in `hooks.py`, its outputs fill `PLACEHOLDER_STACK_<OUTPUT>` (`RoleArn` -> `STACK_ROLE_ARN`). An add-on has a `stack` or a `node_group`, not both. |
 | `core.interceptors`, `core.attach` | Optional. Interceptors registered in DIAL Core, and where they are attached: `deployments_option` (a setting with a comma-separated list) and `global_option` (`globalInterceptors`). |
 | `options.<name>` | `default` (`{region}` = the installation's region) or `required: true`, plus `pattern`, `flag` (the command-line flag, added to `install` and `upgrade` automatically) and `description`. |
-| `images[].digest` | Optional. The copy is refused when the tag points at another image. |
+| `images[].digest` | Optional. Both registry modes stop before installation if the tag is unreadable or resolves to a different digest. |
 | `node_group` | Optional. A dedicated node group: `instance_type`, `nodes`, `disk_gb`, and `workload` (the node label and taint). Adds the flags `--instance-type`, `--nodes`, `--no-dedicated-nodes`. |
 | `core.applications` | Optional. Applications registered in DIAL Core, in Core's configuration format. Tokens: `PLACEHOLDER_SERVICE_URL`, `PLACEHOLDER_THEMES_HOST` and the ones below. |
 | `service` | Optional. The component name of the add-on's service (`<platform release>-<service>`). Default: the component of its first application type. |
@@ -144,8 +147,10 @@ for QuickApps and Flows) is shipped once in `addons/charts/` and is the default 
 | `application_types[]` | Application types registered in DIAL Core: `id`, `display_name`, `component`, `deployment`, `configuration_endpoint`, `append_properties_header`, `assistant_attachments`. The service must be named `<platform release>-<component>`, because the schema endpoints are `http://<release>-<component>.<namespace>.svc.cluster.local/...`. |
 
 `values.yaml` is the chart's values with `PLACEHOLDER_<NAME>` tokens where they depend on the installation. The tokens the installer
-fills: `DIAL_RELEASE_NAME`, `DIAL_NAMESPACE`, `DIAL_CORE_URL`, `IMAGE_REGISTRY` (the customer's ECR, or the source registry with
-`registry.provider: public`), `ADDON_VERSION`, `AWS_REGION`, one token per option (`MODEL`), and `DIAL_API_KEY` (the installation's internal API key from your secret). An unknown token fails the tests. Needs that these tokens cannot express
+fills: `DIAL_RELEASE_NAME`, `DIAL_NAMESPACE`, `DIAL_CORE_URL`, `IMAGE_REGISTRY` (the registry hostname),
+`ADDON_VERSION`, `AWS_REGION`, one token per option (`MODEL`), and `DIAL_API_KEY` (the installation's internal API key from your secret).
+For direct ECR Public pulls, the installer adds the registry alias to `image.repository` when rendering the chart.
+An unknown token fails the tests. Needs that these tokens cannot express
 (a host name, any other secret, a database, an IAM role) are not supported by the catalog yet: they change the infrastructure and need
 installer code first.
 

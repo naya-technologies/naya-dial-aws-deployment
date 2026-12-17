@@ -279,6 +279,17 @@ class ApplyTests(Base):
             code = workflow.cmd_apply(options(**kw), runner, say, ask=lambda _p: "y")
         return code, say
 
+    def test_variable_nodes_install_cluster_autoscaler_before_platform(self):
+        raw = workflow.config.load(options().config_path)
+        raw["sizing"] = {"node_groups": {"dynamic": {"max": 6}}}
+        with mock.patch.object(workflow.config, "load", return_value=raw):
+            runner, code, say = run_full_apply()
+        self.assertEqual(code, 0, say.text)
+        releases = [cmd[3] for cmd in runner.writes if cmd[:3] == ["helm", "upgrade", "--install"]]
+        self.assertLess(releases.index("cluster-autoscaler"), releases.index("dial"))
+        self.assertTrue(any(cmd[2].startswith(ARTIFACTS["registry"] + "/naya-dial-cluster-autoscaler@")
+                            for cmd in runner.called("/usr/bin/crane", "copy")))
+
     def test_full_apply_order_and_result(self):
         runner, code, say = run_full_apply()
         self.assertEqual(code, 0, say.text)
@@ -604,6 +615,12 @@ class LocalChartTests(Base):
         self.assertIn("retired license installer", finding.message)
         self.assertIn("--chart ../charts/dial-platform", finding.fix)
 
+    def test_direct_pulls_need_a_preloaded_image_only_for_legacy_database_bootstrap(self):
+        for mode, expected in (("jdbc", "ok"), ("legacy", "fail")):
+            ctx = make_ctx(cfg=resolved(registry={"provider": "public"}, database={"core_bootstrap": mode}))
+            ctx.cache["local_chart"] = PLATFORM_CHART
+            self.assertEqual(checks.chart_findings(ctx)[0].level, expected, mode)
+
     def test_helm_gets_the_directory_and_no_version(self):
         from helpers import make_ctx
         ctx = make_ctx(responses={("helm", "show", "values"): Result(0, CHART_VALUES_TEXT)})
@@ -705,10 +722,11 @@ class MirrorCommandTests(Base):
     """`mirror` copies only the images, so it can run in CloudShell while the infrastructure is being built."""
 
     def test_mirrors_only_the_selected_images_then_skips_verified_copies(self):
-        for cni, expected in (("vpc-cni", 39), ("cilium", 41)):
+        for cni, maximum, expected in (("vpc-cni", 3, 39), ("vpc-cni", 6, 39), ("cilium", 3, 41), ("cilium", 6, 41)):
             MIRRORED.clear()
             raw = workflow.config.load(options().config_path)
             raw["kubernetes"] = {"cni": cni}
+            raw["sizing"] = {"node_groups": {"dynamic": {"max": maximum}}}
             responses = {**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()}
             MIRRORED.clear()     # start with an empty destination
             runner = FakeRunner(responses)
@@ -724,34 +742,36 @@ class MirrorCommandTests(Base):
                 self.assertTrue(command[2].endswith("@" + DIGESTS[tag]))
                 self.assertTrue(command[3].startswith("123456789012.dkr.ecr.us-east-1.amazonaws.com/"))
                 self.assertNotIn("rag:", tag)
-            self.assertEqual(sum(cmd[2].startswith(SOURCE_HOST + "/") for cmd in copies), 29)
-            self.assertEqual(sum(cmd[2].startswith(ARTIFACTS["registry"] + "/") for cmd in copies), expected - 29)
+            self.assertEqual(sum(cmd[2].startswith(SOURCE_HOST + "/") for cmd in copies), 38)
+            self.assertEqual(sum(cmd[2].startswith(ARTIFACTS["registry"] + "/") for cmd in copies), expected - 38)
+            self.assertEqual(sum("/naya-dial-cluster-autoscaler@" in cmd[2] for cmd in copies), 1)
+            self.assertEqual(sum("/naya-dial-cilium" in cmd[2] for cmd in copies), 2 if cni == "cilium" else 0)
 
     def test_copies_images_and_creates_nothing_else(self):
         runner = FakeRunner({**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()})
         say = Capture()
-        with patched_tools(), mock.patch("dial_install.mirror.copy_images", return_value=(3, 26)) as copy:
+        with patched_tools(), mock.patch("dial_install.mirror.copy_images", return_value=(3, 35)) as copy:
             code = workflow.cmd_mirror(options(), runner, say)
         self.assertEqual(code, 0, say.text)
         copy.assert_called_once()
         self.assertFalse(runner.called("aws", "cloudformation", "deploy"))
         self.assertIn("Images are in your registry", say.text)
 
-    def test_direct_marketplace_pulls_copy_infrastructure_and_buildkit_bases(self):
-        MIRRORED.clear()
-        runner = FakeRunner({**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()})
-        say = Capture()
+    def test_direct_marketplace_pulls_copy_only_selected_infrastructure_and_buildkit_bases(self):
         opts = options()
-        with patched_tools(), mock.patch.object(workflow.config, "load", wraps=workflow.config.load) as load:
+        for cni, maximum, infrastructure in (("vpc-cni", 3, 1), ("cilium", 6, 3)):
+            MIRRORED.clear()
+            runner = FakeRunner({**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()})
             raw = workflow.config.load(opts.config_path)
-        raw["registry"] = {"provider": "public"}
-        with patched_tools(), mock.patch.object(workflow.config, "load", return_value=raw):
-            code = workflow.cmd_mirror(opts, runner, say)
-        self.assertEqual(code, 0)
-        copies = runner.called("/usr/bin/crane", "copy")
-        self.assertEqual(len(copies), 12)
-        self.assertEqual(sum(cmd[2].startswith(ARTIFACTS["registry"] + "/") for cmd in copies), 10)
-        self.assertEqual(sum("/naya-dial-mcp-proxy@" in cmd[2] for cmd in copies), 2)
+            raw["registry"] = {"provider": "public"}
+            raw["kubernetes"] = {"cni": cni}
+            raw["sizing"] = {"node_groups": {"dynamic": {"max": maximum}}}
+            with patched_tools(), mock.patch.object(workflow.config, "load", return_value=raw):
+                self.assertEqual(workflow.cmd_mirror(opts, runner, Capture()), 0)
+            copies = runner.called("/usr/bin/crane", "copy")
+            self.assertEqual(len(copies), 2 + infrastructure)
+            self.assertEqual(sum(cmd[2].startswith(ARTIFACTS["registry"] + "/") for cmd in copies), infrastructure)
+            self.assertEqual(sum("/naya-dial-mcp-proxy@" in cmd[2] for cmd in copies), 2)
 
 
 class UninstallTests(Base):

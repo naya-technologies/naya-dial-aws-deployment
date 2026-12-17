@@ -41,13 +41,18 @@ working examples are in [examples/](../examples/).
 | `tags` | `{}` | Tags added to every AWS resource the installer creates (cost center, owner, ...). |
 | `sizing.node_groups.<group>` | from `installer.yaml` (core: 2 nodes) | Override `instance_type`, `min`, `desired`, `max` (and `disk_gb` for `core`). Groups: `core`, `dynamic`, `system`. |
 | `registry.source` | from `installer.yaml` | OCI host and path for the product chart and images. Separate infrastructure sources come from the release image list. |
-| `registry.provider` | `ecr-mirror` | `ecr-mirror` copies product images into your ECR. With `public`, pods pull product images directly. Infrastructure and the MCP proxy bases used by BuildKit still use your ECR. |
+| `registry.provider` | `ecr-mirror` | `ecr-mirror` copies selected images into your ECR. With `public`, pods pull directly from Marketplace (including Istio and Knative) or ECR Public (RAG). Cilium, Cluster Autoscaler and the MCP proxy bases used by BuildKit still use your ECR when selected. |
 | `features.analytics` | `true` | Superset, Grafana, InfluxDB. |
 | `features.deployment_manager` | `true` | The application deployment manager. |
 | `features.user_management` | `true` for new 2026.12.1 installs | Enables the user registry and admission checks. Upgrades keep the installed setting when omitted. Register approved users before enabling this on a running installation. |
 | `features.desktop_app` | `false` | Support the DIAL Desktop application: `apply` creates its Cognito app client (public, no secret, authorization code flow, callbacks `nayadial://auth/callback` and `nayadial://auth/logout`, refresh token 30 days) and the chat is told its id (`/config.js` then contains `desktop.cognitoClientId`). Turning it on for an installed environment needs `./dial-install upgrade --with-infra`. See below. |
 | `power.schedule` | none | Sleep and wake automatically: `sleep`, `wake` (HH:MM), `days` (default `SUN-THU`), `timezone` (default `Asia/Jerusalem`). Without it the state machines `<name>-sleep` and `<name>-wake` exist and are started by hand. `power.enabled: false`: no sleep / wake control. `power.lambda_network`: `auto` (default), `vpc` or `public`, where its worker runs. See [SLEEP_WAKE.md](SLEEP_WAKE.md). |
 | `features.container_logs` | `true` | Send container logs and metrics to CloudWatch (Container Insights). |
+
+Every new EKS cluster gets the `cluster-autoscaler` Helm release in `kube-system`. It runs on a core
+node and manages only `dynamic`. The default `min: 3, desired: 3, max: 3` keeps the group at three nodes.
+You can raise the group's maximum later without installing the controller again. Adopted legacy clusters
+lack the required role and discovery tags and skip this installation.
 
 Edits to this file take effect on the next `apply` (infrastructure) or `upgrade` (platform settings).
 Changing `name`, the VPC or the region of an installed environment is not supported; install a new one.
@@ -100,7 +105,9 @@ The installer therefore creates the cluster in two steps (control plane, then Ci
 balancers at the nodes (NodePort services, `target-type: instance`), runs the webhooks that the control plane calls with
 host networking, keeps two system nodes, and leaves Container Insights off.
 
-With Cilium selected, the installer also stages the agent and operator in your ECR before starting workers.
+With Cilium selected, the installer copies the agent and operator from ECR Public to your ECR before starting workers.
+If you override `sizing.node_groups.system`, specify `min: 2, desired: 2, max: 2` along with the instance type
+so the two Knative webhooks can run on different nodes.
 The installer package includes the Cilium chart. See [image prerequisites](PREREQUISITES.md).
 
 ## DIAL Desktop application

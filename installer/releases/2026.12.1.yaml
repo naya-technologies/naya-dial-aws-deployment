@@ -1,4 +1,4 @@
-# Platform images are in values.yaml. The installer ships the matching digest list and cluster images.
+# Product and mesh images are declared in values.yaml. The installer ships their digests.
 apiVersion: dial-release/v1
 release: 2026.12.1
 
@@ -8,12 +8,14 @@ notes: |
   Combines Evaluation, File Processing, pooled Python sessions and analytics with User Management and Flow Builder.
   New installations enable User Management. Upgrades retain the current setting unless explicitly configured.
   Upgrading an older infrastructure revision requires --with-infra for the MCP proxy read permission.
+  Istio and Knative come from Marketplace. New clusters install Cluster Autoscaler from ECR Public.
+  Cilium and the separate AI RAG add-on also use ECR Public when selected.
   New Code App builds are disabled. Python Interpreter and Deployment Manager remain available.
   Redeploying a previous Code App would stop the running instance before the build is refused.
 code_apps: false
 features:
   user_management: true
-image_lock_sha256: bf52a633f4b6fa661729289c1fa0b73352ffce6df038c8e0cb6fec4592e17099
+image_lock_sha256: 37ae4de27dcb98e087acc1c73c39c644a7090dd353564bb77407b43c8e2e3f23
 
 chart:
   version: 2026.12.1

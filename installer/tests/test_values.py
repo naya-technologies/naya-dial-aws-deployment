@@ -216,8 +216,9 @@ class BuiltValuesTests(Base):
             self.assertIn(f'"registry": "{host}"', text)
             self.assertIn('"repository": "acme-products/naya-dial-core"', text)
             cluster = mirror.cluster_images(ctx)
-            for image in [cluster["clusterAutoscaler"], *cluster["knative"].values()]:
-                self.assertTrue(image.startswith("123456789012.dkr.ecr.us-east-1.amazonaws.com/acme-products/"))
+            self.assertTrue(cluster["clusterAutoscaler"].startswith("123456789012.dkr.ecr.us-east-1.amazonaws.com/acme-products/"))
+            for image in [*cluster["istio"].values(), *cluster["knative"].values()]:
+                self.assertTrue(image.startswith(host + "/acme-products/"), image)
         self.assertEqual(release["chart"]["repository"], source + "/naya-helm-deployment")
 
     def test_chat_runs_the_naya_ui_image(self):
@@ -735,17 +736,22 @@ class MarketplaceListTests(Base):
             self.assertTrue(any(f"/naya-dial-{name}:" in ref for ref in listed), name)
         self.assertTrue(CHART_VALUES["file-processing"]["enabled"])
 
-    def test_only_the_29_product_images_and_chart_are_listed(self):
+    def test_marketplace_includes_istio_and_knative_but_no_optional_infrastructure(self):
         listed = self.listed()
         registry = CHART_VALUES["installer"]["registry"]
         self.assertEqual(listed[0], f"{registry}/naya-helm-deployment:2026.12.1")
         self.assertEqual(self.static_images(), set(listed[1:]))
-        self.assertEqual(len(listed[1:]), 29)
-        self.assertEqual(len({ref.rsplit(":", 1)[0] for ref in listed[1:]}), 27)
-        self.assertNotIn("addons", CHART_VALUES["installer"])
+        self.assertEqual(len(listed[1:]), 38)
+        self.assertEqual(len({ref.rsplit(":", 1)[0] for ref in listed[1:]}), 36)
+        mesh = CHART_VALUES["installer"]["addons"]
+        self.assertEqual(set(mesh), {"istio", "knative"})
+        self.assertEqual((len(mesh["istio"]), len(mesh["knative"])), (2, 7))
+        for image in [*mesh["istio"].values(), *mesh["knative"].values()]:
+            self.assertIn(image, listed)
         for path in ("values.yaml", "release.yaml"):
             text = (PLATFORM_CHART / path).read_text()
-            for component in ("cilium", "knative-", "istio-", "cluster-autoscaler", "rag", "app-builder-python",
+            self.assertNotIn("public.ecr.aws", text)
+            for component in ("cilium", "cluster-autoscaler", "rag", "ai-rag", "app-builder-python",
                               "python:", "kaniko-executor"):
                 self.assertNotIn("naya-dial-" + component, text)
             self.assertNotIn("458490025663", text)

@@ -120,7 +120,7 @@ def split_ref(ref: str) -> tuple[str, str, str]:
 
 
 def addons(chart_values: dict) -> dict:
-    """Older product charts included their cluster images in installer.addons."""
+    """Read the Marketplace image references used during cluster setup."""
     try:
         return chart_values["installer"]["addons"]
     except KeyError:
@@ -129,7 +129,10 @@ def addons(chart_values: dict) -> dict:
 
 
 def artifact_pairs(ctx: Context, *, cilium: bool = False) -> dict[str, tuple[str, str]]:
-    """Component -> (private source tag, path:tag in the installation account)."""
+    """Infrastructure images copied from ECR Public into the installation account."""
+    # New clusters always get Cluster Autoscaler. Adopted clusters lack its role and discovery tags.
+    if not cilium and ctx.cfg.get("adopt"):
+        return {}
     catalog = ctx.release["images"]["artifacts"]
     return {name: (f"{catalog['registry']}/{spec['image']}", f"{source_prefix(ctx)}/{spec['image']}")
             for name, spec in catalog["images"].items() if name.startswith("cilium/") == cilium}
@@ -142,35 +145,36 @@ def artifact_digests(ctx: Context, *, cilium: bool = False) -> dict[str, str]:
 
 def copy_artifacts(ctx: Context, say: Callable[[str], None], *, cilium: bool = False) -> tuple[int, int]:
     pairs = artifact_pairs(ctx, cilium=cilium)
+    if not pairs:
+        return 0, 0
     return copy_pairs(ctx, list(pairs.values()), say,
                       source_hosts=(ctx.release["images"]["artifacts"]["registry"],),
                       expected_digests=artifact_digests(ctx, cilium=cilium))
 
 
-def check_artifacts(ctx: Context, *, cilium: bool = False) -> None:
-    if ctx.cloud.runner.dry_run:
+def verify_sources(ctx: Context, expected: dict[str, str]) -> None:
+    """Read the pinned manifests with credentials only for private registries."""
+    if not expected or ctx.cloud.runner.dry_run:
         return
-    host = ctx.release["images"]["artifacts"]["registry"]
-    directory = _docker_config(ctx, [host])
+    directory = _docker_config(ctx, sorted({source.partition("/")[0] for source in expected}))
     try:
-        _verify_sources(ctx, artifact_digests(ctx, cilium=cilium), {"DOCKER_CONFIG": str(directory)})
+        _verify_sources(ctx, expected, {"DOCKER_CONFIG": str(directory)})
     finally:
         shutil.rmtree(directory, ignore_errors=True)
 
 
+def check_artifacts(ctx: Context, *, cilium: bool = False) -> None:
+    verify_sources(ctx, artifact_digests(ctx, cilium=cilium))
+
+
 def cluster_images(ctx: Context) -> dict:
     """Resolve the image addresses used by the cluster, including in a closed VPC."""
+    from . import deploy, values
+    result = addons(values.effective(ctx, deploy.chart_defaults(ctx)))
     if "images" not in ctx.release:
-        from . import deploy, values
-        return addons(values.effective(ctx, deploy.chart_defaults(ctx)))
-    host = target_host(ctx)
-    result = {}
+        return result
     for name, (_, path) in artifact_pairs(ctx).items():
-        group, _, component = name.partition("/")
-        if component:
-            result.setdefault(group, {})[component] = f"{host}/{path}"
-        else:
-            result[group] = f"{host}/{path}"
+        result[name] = f"{target_host(ctx)}/{path}"
     # The optional gRPC injector uses the BusyBox image already supplied with Grafana.
     busybox = next(ref for ref in ctx.release["images"]["marketplace"] if ref.startswith("naya-dial-busybox:"))
     result["istio"]["busybox"] = f"{placeholders.image_registry(ctx)}/{source_prefix(ctx)}/{busybox}"

@@ -104,7 +104,7 @@ def license_findings(ctx: Context) -> list[Finding]:
 
 def chart_findings(ctx: Context) -> list[Finding]:
     """Can this account pull the platform chart from the Marketplace registry?"""
-    from . import deploy
+    from . import db_bootstrap, deploy
     repository, version = deploy.chart_ref(ctx)
     local = bool(ctx.cache.get("local_chart"))
     if not local:
@@ -122,7 +122,8 @@ def chart_findings(ctx: Context) -> list[Finding]:
     if "lic-ins" in chart_values:
         return [fail("chart", "this chart still contains the retired license installer",
                      "Select a chart with Core-managed licensing, or pass --chart ../charts/dial-platform to use this checkout.")]
-    if local and ctx.cfg["registry"]["provider"] != "ecr-mirror" and chart_values.get("installer", {}).get("preloadedImages"):
+    if (ctx.cfg["registry"]["provider"] != "ecr-mirror" and chart_values.get("installer", {}).get("preloadedImages")
+            and db_bootstrap.requires_psql(ctx, chart_values) and not ctx.cfg["database"].get("bootstrap_image")):
         return [fail("registry", "this chart uses images preloaded in the deployment account's ECR",
                      "Set registry.provider: ecr-mirror in dial.yaml.")]
     if local:

@@ -6,10 +6,10 @@ description: Answers questions from your documents (retrieval-augmented generati
 version: "2026.12.1"
 
 source:
-  registry: 458490025663.dkr.ecr.us-east-1.amazonaws.com
+  registry: public.ecr.aws/e8r1u6x9
 
 images:
-  - repository: naya-dial-rag
+  - repository: naya-dial-ai-rag
     digest: sha256:18244c9c308cb1263106b85fbf50ddf371191dacf6c0ab6e1ca533f62f478708
 
 chart: charts/dial-extension-2.1.0.tgz

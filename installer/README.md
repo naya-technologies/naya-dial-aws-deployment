@@ -79,7 +79,7 @@ No `pip install`, no repository clone: unpack the package and run it. The `-offl
 | Network | `network/create` or `network/existing-vpc` | New VPC, or your own (including RAM-shared) |
 | VPC endpoints | `endpoints/create` or `endpoints/none` | For subnets without internet access |
 | Storage, cache, database | `storage`, `cache`, `database` | S3 + ECR, ElastiCache Serverless, Aurora PostgreSQL Serverless v2 |
-| Cluster | `compute/eks` | EKS, four managed node groups, IAM roles for service accounts |
+| Cluster | `compute/eks` | EKS, core, dynamic and system node groups, IAM roles for service accounts |
 | Sign-in | `identity/cognito` | Cognito users, or SAML federated through Cognito |
 | Add-ons (optional) | `./dial-install add-ons`, catalog in [addons/](addons/) | Products from Naya's registry, each its own Helm release; see [docs/ADDONS.md](docs/ADDONS.md) |
 | Sleep / wake | `<name>-sleep-wake` stacks, end of `apply` | Two Step Functions state machines, their Lambda and optional schedules; see [docs/SLEEP_WAKE.md](docs/SLEEP_WAKE.md) |
@@ -106,6 +106,10 @@ Every layer is a small module. See [docs/DEVELOPING.md](docs/DEVELOPING.md).
 The platform chart includes User Management, Flow Builder, Evaluation, File Processing and pooled Python sessions.
 New Code App builds are disabled. A saved Code App may still exist, but its build will fail.
 Deployment Manager keeps its own build permissions. RAG is an [optional add-on](docs/ADDONS.md).
+
+The 38 Marketplace image variants include Istio and Knative. A new cluster also gets Cluster Autoscaler
+from [ECR Public](docs/PREREQUISITES.md), even with the default fixed node counts. Cilium and AI RAG
+use the same public registry when selected.
 
 Use the installer that matches the chart. Run `./dial-install check` before installing and read the
 [upgrade instructions](docs/UPGRADE.md) before changing an existing deployment.
