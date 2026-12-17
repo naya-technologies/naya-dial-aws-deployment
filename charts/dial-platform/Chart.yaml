@@ -2,7 +2,7 @@ apiVersion: v2
 name: naya-helm-deployment
 description: Umbrella chart for DIAL + DIAL Admin
 type: application
-version: 2026.10.4
+version: 2026.12.1
 appVersion: 1.0.0
 
 dependencies:
@@ -35,6 +35,18 @@ dependencies:
     version: 2.1.0
     repository: https://d2w6p7i2gnitgl.cloudfront.net/helm
     condition: quickapps.enabled
+
+  - name: dial-extension
+    alias: ef-backend
+    version: 2.1.0
+    repository: https://d2w6p7i2gnitgl.cloudfront.net/helm
+    condition: ef-backend.enabled
+
+  - name: dial-extension
+    alias: eval-metrics
+    version: 2.1.0
+    repository: https://d2w6p7i2gnitgl.cloudfront.net/helm
+    condition: eval-metrics.enabled
 
   - name: dial-extension
     alias: flows-core

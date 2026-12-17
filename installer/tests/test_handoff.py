@@ -332,7 +332,7 @@ class ReleaseFromTheKeptChartTests(Base):
             raw["release"] = "2099.1.1"                        # not in the package
             config.write_text(yaml.safe_dump(raw))
             ctx, _ = workflow.build_context(workflow.Options(config_path=config), runner)
-        self.assertEqual(ctx.release["release"], "2026.10.4")      # what the kept chart says
+        self.assertEqual(ctx.release["release"], yaml.safe_load((chart / "release.yaml").read_text())["release"])
         self.assertTrue(Path(ctx.cache["local_chart"], "Chart.yaml").is_file())
 
     def test_without_a_kept_chart_the_error_is_the_marketplace_one(self):

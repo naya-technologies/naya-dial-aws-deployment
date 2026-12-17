@@ -21,7 +21,7 @@ CHART_VALUES = yaml.safe_load(CHART_VALUES_TEXT)
 TARGET = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
 HAVE_HELM = shutil.which("helm") is not None
 ADDONS = 10
-TOTAL = 43  # platform and add-ons
+TOTAL = 46  # 21 workload images, 8 runtime helpers, 10 cluster add-ons and 7 Code Apps images
 
 
 # The repositories published in the Marketplace listing (provided by the vendor).
@@ -36,6 +36,8 @@ naya-technologies-by-epam/naya-dial-grafana naya-technologies-by-epam/naya-dial-
 naya-technologies-by-epam/naya-dial-busybox naya-technologies-by-epam/naya-dial-ui naya-technologies-by-epam/naya-dial-flows-backend
 naya-technologies-by-epam/naya-dial-flows-frontend naya-technologies-by-epam/naya-dial-file-processing naya-technologies-by-epam/naya-dial-superset
 naya-technologies-by-epam/naya-dial-deployment-manager naya-technologies-by-epam/naya-dial-interceptors
+naya-technologies-by-epam/naya-dial-evaluation-framework-backend naya-technologies-by-epam/naya-dial-evaluation-metrics
+naya-technologies-by-epam/naya-dial-cilium naya-technologies-by-epam/naya-dial-cilium-operator
 naya-technologies-by-epam/naya-dial-istio-pilot naya-technologies-by-epam/naya-dial-istio-proxyv2
 naya-technologies-by-epam/naya-dial-knative-activator naya-technologies-by-epam/naya-dial-knative-autoscaler
 naya-technologies-by-epam/naya-dial-knative-controller naya-technologies-by-epam/naya-dial-knative-webhook
@@ -80,13 +82,14 @@ class DiscoveryTests(Base):
         self.assertTrue(all(i.startswith(SOURCE_HOST + "/") for i in images))
         names = " ".join(images)
         self.assertNotIn("naya-dial-lic-ins:", names)
-        for expected in ("naya-dial-core:", "naya-dial-ui:", "naya-dial-admin-backend:", "naya-dial-superset:",
+        for expected in ("naya-dial-evaluation-framework-backend:", "naya-dial-evaluation-metrics:",
+                         "naya-dial-file-processing:", "naya-dial-core:", "naya-dial-ui:", "naya-dial-admin-backend:", "naya-dial-superset:",
                          "naya-dial-deployment-manager:", "naya-dial-code-interpreter:", "naya-dial-alb-controllers:",
-                         "naya-dial-influxdb:", "naya-dial-buildkit:2026.10.1-rootless", "naya-dial-syft:",
-                         "naya-dial-skopeo:", "naya-dial-git:", "naya-dial-mcp-proxy:2026.10.1-alpine", "naya-dial-app-builder-python:",
-                         "naya-dial-cluster-autoscaler:2026.10.1", "naya-dial-istio-pilot:2026.10.1", "naya-dial-istio-proxyv2:2026.10.1",
+                         "naya-dial-influxdb:", "naya-dial-buildkit:2026.11.1-rootless", "naya-dial-syft:",
+                         "naya-dial-skopeo:", "naya-dial-git:", "naya-dial-mcp-proxy:2026.11.2-alpine", "naya-dial-app-builder-python:",
+                         "naya-dial-cluster-autoscaler:2026.11.1", "naya-dial-istio-pilot:2026.11.1", "naya-dial-istio-proxyv2:2026.11.1",
                          "naya-dial-ui:", "naya-dial-kaniko-executor:", "naya-dial-python:",
-                         "naya-dial-knative-queue-proxy:2026.10.1", "naya-dial-net-istio-webhook:2026.10.1"):
+                         "naya-dial-knative-queue-proxy:2026.11.1", "naya-dial-net-istio-webhook:2026.11.1"):
             self.assertIn(expected, names)
 
     def test_disabled_features_do_not_start_pods_but_their_images_are_still_listed_when_named_in_values(self):
@@ -269,7 +272,7 @@ class AddonTests(Base):
 
     def test_add_on_images_are_pinned_by_the_chart(self):
         refs = mirror.addons(values.effective(make_ctx(cfg=resolved(registry={"provider": "public"})), CHART_VALUES))
-        self.assertEqual(refs["clusterAutoscaler"], f"{SOURCE_HOST}/naya-technologies-by-epam/naya-dial-cluster-autoscaler:2026.10.1")
+        self.assertEqual(refs["clusterAutoscaler"], f"{SOURCE_HOST}/naya-technologies-by-epam/naya-dial-cluster-autoscaler:2026.11.1")
         self.assertEqual(set(refs["knative"]), {"serving-activator", "serving-autoscaler", "serving-controller", "serving-webhook",
                                                 "serving-queue", "net-istio-controller", "net-istio-webhook"})
         self.assertEqual(sum(len(v) if isinstance(v, dict) else 1 for v in refs.values()), ADDONS)
@@ -321,7 +324,7 @@ class AddonTests(Base):
         self.assertEqual(found, {images["pilot"], images["proxy"]})
         # the sidecar injector builds proxy images from the same values
         self.assertIn(f'"hub": "{TARGET}/naya-technologies-by-epam"', out)
-        self.assertIn('"tag": "2026.10.1"', out)
+        self.assertIn('"tag": "2026.11.1"', out)
 
     def test_mismatched_istio_images_are_rejected(self):
         with self.assertRaises(InstallerError):
@@ -363,7 +366,7 @@ class BootstrapRedirectTests(Base):
         runner = self.run_bootstrap("ecr-mirror")
         autoscaler = next(c for c in runner.writes if "cluster-autoscaler" in " ".join(c) and c[0] == "helm")
         self.assertIn(f"image.repository={TARGET}/naya-technologies-by-epam/naya-dial-cluster-autoscaler", autoscaler)
-        self.assertIn("image.tag=2026.10.1", autoscaler)
+        self.assertIn("image.tag=2026.11.1", autoscaler)
 
     def test_public_mode_uses_the_source_registry_directly(self):
         runner = self.run_bootstrap("public")
@@ -467,7 +470,7 @@ INVENTORY = json.loads((Path(__file__).parent / "fixtures" / "registry-inventory
 
 @unittest.skipUnless(HAVE_HELM, "helm is not installed")
 class RegistryInventoryTests(Base):
-    """Every image the chart uses exists, under that exact name and tag, in the registry (inventory captured 2026-10-08)."""
+    """Every image the chart uses exists, under that exact name and tag, in the recorded registry inventory."""
 
     def images(self, **database):
         ctx = make_ctx(cfg=resolved(database=database) if database else resolved())
@@ -486,18 +489,19 @@ class RegistryInventoryTests(Base):
     def test_every_image_exists_with_the_exact_name_and_tag(self):
         self.assertEqual(self.missing(self.images()), [])
 
-    def test_every_image_of_the_release_is_tagged_with_the_release_version(self):
-        for image in self.images():
-            tag = image.rsplit(":", 1)[1]
-            expected = "2026.10.2" if image.rsplit("/", 1)[1].startswith(("naya-dial-core:", "naya-dial-lic-ins:")) else "2026.10.1"
-            self.assertTrue(tag == expected or tag.startswith(expected + "-"), image)
+    def test_mirror_uses_the_exact_published_chart_images(self):
+        # Cilium and RAG are installed outside the platform chart.
+        published = (ROOT / "tests/fixtures/marketplace-2026.11.3.txt").read_text().splitlines()[1:]
+        separate = {"naya-dial-cilium", "naya-dial-cilium-operator", "naya-dial-rag"}
+        pins = {ref for ref in published if ref.rsplit("/", 1)[1].split(":")[0] not in separate}
+        self.assertEqual(set(self.images()), pins)
 
     def test_the_variants_are_the_ones_the_registry_has(self):
         text = " ".join(self.images())
-        for variant in ("naya-dial-buildkit:2026.10.1-rootless", "naya-dial-mcp-proxy:2026.10.1-alpine", "naya-dial-mcp-proxy:2026.10.1-debian"):
+        for variant in ("naya-dial-buildkit:2026.11.1-rootless", "naya-dial-mcp-proxy:2026.11.2-alpine", "naya-dial-mcp-proxy:2026.11.2-debian"):
             self.assertIn(variant, text)
         for minor in (8, 9, 10, 11, 12):
-            self.assertIn(f"naya-dial-python:2026.10.1-3.{minor}", text)
+            self.assertIn(f"naya-dial-python:2026.11.1-3.{minor}", text)
 
     def test_the_inventory_is_complete_for_the_listing(self):
         self.assertEqual(set(INVENTORY), set(MARKETPLACE_REPOSITORIES.split()) and {r.split("/")[-1] for r in MARKETPLACE_REPOSITORIES.split()})
@@ -519,7 +523,8 @@ class RegistryInventoryTests(Base):
         self.assertFalse(ctx.cloud.runner.called("/usr/bin/crane", "copy"))
 
     def test_the_chart_tag_is_free_in_the_chart_repository(self):
-        self.assertNotIn("2026.10.4", INVENTORY["naya-helm-deployment"])
+        chart = yaml.safe_load((PLATFORM_CHART / "Chart.yaml").read_text())
+        self.assertNotIn(chart["version"], INVENTORY["naya-helm-deployment"])
 
 
 class KnativeRolloutTests(Base):

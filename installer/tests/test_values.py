@@ -11,7 +11,7 @@ from pathlib import Path
 import yaml
 
 from helpers import BASE_CHART, Base, FAKE_OUTPUTS, PLATFORM_CHART, RELEASE, ROOT, example, make_ctx, resolved
-from dial_install import charts, config, values
+from dial_install import charts, config, evaluation, values
 from dial_install.errors import InstallerError
 from dial_install.values import ConflictError, merge, placeholders, substitute
 
@@ -247,7 +247,10 @@ class BuiltValuesTests(Base):
         # Claude Sonnet 5 answers "`temperature` is deprecated for this model" (HTTP 400), so the UI must not send it
         self.assertEqual(model["features"], {"temperatureSupported": False})
         self.assertEqual(model["descriptionKeywords"], ["hidden"])      # the chat UI does not list the default model
-        self.assertEqual(list(config_json["keys"]), [self.ctx.secret["core_admin_api_key"]])
+        self.assertEqual(config_json["keys"], {
+            self.ctx.secret["core_admin_api_key"]: {"project": "DIAL Admin", "roles": ["admin"]},
+            evaluation.service_key(self.ctx): {"project": "DIAL Evaluation", "roles": ["default"]},
+        })
 
     def test_core_offers_the_agent_builder_application_type(self):
         config_json = json.loads(self.built["dial"]["core"]["secrets"]["aidial.config.json"])
@@ -369,6 +372,9 @@ class RealHelmTests(Base):
         self.assertIn(hosts["flows"], backend["CORS_ORIGINS"])
         self.assertEqual(env_of("dial-flows")["FLOWS_BACKEND_URL"], "https://" + hosts["flows-core"])
         self.assertEqual(env_of("dial-chat")["APP_FLOWS_API_BASE"], "http://dial-flows-core.dial.svc.cluster.local")
+        self.assertEqual(env_of("dial-chat")["APP_FLOWS_URL"], "https://" + hosts["flows"])
+        for deployment in ("dial-flows", "dial-flows-core"):
+            self.assertEqual(env_of(deployment)["DIAL_CHAT_URL"], "https://" + hosts["chat"])
         secret = next(d for d in docs if d["kind"] == "Secret" and d["metadata"]["name"] == "dial-flows-core")
         self.assertEqual(sorted(secret.get("stringData", secret.get("data", {}))), ["AUTH_COGNITO_SECRET", "AUTH_SESSION_SECRET", "DIAL_API_KEY"])
 
@@ -395,7 +401,7 @@ class RealHelmTests(Base):
 
     def test_admin_reads_core_in_the_schema_version_of_the_core_image(self):
         """Admin shows every model as OUT OF SYNC when CORE_CONFIG_VERSION is older than the dial-core it manages."""
-        core_server_version = {"2026.10.2": "0.45.7", "postgres-licensing-7": "0.45.7", "user-management-bootstrap-test-20261206-1": "0.45.7"}   # dial-core image tag -> server (config schema) version
+        core_server_version = {"2026.11.2": "0.45.7", "2026.10.2": "0.45.7", "postgres-licensing-7": "0.45.7", "user-management-bootstrap-test-20261206-1": "0.45.7"}   # dial-core image tag -> server (config schema) version
         tag = CHART_VALUES["dial"]["core"]["image"]["tag"]
         self.assertIn(tag, core_server_version, f"dial-core {tag}: add its server version to this table")
         env = CHART_VALUES["admin"]["backend"]["env"]
@@ -455,6 +461,54 @@ class RealHelmTests(Base):
             ann = ingress["metadata"]["annotations"]
             self.assertEqual(ann["alb.ingress.kubernetes.io/group.name"], "dial-acme")
             self.assertEqual(ann["alb.ingress.kubernetes.io/scheme"], "internal")
+
+    def test_evaluation_and_documents_work_with_user_management(self):
+        ctx = make_ctx(cfg=resolved(features={"user_management": True, "analytics": False,
+                                              "deployment_manager": False}))
+        _, docs = self.render_platform(ctx)
+        pods = {d["metadata"]["name"]: d["spec"]["template"]["spec"]
+                for d in docs if d["kind"] == "Deployment"}
+
+        def env(name):
+            return {item["name"]: item.get("value") for item in pods[name]["containers"][0]["env"]}
+
+        self.assertNotIn("dial-superset", pods)
+        self.assertNotIn("dial-deployment-manager", pods)
+        self.assertEqual(env("dial-frontend")["MCP_REGISTRY_ENABLED"], "false")
+        self.assertEqual(env("dial-core")["aidial.userManagement.enforceRequests"], "true")
+        for name in ("dial-chat", "dial-frontend", "dial-admin-backend"):
+            self.assertEqual(env(name)["USER_MANAGEMENT_ENFORCE_ACCESS"], "true")
+        self.assertEqual(env("dial-frontend")["RUNS_COMPARE_ENABLED"], "true")
+        self.assertEqual(env("dial-frontend")["DIAL_EVAL_API_URL"], "http://dial-ef-backend.dial.svc.cluster.local")
+        self.assertEqual(env("dial-ef-backend")["METRIC_PROVIDERS_DIAL_BASE_URL"],
+                         "http://dial-eval-metrics.dial.svc.cluster.local")
+        auth = json.loads(env("dial-ef-backend")["SPRING_APPLICATION_JSON"])
+        roles = auth["config"]["rest"]["security"]["default"]["allowedRoles"]
+        self.assertEqual(roles, env("dial-frontend")["ADMIN_ROLE_NAMES"])
+        self.assertIn("FULL_ADMIN", roles.split(","))
+        self.assertNotIn("user", roles.split(","))
+        self.assertIn("ConfigAdmin", auth["providers"]["cognito"]["allowedRoles"])
+        for name, secret in zip(("dial-ef-backend", "dial-eval-metrics"), evaluation.secret_documents(ctx)):
+            refs = pods[name]["containers"][0]["envFrom"]
+            self.assertIn(secret["metadata"]["name"], [r["secretRef"]["name"] for r in refs if "secretRef" in r])
+        self.assertEqual(env("dial-chat")["APP_QUICKAPPS_FILE_WORKSPACE_URL"],
+                         "http://dial-quickapps.dial.svc.cluster.local/v1/file-workspace")
+        self.assertEqual(env("dial-quickapps")["FILE_PROCESSING_URL"], "http://dial-file-processing.dial.svc.cluster.local")
+        self.assertIn("dial-file-processing", pods)
+
+    def test_python_pool_role_is_bound_to_the_controller(self):
+        _, docs = self.render_platform()
+        resources = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        core = resources["Deployment", "dial-core"]["spec"]["template"]["spec"]
+        env = {item["name"]: item.get("value") for item in core["containers"][0]["env"]}
+        self.assertEqual(env["aidial.codeInterpreter.poolEnabled"], "true")
+        self.assertEqual(env["aidial.codeInterpreter.poolAutoscalingEnabled"], "true")
+        self.assertIn("naya-dial-code-interpreter:", env["aidial.codeInterpreter.sessionImage"])
+        controller = resources["Deployment", "dial-app-controller"]["spec"]["template"]["spec"]
+        binding = resources["RoleBinding", "dial-interpreter-pool-access"]
+        self.assertEqual(binding["subjects"][0]["name"], controller["serviceAccountName"])
+        role = resources["Role", binding["roleRef"]["name"]]
+        self.assertIn({"apiGroups": ["metrics.k8s.io"], "resources": ["pods"], "verbs": ["get"]}, role["rules"])
 
     def test_rendered_components_exist(self):
         _, docs = self.render_platform()
@@ -564,7 +618,7 @@ if __name__ == "__main__":
 class MarketplaceListTests(Base):
     """The Marketplace requires every image the chart refers to in its delivery option, including components that are off by default."""
 
-    LIST = ROOT / "releases" / "2026.10.4-marketplace-uris.txt"
+    LIST = ROOT / "tests/fixtures/marketplace-2026.11.3.txt"
 
     def static_images(self):
         host = CHART_VALUES["installer"]["registry"].split("/")[0]
@@ -597,15 +651,25 @@ class MarketplaceListTests(Base):
     def test_every_image_in_values_is_in_the_list(self):
         self.assertEqual(sorted(self.static_images() - set(self.listed())), [])
 
-    def test_components_that_are_off_by_default_are_covered_too(self):
-        self.assertTrue(any("naya-dial-file-processing:" in ref for ref in self.listed()))
-        self.assertFalse(CHART_VALUES["file-processing"]["enabled"])
-
-    def test_the_list_holds_the_chart_and_nothing_that_is_unused(self):
+    def test_optional_and_enabled_components_are_in_the_listing(self):
         listed = self.listed()
-        self.assertTrue(listed[0].endswith("/naya-helm-deployment:2026.10.4"))
-        unused = self.vendor_images(listed[1:]) - self.static_images()
-        self.assertEqual(unused, set(), "listed images that no values.yaml entry refers to")
+        for name in ("file-processing", "evaluation-framework-backend", "evaluation-metrics", "deployment-manager"):
+            self.assertTrue(any(f"/naya-dial-{name}:" in ref for ref in listed), name)
+        self.assertTrue(CHART_VALUES["file-processing"]["enabled"])
+
+    def test_cilium_uses_the_published_release_sources_and_rag_is_separate(self):
+        from dial_install import cilium, releases
+
+        listed = self.listed()
+        registry = CHART_VALUES["installer"]["registry"]
+        self.assertEqual(listed[0], f"{registry}/naya-helm-deployment:2026.11.3")
+        ctx = make_ctx(cfg=resolved(kubernetes={"cni": "cilium"}), release=releases.from_local_chart(PLATFORM_CHART))
+        self.assertTrue(cilium.chart_path(ctx).is_file())
+        sources = {name: source for name, (source, _) in cilium.image_pairs(ctx).items()}
+        self.assertEqual(sources, {"agent": f"{registry}/naya-dial-cilium:2026.11.1",
+                                   "operator": f"{registry}/naya-dial-cilium-operator:2026.11.1"})
+        outside = self.vendor_images(listed[1:]) - self.static_images()
+        self.assertEqual(outside, set(sources.values()) | {f"{registry}/naya-dial-rag:2026.11.1"})
 
     def test_every_listed_reference_exists_in_the_registry_inventory(self):
         inventory = json.loads((ROOT / "tests" / "fixtures" / "registry-inventory.json").read_text())["repositories"]

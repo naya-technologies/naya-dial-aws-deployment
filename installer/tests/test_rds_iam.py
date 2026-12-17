@@ -12,7 +12,7 @@ from unittest import mock
 import yaml
 
 from helpers import Base, CHART_VALUES_TEXT, FAKE_OUTPUTS, PLATFORM_CHART, ROOT, make_ctx, resolved
-from dial_install import config, db_bootstrap, deploy, mirror, modules, values
+from dial_install import config, db_bootstrap, deploy, evaluation, mirror, modules, values
 from dial_install.errors import InstallerError
 from dial_install.runner import FakeRunner, Result
 from dial_install.schema import validate
@@ -192,13 +192,17 @@ class BootstrapJobTests(Base):
         self.assertFalse(db_bootstrap.requires_psql(ctx, effective))
         core = effective["dial"]["core"]["image"]
         expected = f"{core['registry']}/{core['repository']}:{core['tag']}"
-        rendered = db_bootstrap.manifests(ctx, "", core=True, admin=False, core_image=expected)
+        analytics = effective["superset"]["image"]
+        ef_image = f"{analytics['registry']}/{analytics['repository']}:{analytics['tag']}"
+        rendered = db_bootstrap.manifests(ctx, "", core=True, admin=False, core_image=expected, evaluation_image=ef_image)
         with mock.patch.object(db_bootstrap, "manifests", return_value=rendered) as manifests:
             self.run_bootstrap(ctx=ctx)
-        manifests.assert_called_once_with(ctx, "", core=True, admin=False, core_image=expected, evaluation_image=None)
+        manifests.assert_called_once_with(ctx, "", core=True, admin=False, core_image=expected, evaluation_image=ef_image)
         docs = rendered
         containers = docs["job"]["spec"]["template"]["spec"]["containers"]
-        self.assertEqual(len(containers), 1)
+        self.assertEqual([c["name"] for c in containers], ["core-licensing", "evaluation"])
+        self.assertEqual(containers[1]["image"], ef_image)
+        self.assertNotIn(evaluation.database_password(ctx), yaml.safe_dump(docs["job"]))
         container = containers[0]
         self.assertEqual(container["image"], expected)
         self.assertEqual(container["command"], ["java", "-cp", "/app/lib/*"])
@@ -269,10 +273,12 @@ class HookTests(Base):
     def module(self, ctx):
         return next(m for m in modules.select(ctx.cfg) if m.slot == "database")
 
-    def test_nothing_runs_when_neither_service_uses_iam(self):
+    def test_no_bootstrap_without_postgres_licensing_admin_iam_or_evaluation(self):
         ctx = make_ctx()
         chart = yaml.safe_load(CHART_VALUES_TEXT)
         chart["dial"]["core"]["env"].pop("aidial.licensing.store")
+        chart["ef-backend"]["enabled"] = False
+        chart["eval-metrics"]["enabled"] = False
         ctx.cloud.runner = FakeRunner({("helm", "show", "values"): Result(0, yaml.safe_dump(chart))})
         self.module(ctx).before_helm(ctx, lambda _m: None)
         self.assertEqual(ctx.cloud.runner.writes, [])

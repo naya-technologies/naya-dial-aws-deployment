@@ -135,7 +135,26 @@ dial:
       aidial.userManagement.cognito.userPoolId: 'PLACEHOLDER_COGNITO_USER_POOL_ID'
       aidial.userManagement.cognito.region: 'PLACEHOLDER_AWS_REGION'
       aidial.identityProviders.cognito.obfuscateUserEmail: "false"
+      aidial.databaseProvider.superset.baseUrl: '{{ if ne "PLACEHOLDER_ANALYTICS_ENABLED" "false" }}http://dial-superset.{{ .Release.Namespace }}.svc.cluster.local{{ end }}'
+      aidial.databaseProvider.superset.username: admin
+      aidial.codeInterpreter.checkPeriod: '10000'
+      aidial.codeInterpreter.controlTimeout: '2000'
+      aidial.codeInterpreter.poolAutoscalingEnabled: 'true'
+      aidial.codeInterpreter.poolEnabled: 'true'
+      aidial.codeInterpreter.poolEnv: '{"MAX_ACTIVE_SESSIONS":"8","MAX_CONCURRENT_EXECUTIONS":"1","MAX_QUEUE_SIZE":"8","QUEUE_WAIT_TIMEOUT":"15","KERNEL_STARTUP_TIMEOUT":"30","EXECUTION_TIMEOUT":"60","ORPHAN_SESSION_TTL":"900","CAPACITY_CPU_THRESHOLD_PERCENT":"87","CAPACITY_MEMORY_THRESHOLD_PERCENT":"87"}'
+      aidial.codeInterpreter.poolHosts: '{}'
+      aidial.codeInterpreter.poolIdleTimeout: '120000'
+      aidial.codeInterpreter.poolMaxSize: '4'
+      aidial.codeInterpreter.poolMinSize: '0'
+      aidial.codeInterpreter.poolName: interpreter-pool-v6
+      aidial.codeInterpreter.poolScaleCheckPeriod: '30000'
+      aidial.codeInterpreter.poolScaleDownStabilization: '300000'
+      aidial.codeInterpreter.poolScaleUpCooldown: '60000'
+      aidial.codeInterpreter.poolSize: '0'
+      aidial.codeInterpreter.poolTargetCpuPercent: '70'
+      aidial.codeInterpreter.requestTimeout: '120000'
       aidial.codeInterpreter.sessionImage: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-code-interpreter:2026.11.2
+      aidial.codeInterpreter.sessionTtl: '600000'
       aidial.config.files: '["/mnt/secrets-store/aidial.config.json", "/mnt/system-config/managed-model-chat.json"]'
       aidial.storage.provider: aws-s3
       aidial.managedSecrets.provider: aws
@@ -154,6 +173,7 @@ dial:
       aidial.identityProviders.cognito.issuerPattern: ^https:\/\/cognito-idp\.PLACEHOLDER_AWS_REGION\.amazonaws\.com.+$
       aidial.identityProviders.cognito.loggingKey: sub
     secrets:
+      aidial.databaseProvider.superset.password: 'PLACEHOLDER_SUPERSET_ADMIN_PASSWORD'
       aidial.identityProviders.cognito.loggingSalt: 'PLACEHOLDER_COGNITO_LOGGING_SALT'
       aidial.config.json: 'PLACEHOLDER_CORE_CONFIG_JSON'
         
@@ -223,6 +243,49 @@ dial:
               }
             }
           }
+    - apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata:
+        name: '{{ .Release.Name }}-interpreter-pool-access'
+        namespace: '{{ .Release.Namespace }}'
+      rules:
+      - apiGroups:
+        - serving.knative.dev
+        resources:
+        - services
+        verbs:
+        - get
+        - list
+        - watch
+        - create
+        - delete
+      - apiGroups:
+        - ''
+        resources:
+        - pods
+        verbs:
+        - get
+        - list
+        - delete
+      - apiGroups:
+        - metrics.k8s.io
+        resources:
+        - pods
+        verbs:
+        - get
+    - apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: '{{ .Release.Name }}-interpreter-pool-access'
+        namespace: '{{ .Release.Namespace }}'
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: Role
+        name: '{{ .Release.Name }}-interpreter-pool-access'
+      subjects:
+      - kind: ServiceAccount
+        name: '{{ .Release.Name }}-app-controller'
+        namespace: '{{ .Release.Namespace }}'
     extraVolumes:
     - name: managed-model-chat
       configMap:
@@ -277,6 +340,7 @@ dial:
     env:
       BFF_PORT: '3001'
       APP_MANAGED_CHAT_APPLICATION_ID: managed-model-chat
+      APP_QUICKAPPS_FILE_WORKSPACE_URL: "http://{{ .Release.Name }}-quickapps.{{ .Release.Namespace }}.svc.cluster.local/v1/file-workspace"
       APP_FLOWS_API_BASE: "http://{{ .Release.Name }}-flows-core.{{ .Release.Namespace }}.svc.cluster.local"
       APP_FLOWS_URL: 'https://PLACEHOLDER_FLOWS_PUBLIC_HOST'
       APP_DIAL_API_BASE: http://PLACEHOLDER_DIAL_RELEASE_NAME-core.dial.svc.cluster.local
@@ -683,6 +747,8 @@ admin:
       AUTH_IDTOKEN_PROVIDERS: cognito
       DEPLOYMENTS_ENABLED: 'PLACEHOLDER_DEPLOYMENT_MANAGER_ENABLED'
       MCP_REGISTRY_ENABLED: 'PLACEHOLDER_DEPLOYMENT_MANAGER_ENABLED'
+      DIAL_EVAL_API_URL: "http://{{ .Release.Name }}-ef-backend.{{ .Release.Namespace }}.svc.cluster.local"
+      RUNS_COMPARE_ENABLED: "true"
       DIAL_DEPLOYMENTS_API_URL: "http://dial-deployment-manager.{{ .Release.Namespace }}.svc.cluster.local"
     secrets:
       NEXTAUTH_SECRET: 'PLACEHOLDER_ADMIN_NEXTAUTH_SECRET'
@@ -785,7 +851,8 @@ quickapps:
     PY_INTERPRETER_CLIENT_TIMEOUT: "180"
     PY_INTERPRETER_CLIENT_MAX_RETRIES: "7"
     PY_INTERPRETER_ADDITIONAL_HANDLING_MODEL: "default.model"
-    DEFAULT_AGENT_MAX_ITERATIONS: "20"
+    DEFAULT_AGENT_MAX_ITERATIONS: "100"
+    FILE_PROCESSING_URL: "http://{{ .Release.Name }}-file-processing.{{ .Release.Namespace }}.svc.cluster.local"
     ANALYTICS_TOOLS_ENABLED: 'PLACEHOLDER_ANALYTICS_ENABLED'
     ANALYTICS_API_BASE: "http://dial-superset.{{ .Release.Namespace }}.svc.cluster.local"
     ANALYTICS_API_USERNAME: admin
@@ -992,13 +1059,11 @@ flows:
       memory: 256Mi
 
 file-processing:
-  # Opt in per product only after publishing the processor and QuickApps client.
-  enabled: false
+  enabled: true
   replicaCount: 1
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-file-processing
-    # Candidate artifact; this source declaration does not imply publication.
     tag: '2026.11.1'
     pullPolicy: IfNotPresent
   containerPorts:
@@ -1105,6 +1170,10 @@ app-controller:
     # Customer-specific registry for generated code-app images; override at runtime.
     APP_DOCKER_REGISTRY: PLACEHOLDER_APP_DOCKER_REGISTRY
     APP_DIAL_BASE_URL: "http://{{ .Release.Name }}-core.{{ .Release.Namespace }}.svc.cluster.local"
+    APP_SERVICE_CONTAINER_RESOURCES_REQUESTS_CPU: 500m
+    APP_SERVICE_CONTAINER_RESOURCES_REQUESTS_MEMORY: 1Gi
+    APP_SERVICE_CONTAINER_RESOURCES_LIMITS_CPU: 1000m
+    APP_SERVICE_CONTAINER_RESOURCES_LIMITS_MEMORY: 4Gi
     APP_BUILD_NAMESPACE: "{{ .Release.Namespace }}"
     APP_DEPLOY_NAMESPACE: "{{ .Release.Namespace }}"
     APP_DOCKER_REGISTRY_AUTH: ECR
@@ -1112,7 +1181,7 @@ app-controller:
     APP_TEMPLATE_IMAGE: "709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-app-builder-python:2026.11.1"
     APP_BUILDER_IMAGE: "709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-kaniko-executor:2026.11.1"
     APP_DEFAULT_RUNTIME: python3.12
-    SPRING_APPLICATION_JSON: '{"app":{"runtimes":{"[python3.8]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.8","profile":"python-pip"},"[python3.9]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.9","profile":"python-pip"},"[python3.10]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.10","profile":"python-pip"},"[python3.11]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.11","profile":"python-pip"},"[python3.12]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.12","profile":"python-pip"}}}}'
+    SPRING_APPLICATION_JSON: '{"app":{"service-config":{"spec":{"template":{"spec":{"nodeSelector":{"workload":"dynamic"},"tolerations":[{"key":"dedicated","operator":"Equal","value":"dynamic","effect":"NoSchedule"}]}}}},"runtimes":{"[python3.8]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.8","profile":"python-pip"},"[python3.9]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.9","profile":"python-pip"},"[python3.10]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.10","profile":"python-pip"},"[python3.11]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.11","profile":"python-pip"},"[python3.12]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.12","profile":"python-pip"}}}}'
     APP_IMAGE_NAME_FORMAT: "aidial/code-app"
 
 superset:
@@ -1525,3 +1594,142 @@ grafana:
   # plugins:
   #   - ae3e-plotly-panel
   #   - magnesium-wordcloud-panel
+
+ef-backend:
+  enabled: true
+  replicaCount: 1
+  image:
+    registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
+    repository: naya-technologies-by-epam/naya-dial-evaluation-framework-backend
+    tag: '2026.11.1'
+    pullPolicy: IfNotPresent
+  containerPorts:
+    http: 8080
+    metrics: 9464
+  service:
+    type: ClusterIP
+    ports:
+      http: 80
+  ingress:
+    enabled: false
+  nodeSelector:
+    workload: core
+  resources:
+    requests:
+      cpu: 250m
+      memory: 768Mi
+    limits:
+      cpu: '1'
+      memory: 1536Mi
+  # Provision dial_ef_meta and dial_ef_analytics, both owned by dial_ef. EF migrates their schemas.
+  # This namespace Secret supplies POSTGRES_META_DATASOURCE_PASSWORD, POSTGRES_ANALYTICS_DATASOURCE_PASSWORD
+  # and DIAL_EF_API_KEY (a registered service key for access to DIAL files).
+  extraEnvVarsSecret: '{{ .Release.Name }}-ef-backend-env'
+  env:
+    DIAL_CORE_URL: 'http://{{ .Release.Name }}-core.{{ .Release.Namespace }}.svc.cluster.local'
+    POSTGRES_META_DATASOURCE_URL: 'jdbc:postgresql://PLACEHOLDER_ADMIN_DB_HOST:5432/dial_ef_meta?sslmode=verify-full&sslrootcert=/certificates/aws-rds-bundle.crt'
+    POSTGRES_META_DATASOURCE_USERNAME: dial_ef
+    POSTGRES_ANALYTICS_DATASOURCE_URL: 'jdbc:postgresql://PLACEHOLDER_ADMIN_DB_HOST:5432/dial_ef_analytics?sslmode=verify-full&sslrootcert=/certificates/aws-rds-bundle.crt'
+    POSTGRES_ANALYTICS_DATASOURCE_USERNAME: dial_ef
+    METRIC_PROVIDERS_DIAL_BASE_URL: 'http://{{ .Release.Name }}-eval-metrics.{{ .Release.Namespace }}.svc.cluster.local'
+    METRIC_PROVIDERS_DIAL_ENABLED: 'true'
+    METRIC_PROVIDERS_SYNC_ENABLED: 'true'
+    METRIC_PROVIDERS_SYNC_CRON: '0 */5 * * * *'
+    OTEL_SDK_DISABLED: 'true'
+    JAVA_TOOL_OPTIONS: '-XX:MaxRAMPercentage=70.0 -Dtest-case.multi-turn.max-turns=24'
+    SPRING_APPLICATION_JSON: >-
+      {"config":{"rest":{"security":{"mode":"oidc","default":{"allowedRoles":"PLACEHOLDER_ADMIN_SIGNIN_GROUPS"},"api-key":{"enabled":false}}}},
+      "providers":{"cognito":{"issuer":"PLACEHOLDER_COGNITO_HOST","jwkSetUri":"PLACEHOLDER_COGNITO_JWKS_URL",
+      "audiences":["PLACEHOLDER_COGNITO_CLIENT_ID"],"roleClaims":["cognito:groups"],"allowedRoles":["admin","ConfigAdmin"],"principalClaim":"sub"}}}
+  extraVolumes:
+    - name: aws-rds-ca
+      configMap:
+        name: dial-admin-rds-ca
+  extraVolumeMounts:
+    - name: aws-rds-ca
+      mountPath: /certificates/aws-rds-bundle.crt
+      subPath: aws-rds-bundle.crt
+      readOnly: true
+  startupProbe:
+    enabled: true
+    httpGet:
+      path: /api/v1/health
+      port: http
+    initialDelaySeconds: 0
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 30
+  livenessProbe:
+    enabled: true
+    httpGet:
+      path: /api/v1/health/live
+      port: http
+  readinessProbe:
+    enabled: true
+    httpGet:
+      path: /api/v1/health/ready
+      port: http
+  networkPolicy:
+    enabled: true
+    allowExternal: false
+    allowExternalEgress: true
+    ingressNSMatchLabels:
+      kubernetes.io/metadata.name: '{{ .Release.Namespace }}'
+
+eval-metrics:
+  enabled: true
+  replicaCount: 1
+  image:
+    registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
+    repository: naya-technologies-by-epam/naya-dial-evaluation-metrics
+    tag: '2026.11.1'
+    pullPolicy: IfNotPresent
+  containerPorts:
+    http: 5000
+  service:
+    type: ClusterIP
+    ports:
+      http: 80
+  ingress:
+    enabled: false
+  nodeSelector:
+    workload: core
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: '1'
+      memory: 2Gi
+  # This namespace Secret supplies DIAL_API_KEY for the same service identity used by EF.
+  extraEnvVarsSecret: '{{ .Release.Name }}-eval-metrics-env'
+  env:
+    DIAL_URL: 'http://{{ .Release.Name }}-core.{{ .Release.Namespace }}.svc.cluster.local'
+    EVAL__METRICS__COMMON__SUPPORTED_MODELS: '["default.model"]'
+    EVAL__METRICS__COMMON__DEFAULT_MODEL: default.model
+  startupProbe:
+    enabled: true
+    httpGet:
+      path: /health
+      port: http
+    initialDelaySeconds: 0
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 30
+  livenessProbe:
+    enabled: true
+    httpGet:
+      path: /health
+      port: http
+  readinessProbe:
+    enabled: true
+    httpGet:
+      path: /health
+      port: http
+  networkPolicy:
+    enabled: true
+    allowExternal: false
+    allowExternalEgress: true
+    ingressPodMatchLabels:
+      app.kubernetes.io/name: ef-backend
+      app.kubernetes.io/instance: '{{ .Release.Name }}'
