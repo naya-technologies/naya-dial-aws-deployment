@@ -40,11 +40,11 @@ working examples are in [examples/](../examples/).
 | `kubernetes.admin_arns` | `[]` | IAM users/roles that get cluster-admin in addition to whoever installs. Later: `./dial-install grant-access <arn>`. |
 | `tags` | `{}` | Tags added to every AWS resource the installer creates (cost center, owner, ...). |
 | `sizing.node_groups.<group>` | from `installer.yaml` (core: 2 nodes) | Override `instance_type`, `min`, `desired`, `max` (and `disk_gb` for `core`). Groups: `core`, `dynamic`, `system`. |
-| `registry.source` | from `installer.yaml` | `oci://<registry host>/<repository prefix>`: where the platform chart and every product image are published. Change it to use another AWS account; nothing else names an account. |
-| `registry.provider` | `ecr-mirror` | `ecr-mirror` copies the product images into your private ECR at install and upgrade and the cluster pulls from there; `public` pulls straight from the Marketplace registry. |
+| `registry.source` | from `installer.yaml` | OCI host and path for the product chart and images. Separate infrastructure sources come from the release image list. |
+| `registry.provider` | `ecr-mirror` | `ecr-mirror` copies product images into your ECR. With `public`, pods pull product images directly. Infrastructure and the MCP proxy bases used by BuildKit still use your ECR. |
 | `features.analytics` | `true` | Superset, Grafana, InfluxDB. |
 | `features.deployment_manager` | `true` | The application deployment manager. |
-| `features.user_management` | `false` | Enable the Core user registry and admission checks. On a fresh install, set this to `true` to test signing in as the installer-created `admin@dial.ai` before creating any registry user or activating licenses. For an existing deployment, register approved users before enabling it. |
+| `features.user_management` | `true` for new 2026.12.1 installs | Enables the user registry and admission checks. Upgrades keep the installed setting when omitted. Register approved users before enabling this on a running installation. |
 | `features.desktop_app` | `false` | Support the DIAL Desktop application: `apply` creates its Cognito app client (public, no secret, authorization code flow, callbacks `nayadial://auth/callback` and `nayadial://auth/logout`, refresh token 30 days) and the chat is told its id (`/config.js` then contains `desktop.cognitoClientId`). Turning it on for an installed environment needs `./dial-install upgrade --with-infra`. See below. |
 | `power.schedule` | none | Sleep and wake automatically: `sleep`, `wake` (HH:MM), `days` (default `SUN-THU`), `timezone` (default `Asia/Jerusalem`). Without it the state machines `<name>-sleep` and `<name>-wake` exist and are started by hand. `power.enabled: false`: no sleep / wake control. `power.lambda_network`: `auto` (default), `vpc` or `public`, where its worker runs. See [SLEEP_WAKE.md](SLEEP_WAKE.md). |
 | `features.container_logs` | `true` | Send container logs and metrics to CloudWatch (Container Insights). |
@@ -100,12 +100,8 @@ The installer therefore creates the cluster in two steps (control plane, then Ci
 balancers at the nodes (NodePort services, `target-type: instance`), runs the webhooks that the control plane calls with
 host networking, keeps two system nodes, and leaves Container Insights off.
 
-Cilium's images are not in the Marketplace listing, by decision: whoever chooses Cilium provides access to its
-registry. The installer copies them from `quay.io/cilium` into your ECR (`naya-dial-cilium` and
-`naya-dial-cilium-operator`), so the machine that runs it needs internet access to `quay.io`; `check` verifies it.
-To use your own mirror, change the sources under `cilium.images` in `installer.yaml`. The Cilium chart itself is
-inside the installer package.
-
+With Cilium selected, the installer also stages the agent and operator in your ECR before starting workers.
+The installer package includes the Cilium chart. See [image prerequisites](PREREQUISITES.md).
 
 ## DIAL Desktop application
 

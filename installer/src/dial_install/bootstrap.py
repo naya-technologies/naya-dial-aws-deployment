@@ -13,8 +13,7 @@ from typing import Callable
 
 import yaml
 
-from . import ROOT, charts, cilium, deploy, mirror, tools
-from . import values as values_pkg
+from . import ROOT, charts, cilium, mirror, tools
 from .values import placeholders
 from . import screen
 from .context import Context
@@ -33,7 +32,7 @@ class Bootstrap:
 
     # ---- entry point ------------------------------------------------------
     def run(self) -> None:
-        self.images = mirror.addons(values_pkg.effective(self.ctx, deploy.chart_defaults(self.ctx)))
+        self.images = mirror.cluster_images(self.ctx)
         # The creator of the cluster is admin automatically. Whoever runs a later `apply` may be someone else
         # (another user, or an IAM Identity Center session in CloudShell), so that identity is granted too.
         from . import handoff
@@ -98,6 +97,8 @@ class Bootstrap:
             )
         self.say("  Installing Cluster Autoscaler")
         bundled = ROOT / "assets" / "charts" / f"cluster-autoscaler-{addon['chart_version']}.tgz"
+        if "images" in self.ctx.release and not bundled.is_file():
+            raise InstallerError(f"Missing bundled chart {bundled.name}.")
         source = [str(bundled)] if bundled.is_file() else [
             "cluster-autoscaler", "--repo", "https://kubernetes.github.io/autoscaler", "--version", addon["chart_version"]]
         self.cloud.helm(
@@ -126,14 +127,57 @@ class Bootstrap:
             "NAMESPACE": self.namespace,
             "STORAGE_CLASS_IS_DEFAULT": str(not has_default).lower(),
         })
+        values["appController"] = {"imageBuilds": self.ctx.release.get("code_apps", True)}
+        self._apply_base(values, install=True)
+        if not values["appController"]["imageBuilds"]:
+            self._check_build_permissions()
+
+    def _apply_base(self, values: dict, *, install: bool) -> None:
+        directory = charts.chart_dir("dial-cluster-base")
         handle, path = tempfile.mkstemp(prefix="dial-base-values-", suffix=".yaml")
         try:
             with os.fdopen(handle, "w", encoding="utf-8") as stream:
                 yaml.safe_dump(values, stream)
-            self.cloud.helm("upgrade", "--install", "dial-cluster-base", str(directory),
+            self.cloud.helm("upgrade", *(["--install"] if install else []), "dial-cluster-base", str(directory),
                             "--namespace", "kube-system", "--values", path, write=True, stream=True)
         finally:
             os.unlink(path)
+
+    def _can_build(self) -> bool:
+        """Kubernetes combines all grants, including bindings to service account groups."""
+        if self.cloud.runner.dry_run:
+            return False
+        subject = f"system:serviceaccount:{self.namespace}:dial-app-controller"
+        for resource in ("secrets", "jobs.batch"):
+            result = self.cloud.kubectl("auth", "can-i", "create", resource, "-n", self.namespace,
+                                        "--as", subject, "--as-group", "system:authenticated",
+                                        "--as-group", "system:serviceaccounts",
+                                        "--as-group", f"system:serviceaccounts:{self.namespace}", check=False)
+            if result.returncode == 0 and result.stdout.strip() == "yes":
+                return True
+            if result.returncode != 1 or result.stdout.split()[:1] != ["no"]:
+                raise InstallerError(f"Cannot check whether {subject} can create {resource}.",
+                                     "Run the installer as an administrator who can check service account permissions.")
+        return False
+
+    def _check_build_permissions(self) -> None:
+        if self._can_build():
+            raise InstallerError("App Controller can still create build Secrets or Jobs.",
+                                 "Check the other role bindings for dial-app-controller before continuing.")
+
+    def restrict_builds(self) -> None:
+        """Upgrades skip cluster bootstrap. Carry forward the installed base release's settings."""
+        if self.ctx.release.get("code_apps", True) or not self._can_build():
+            return
+        result = self.cloud.helm("get", "values", "dial-cluster-base", "-n", "kube-system", "-o", "json")
+        values = json.loads(result.stdout or "{}")
+        controller = values.setdefault("appController", {})
+        if values.get("namespace") != self.namespace or controller.get("serviceAccountName", "dial-app-controller") != "dial-app-controller":
+            raise InstallerError("The cluster prerequisites do not match the DIAL namespace or App Controller account.")
+        self.say("  Disabling new Code App builds in dial-cluster-base")
+        controller["imageBuilds"] = False
+        self._apply_base(values, install=False)
+        self._check_build_permissions()
 
     def knative_with_istio(self) -> None:
         knative = self.ctx.release["addons"]["knative"]["version"]
@@ -149,7 +193,8 @@ class Bootstrap:
         istio_manifest = mirror.redirect_istio(self.images["istio"], self._manifest(f"istio/istio-{istio}.yaml", None))
         self.cloud.kubectl("apply", "--server-side", "--force-conflicts", "-f", "-", write=True, input_text=istio_manifest)
 
-        self._apply_knative(knative, "net-istio.yaml", self._knative_url("net-istio", knative, "net-istio.yaml"))
+        net_istio = self.ctx.release["addons"]["knative"].get("net_istio_version", knative)
+        self._apply_knative(knative, "net-istio.yaml", self._knative_url("net-istio", net_istio, "net-istio.yaml"))
         knative_deployments = ["controller", "webhook", "activator", "autoscaler",
                                "net-istio-controller", "net-istio-webhook"]
         self._schedule(KNATIVE_NAMESPACE, knative_deployments, "system")
@@ -194,7 +239,7 @@ class Bootstrap:
         path = ROOT / "assets" / relative
         if path.is_file():
             return path.read_text(encoding="utf-8")
-        if not url:
+        if not url or "images" in self.ctx.release:
             raise InstallerError(f"This installer package does not include {relative}.",
                                  "Download the installer package built for this release.")
         self.say(f"    {relative} is not in the package; downloading {url}")

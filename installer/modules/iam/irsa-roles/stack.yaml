@@ -15,6 +15,10 @@ Parameters:
   DeploymentManagerRepositoryArn:
     Type: String
     Description: ARN of the fixed ECR repository used by Deployment Manager
+  McpProxyRepository:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9._/-]*/naya-dial-mcp-proxy$'
+    Description: Local ECR repository for the Alpine and Debian MCP proxy base images
   S3BucketName:
     Type: String
   RedisCacheArn:
@@ -261,6 +265,13 @@ Resources:
                   - 'ecr:PutImage'
                   - 'ecr:UploadLayerPart'
                 Resource: !Ref DeploymentManagerRepositoryArn
+              - Sid: ReadMcpProxyBaseImage
+                Effect: Allow
+                Action:
+                  - 'ecr:BatchCheckLayerAvailability'
+                  - 'ecr:BatchGetImage'
+                  - 'ecr:GetDownloadUrlForLayer'
+                Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${McpProxyRepository}'
 
   ALBControllerPolicy:
     Type: AWS::IAM::ManagedPolicy

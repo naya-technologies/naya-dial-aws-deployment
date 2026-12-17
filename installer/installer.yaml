@@ -7,7 +7,7 @@ helm_release:
 
 registry:
   # Where the platform chart and every product image are published: oci://<registry host>/<repository prefix>.
-  # To publish from another AWS account, change it here (or set `registry.source` in dial.yaml); nothing else mentions an account.
+  # registry.source can relocate the product registry independently of infrastructure.
   source: oci://709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam
 
 chart:
@@ -21,8 +21,8 @@ node_groups:
   dynamic: { instance_type: c6i.large,  min: 3, max: 3, desired: 3 }
   system:  { instance_type: c6i.large,  min: 1, max: 1, desired: 1 }
 
-# Cilium is an alternative network plugin (kubernetes.cni: cilium). Its images are not part of the Marketplace
-# listing; they are copied from `source` into your ECR as <registry.source>/<repository>:<version>.
+# Older releases read the Cilium sources below. Installer 2.1.0 resolves the images
+# of release 2026.12.1 from releases/2026.12.1.images.yaml.
 cilium:
   chart_version: 1.19.6
   version: v1.19.6

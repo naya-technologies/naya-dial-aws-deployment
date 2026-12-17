@@ -26,9 +26,23 @@ _SENSITIVE = re.compile(r"(secret|password|token|api_?key|signing|salt|database_
 
 
 # ---- inputs ---------------------------------------------------------------
-def prepare(ctx: Context) -> None:
+def prepare(ctx: Context, *, first_install: bool = False) -> None:
     """Resolve the values that only exist at runtime (Cognito client secrets) and the registrations of the installed add-ons."""
     from . import addons, users               # imported late: addons uses this module
+    # Older installations may have active users outside the registry. An upgrade or add-on
+    # must not enable admission enforcement for them solely because the fresh default changed.
+    if not first_install and ctx.cache.get("preserve_user_management") and not ctx.cloud.runner.dry_run:
+        live = live_values(ctx)
+        dial, admin = live.get("dial", {}), live.get("admin", {})
+        core = dial.get("core", {}).get("env", {})
+        settings = [core.get("aidial.userManagement.enabled", False), core.get("aidial.userManagement.enforceRequests")]
+        for component in (dial.get("chat", {}), admin.get("backend", {}), admin.get("frontend", {})):
+            settings.append(component.get("env", {}).get("USER_MANAGEMENT_ENFORCE_ACCESS"))
+        modes = {str(value).lower() for value in settings if value is not None}
+        if modes not in ({"true"}, {"false"}):
+            raise InstallerError("Installed user registry and admission settings differ.",
+                                 "Check existing users and explicitly set features.user_management before continuing.")
+        ctx.cfg["features"]["user_management"] = modes == {"true"}
     addons.remember_registrations(ctx)
     ctx.cache["bootstrap_admin_subject"] = users.bootstrap_subject(ctx)
     identity = ctx.outputs["identity"]

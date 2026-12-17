@@ -11,6 +11,7 @@ The result is merged over installer.yaml and handed to the rest of the installer
 from __future__ import annotations
 
 import copy
+import hashlib
 import re
 import tempfile
 from pathlib import Path
@@ -64,6 +65,15 @@ def validate(manifest: dict, origin: str) -> dict:
             f"Release {manifest['release']} needs dial-install {needed} or newer (this is {__version__}).",
             "Download the latest installer package and run the command again.",
         )
+    if "image_lock_sha256" in manifest:
+        version = str(manifest["release"])
+        if not _TAG.fullmatch(version):
+            raise InstallerError(f"Invalid release id in {origin}.")
+        path = RELEASES_DIR / f"{version}.images.yaml"
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != manifest["image_lock_sha256"]:
+            raise InstallerError(f"The image list for release {version} is missing or has changed.",
+                                 "Use the installer package supplied for that release.")
+        manifest = {**manifest, "images": load_yaml(path)}
     return manifest
 
 

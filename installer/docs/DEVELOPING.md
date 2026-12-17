@@ -130,18 +130,8 @@ Hardening backlog (needs a validated install first, because narrowing a policy c
 - Changing the instance type of an existing node group fails in CloudFormation (the node group has a fixed name, so the
   replacement collides). Create a new group or reinstall.
 - Cluster Autoscaler manages the `dynamic` node group only, by design; the other groups keep `min = max`.
-- Cilium images are not part of the Marketplace listing; the installer copies them from `quay.io/cilium`.
+- For release 2026.12.1 the Cilium agent and operator come from the pinned Artifacts inventory.
 - Several allowed source networks (`network.allowed_cidr`) are limited to five.
 
-Verified end to end on AWS: the chart and the images are pulled from the Marketplace registry, Aurora `15.13`, the
-`{{resolve:secretsmanager:...}}` password reference, Knative and Istio of the release, the Cognito group `admin` mapping
-to the role `admin`, both network plugins (VPC CNI and Cilium), and a clean installation in about 50 minutes.
-
-Image tags are verified against the registry inventory in `tests/fixtures/registry-inventory.json`
-(`tests/test_mirror.py::RegistryInventoryTests` checks every image the chart uses). Refresh the fixture when a release
-adds or renames images.
-
-Roadmap (the module boundaries already allow these without changing the core):
-
-- `database/external`, `cache/external`, `identity/oidc`.
-- Adopting an existing environment in place.
+Validate new installs on a clean cluster and upgrades from the previous release separately.
+A passing offline suite does not establish customer access to private registries.

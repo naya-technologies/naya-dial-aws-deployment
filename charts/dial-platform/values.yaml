@@ -5,7 +5,7 @@ adminRdsIam:
     key: aws-rds-bundle.crt
     file: files/aws-rds-global-bundle.pem
 
-# Read by dial-install for deployment settings and cluster add-on image pins.
+# Read by dial-install for platform settings and image mirroring.
 installer:
   # Use the Core image to run Flyway before deploying the workloads.
   coreDatabaseBootstrap: jdbc
@@ -48,19 +48,6 @@ installer:
                 mountPath: /certificates/aws-rds-bundle.crt
                 subPath: aws-rds-bundle.crt
                 readOnly: true
-  addons:
-    clusterAutoscaler: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-cluster-autoscaler:2026.11.1
-    istio:
-      pilot: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-istio-pilot:2026.11.1
-      proxy: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-istio-proxyv2:2026.11.1
-    knative:
-      serving-activator: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-knative-activator:2026.11.1
-      serving-autoscaler: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-knative-autoscaler:2026.11.1
-      serving-controller: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-knative-controller:2026.11.1
-      serving-webhook: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-knative-webhook:2026.11.1
-      serving-queue: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-knative-queue-proxy:2026.11.1
-      net-istio-controller: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-net-istio-controller:2026.11.1
-      net-istio-webhook: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-net-istio-webhook:2026.11.1
 
 global:
   region: 'PLACEHOLDER_AWS_REGION'
@@ -76,7 +63,7 @@ albcontroller:
     disableIngressValidation: true
   image:
     repository: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-alb-controllers
-    tag: '2026.11.1'
+    tag: '2026.12.1'
     pullPolicy: IfNotPresent
   serviceAccount:
     create: true
@@ -96,7 +83,7 @@ dial:
     image:
       registry: "709825985650.dkr.ecr.us-east-1.amazonaws.com"
       repository: naya-technologies-by-epam/naya-dial-core
-      tag: '2026.11.2'
+      tag: '2026.12.1'
     serviceAccount:
       create: true
       name: dial-core
@@ -125,6 +112,7 @@ dial:
       aidial.applications.controllerTimeout: '600000'
       aidial.applications.controllerEndpoint: 'http://{{ .Release.Name }}-app-controller.{{ .Release.Namespace }}.svc.cluster.local:80'
       aidial.access.admin.rules: 'PLACEHOLDER_CORE_ADMIN_RULES'
+      aidial.access.studio.allowedRoles: 'PLACEHOLDER_CORE_STUDIO_ROLES'
       aidial.userManagement.enabled: 'PLACEHOLDER_USER_MANAGEMENT_ENABLED'
       aidial.userManagement.enforceRequests: 'PLACEHOLDER_USER_MANAGEMENT_ENABLED'
       aidial.userManagement.bootstrapAdmin.issuer: 'PLACEHOLDER_COGNITO_HOST'
@@ -146,14 +134,14 @@ dial:
       aidial.codeInterpreter.poolIdleTimeout: '120000'
       aidial.codeInterpreter.poolMaxSize: '4'
       aidial.codeInterpreter.poolMinSize: '0'
-      aidial.codeInterpreter.poolName: interpreter-pool-v6
+      aidial.codeInterpreter.poolName: interpreter-pool-v7
       aidial.codeInterpreter.poolScaleCheckPeriod: '30000'
       aidial.codeInterpreter.poolScaleDownStabilization: '300000'
       aidial.codeInterpreter.poolScaleUpCooldown: '60000'
       aidial.codeInterpreter.poolSize: '0'
       aidial.codeInterpreter.poolTargetCpuPercent: '70'
       aidial.codeInterpreter.requestTimeout: '120000'
-      aidial.codeInterpreter.sessionImage: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-code-interpreter:2026.11.2
+      aidial.codeInterpreter.sessionImage: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-code-interpreter:2026.12.1
       aidial.codeInterpreter.sessionTtl: '600000'
       aidial.config.files: '["/mnt/secrets-store/aidial.config.json", "/mnt/system-config/managed-model-chat.json"]'
       aidial.storage.provider: aws-s3
@@ -183,7 +171,7 @@ dial:
       image:
         registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
         repository: naya-technologies-by-epam/naya-dial-realtime-analytics-vector
-        tag: '2026.11.1'
+        tag: '2026.12.1'
       extraVolumeMounts:
       - name: vector-data
         mountPath: /var/lib/vector
@@ -336,9 +324,14 @@ dial:
     image:
       registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
       repository: naya-technologies-by-epam/naya-dial-ui
-      tag: '2026.11.1'
+      tag: '2026.12.1'
     env:
       BFF_PORT: '3001'
+      APP_VERSION: '2026.12.1'
+      AUTH_COGNITO_ADMIN_ROLE_NAMES: 'PLACEHOLDER_ADMIN_SIGNIN_GROUPS'
+      APP_SPEECH_ENABLED: "false"
+      APP_TRANSCRIBE_ENABLED: "false"
+      APP_TTS_ENABLED: "false"
       APP_MANAGED_CHAT_APPLICATION_ID: managed-model-chat
       APP_QUICKAPPS_FILE_WORKSPACE_URL: "http://{{ .Release.Name }}-quickapps.{{ .Release.Namespace }}.svc.cluster.local/v1/file-workspace"
       APP_FLOWS_API_BASE: "http://{{ .Release.Name }}-flows-core.{{ .Release.Namespace }}.svc.cluster.local"
@@ -425,7 +418,7 @@ dial:
     image:
       registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
       repository: naya-technologies-by-epam/naya-dial-themes
-      tag: '2026.11.1'
+      tag: '2026.12.1'
     ingress:
       enabled: true
       ingressClassName: alb
@@ -466,9 +459,35 @@ dial:
     image:
       registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
       repository: naya-technologies-by-epam/naya-dial-bedrock
-      tag: '2026.11.1'
+      tag: '2026.12.1'
     env:
-      DIAL_URL: http://PLACEHOLDER_DIAL_RELEASE_NAME-core.dial.svc.cluster.local
+      DIAL_URL: "http://{{ .Release.Name }}-core.{{ .Release.Namespace }}.svc.cluster.local"
+      AWS_CONFIG_FILE: /etc/dial-bedrock-sdk/config
+      AWS_PROFILE: dial-transport
+      AWS_DEFAULT_REGION: 'PLACEHOLDER_AWS_REGION'
+    podSecurityContext:
+      sysctls:
+        - name: net.ipv4.tcp_keepalive_time
+          value: '45'
+    extraVolumes:
+      - name: bedrock-sdk-settings
+        configMap:
+          name: '{{ .Release.Name }}-bedrock-tcp-keepalive'
+    extraVolumeMounts:
+      - name: bedrock-sdk-settings
+        mountPath: /etc/dial-bedrock-sdk
+        readOnly: true
+    extraDeploy:
+      - apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: '{{ .Release.Name }}-bedrock-tcp-keepalive'
+          namespace: '{{ .Release.Namespace }}'
+        data:
+          config: |
+            [profile dial-transport]
+            region = PLACEHOLDER_AWS_REGION
+            tcp_keepalive = true
     resources:
       requests:
         cpu: "100m"
@@ -495,7 +514,7 @@ admin:
     image:
       registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
       repository: naya-technologies-by-epam/naya-dial-admin-backend
-      tag: '2026.11.2'
+      tag: '2026.12.1'
     replicaCount: 1
     containerPorts:
       http: 8080
@@ -618,6 +637,10 @@ admin:
       METRICS_STORAGE_ANALYTICS_MEASUREMENT: "analytics"
       METRICS_STORAGE_RATE_ANALYTICS_BUCKET: "dial-analytics"
       METRICS_STORAGE_RATE_ANALYTICS_MEASUREMENT: "rate_analytics"
+      METRICS_STORAGE_MCP_ANALYTICS_BUCKET: "dial-analytics"
+      METRICS_STORAGE_MCP_ANALYTICS_MEASUREMENT: "mcp_analytics"
+      METRICS_STORAGE_ROUTES_ANALYTICS_BUCKET: "dial-analytics"
+      METRICS_STORAGE_ROUTES_ANALYTICS_MEASUREMENT: "routes_analytics"
     extraEnvVars: []
     extraEnvVarsCM: ''
     extraEnvVarsSecret: ''
@@ -720,7 +743,7 @@ admin:
     image:
       registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
       repository: naya-technologies-by-epam/naya-dial-admin-frontend
-      tag: '2026.11.1'
+      tag: '2026.12.1'
       pullPolicy: Always
     resources:
       requests:
@@ -737,6 +760,7 @@ admin:
       USER_MANAGEMENT_ENFORCE_ACCESS: 'PLACEHOLDER_USER_MANAGEMENT_ENABLED'
       NEXTAUTH_URL: 'PLACEHOLDER_ADMIN_PUBLIC_URL'
       DIAL_ADMIN_API_URL: http://PLACEHOLDER_DIAL_RELEASE_NAME-admin-backend.dial.svc.cluster.local/
+      DIAL_CORE_API_URL: "http://{{ .Release.Name }}-core.{{ .Release.Namespace }}.svc.cluster.local"
       THEMES_CONFIG_URL: 'PLACEHOLDER_THEMES_PUBLIC_URL'
       ADMIN_ROLE_NAMES: 'PLACEHOLDER_ADMIN_SIGNIN_GROUPS'
       AUTH_COGNITO_CLIENT_ID: 'PLACEHOLDER_COGNITO_CLIENT_ID'
@@ -782,7 +806,7 @@ admin:
 influxdb:
   image:
     repository: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-influxdb
-    tag: '2026.11.2'
+    tag: '2026.12.1'
   readinessProbe:
     path: /ready
   resources:
@@ -811,7 +835,7 @@ realtime-analytics:
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-realtime-analytics
-    tag: '2026.11.1'
+    tag: '2026.12.1'
     pullPolicy: IfNotPresent
   containerPorts:
     http: 5000
@@ -832,7 +856,7 @@ quickapps:
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-quickapps-backend
-    tag: '2026.11.1'
+    tag: '2026.12.1'
     pullPolicy: IfNotPresent
   containerPorts:
     http: 5000
@@ -852,6 +876,11 @@ quickapps:
     PY_INTERPRETER_CLIENT_MAX_RETRIES: "7"
     PY_INTERPRETER_ADDITIONAL_HANDLING_MODEL: "default.model"
     DEFAULT_AGENT_MAX_ITERATIONS: "100"
+    ENABLE_PREVIEW_FEATURES: "true"
+    DEFAULT_TOOL_TIMEOUT_SECONDS: "900"
+    DOCUMENT_OBSERVATIONS_ENABLED: "true"
+    FILE_PROCESSING_MAX_SOURCE_BYTES: "104857600"
+    FILE_PROCESSING_TIMEOUT_SECONDS: "75"
     FILE_PROCESSING_URL: "http://{{ .Release.Name }}-file-processing.{{ .Release.Namespace }}.svc.cluster.local"
     ANALYTICS_TOOLS_ENABLED: 'PLACEHOLDER_ANALYTICS_ENABLED'
     ANALYTICS_API_BASE: "http://dial-superset.{{ .Release.Namespace }}.svc.cluster.local"
@@ -875,7 +904,7 @@ flows-core:
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-flows-backend
-    tag: '2026.11.2'
+    tag: '2026.12.1'
     pullPolicy: IfNotPresent
   containerPorts:
     http: 8000
@@ -983,7 +1012,7 @@ flows:
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-flows-frontend
-    tag: '2026.11.1'
+    tag: '2026.12.1'
     pullPolicy: IfNotPresent
   containerPorts:
     http: 3000
@@ -1064,7 +1093,7 @@ file-processing:
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-file-processing
-    tag: '2026.11.1'
+    tag: '2026.12.1'
     pullPolicy: IfNotPresent
   containerPorts:
     http: 5000
@@ -1152,7 +1181,7 @@ app-controller:
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-app-controller
-    tag: '2026.11.2'
+    tag: '2026.12.1'
     pullPolicy: IfNotPresent
   containerPorts:
     http: 8080
@@ -1167,7 +1196,7 @@ app-controller:
   autoscaling:
     enabled: false
   env:
-    # Customer-specific registry for generated code-app images; override at runtime.
+    # Required by App Controller for cleanup of existing applications.
     APP_DOCKER_REGISTRY: PLACEHOLDER_APP_DOCKER_REGISTRY
     APP_DIAL_BASE_URL: "http://{{ .Release.Name }}-core.{{ .Release.Namespace }}.svc.cluster.local"
     APP_SERVICE_CONTAINER_RESOURCES_REQUESTS_CPU: 500m
@@ -1178,10 +1207,7 @@ app-controller:
     APP_DEPLOY_NAMESPACE: "{{ .Release.Namespace }}"
     APP_DOCKER_REGISTRY_AUTH: ECR
     APP_AWS_REGION: 'PLACEHOLDER_AWS_REGION'
-    APP_TEMPLATE_IMAGE: "709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-app-builder-python:2026.11.1"
-    APP_BUILDER_IMAGE: "709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-kaniko-executor:2026.11.1"
-    APP_DEFAULT_RUNTIME: python3.12
-    SPRING_APPLICATION_JSON: '{"app":{"service-config":{"spec":{"template":{"spec":{"nodeSelector":{"workload":"dynamic"},"tolerations":[{"key":"dedicated","operator":"Equal","value":"dynamic","effect":"NoSchedule"}]}}}},"runtimes":{"[python3.8]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.8","profile":"python-pip"},"[python3.9]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.9","profile":"python-pip"},"[python3.10]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.10","profile":"python-pip"},"[python3.11]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.11","profile":"python-pip"},"[python3.12]":{"image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-python:2026.11.1-3.12","profile":"python-pip"}}}}'
+    SPRING_APPLICATION_JSON: '{"app":{"service-config":{"spec":{"template":{"spec":{"nodeSelector":{"workload":"dynamic"},"tolerations":[{"key":"dedicated","operator":"Equal","value":"dynamic","effect":"NoSchedule"}]}}}}}}'
     APP_IMAGE_NAME_FORMAT: "aidial/code-app"
 
 superset:
@@ -1191,7 +1217,7 @@ superset:
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-superset
-    tag: '2026.11.1'
+    tag: '2026.12.1'
     pullPolicy: IfNotPresent
   command:
     - /bin/bash
@@ -1246,6 +1272,8 @@ superset:
     ENABLE_PROXY_FIX: "true"
     PYTHONPATH: /app/pythonpath
     SUPERSET_ANALYTICS_API_ENABLED: "1"
+    SUPERSET_PUBLIC_BASE_URL: https://PLACEHOLDER_SUPERSET_PUBLIC_HOST
+    SUPERSET_EMBED_ALLOWED_DOMAINS: https://PLACEHOLDER_CHAT_PUBLIC_HOST
     SUPERSET_LOAD_EXAMPLES: "no"
     TALISMAN_ENABLED: "false"
   secrets:
@@ -1256,8 +1284,6 @@ superset:
     SUPERSET_METADATA_SCHEMA: superset
     SUPERSET_CACHE_REDIS_URL: PLACEHOLDER_SUPERSET_CACHE_REDIS_URL
     SUPERSET_CACHE_REDIS_CLUSTER_MODE: "true"
-  publicBaseUrl: https://PLACEHOLDER_SUPERSET_PUBLIC_HOST
-  embedAllowedDomains: https://PLACEHOLDER_CHAT_PUBLIC_HOST
   extraVolumeMounts:
     - name: superset-home
       mountPath: /app/superset_home
@@ -1359,7 +1385,7 @@ deployment-manager:
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-deployment-manager
-    tag: '2026.11.1'
+    tag: '2026.12.1'
     pullPolicy: IfNotPresent
   containerPorts:
     http: 8080
@@ -1419,7 +1445,7 @@ deployment-manager:
     K8S_KNATIVE_DEPLOYMENT_NAMESPACE: "{{ .Release.Namespace }}"
     K8S_NIM_ENABLED: "false"
     K8S_KSERVE_ENABLED: "false"
-    GIT_CLONE_IMAGE: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-git:2026.11.1
+    GIT_CLONE_IMAGE: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-git:2026.12.1
     NODE_POOL_DEFAULT: dynamic
     NODE_POOLS: |-
       - id: dynamic
@@ -1445,7 +1471,7 @@ deployment-manager:
     SPRING_FLYWAY_SCHEMAS: deployment_manager
     SPRING_FLYWAY_CREATE_SCHEMAS: "true"
     SPRING_APPLICATION_JSON: >-
-      {"providers":{"cognito":{"issuer":"PLACEHOLDER_COGNITO_HOST","jwkSetUri":"PLACEHOLDER_COGNITO_JWKS_URL","principalClaim":"sub","audiences":["PLACEHOLDER_COGNITO_CLIENT_ID"],"roleClaims":["cognito:groups"],"emailClaims":["email"],"rolesMapping":"{\"PLACEHOLDER_ADMIN_GROUP\":[\"FULL_ADMIN\"],\"ConfigAdmin\":[\"FULL_ADMIN\"]}"}},"app":{"builder-root-image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-buildkit:2026.11.1","builder-rootless-image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-buildkit:2026.11.1-rootless","analyser-image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-syft:2026.11.2","copy-image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-skopeo:2026.11.1","builder-job-config":{"spec":{"template":{"spec":{"nodeSelector":{"workload":"dynamic"},"tolerations":[{"key":"dedicated","operator":"Equal","value":"dynamic","effect":"NoSchedule"}]}}}},"analyzer-job-config":{"spec":{"template":{"spec":{"nodeSelector":{"workload":"dynamic"},"tolerations":[{"key":"dedicated","operator":"Equal","value":"dynamic","effect":"NoSchedule"}]}}}},"copy-image-job-config":{"spec":{"template":{"spec":{"nodeSelector":{"workload":"dynamic"},"tolerations":[{"key":"dedicated","operator":"Equal","value":"dynamic","effect":"NoSchedule"}]}}}},"build":{"mcp-proxy":{"images":{"alpine":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-mcp-proxy:2026.11.2-alpine","debian":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-mcp-proxy:2026.11.2-debian"}}}}}
+      {"providers":{"cognito":{"issuer":"PLACEHOLDER_COGNITO_HOST","jwkSetUri":"PLACEHOLDER_COGNITO_JWKS_URL","principalClaim":"sub","audiences":["PLACEHOLDER_COGNITO_CLIENT_ID"],"roleClaims":["cognito:groups"],"emailClaims":["email"],"rolesMapping":"{\"PLACEHOLDER_ADMIN_GROUP\":[\"FULL_ADMIN\"],\"ConfigAdmin\":[\"FULL_ADMIN\"]}"}},"app":{"builder-root-image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-buildkit:2026.12.1","builder-rootless-image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-buildkit:2026.12.1-rootless","analyser-image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-syft:2026.12.1","copy-image":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-skopeo:2026.12.1","builder-job-config":{"spec":{"template":{"spec":{"nodeSelector":{"workload":"dynamic"},"tolerations":[{"key":"dedicated","operator":"Equal","value":"dynamic","effect":"NoSchedule"}]}}}},"analyzer-job-config":{"spec":{"template":{"spec":{"nodeSelector":{"workload":"dynamic"},"tolerations":[{"key":"dedicated","operator":"Equal","value":"dynamic","effect":"NoSchedule"}]}}}},"copy-image-job-config":{"spec":{"template":{"spec":{"nodeSelector":{"workload":"dynamic"},"tolerations":[{"key":"dedicated","operator":"Equal","value":"dynamic","effect":"NoSchedule"}]}}}},"build":{"mcp-proxy":{"images":{"alpine":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-mcp-proxy:2026.12.1-alpine","debian":"709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-mcp-proxy:2026.12.1-debian"}}}}}
   secrets:
     POSTGRES_DATASOURCE_PASSWORD: PLACEHOLDER_ADMIN_DB_PASSWORD
   networkPolicy:
@@ -1474,6 +1500,9 @@ deployment-manager:
         - apiGroups: [""]
           resources: [pods, pods/log, events]
           verbs: [get, list, watch, delete]
+        - apiGroups: [metrics.k8s.io]
+          resources: [pods]
+          verbs: [list]
         - apiGroups: [""]
           resources: [secrets, configmaps]
           verbs: [get, list, watch, create, update, patch, delete]
@@ -1505,13 +1534,13 @@ grafana:
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-grafana
-    tag: '2026.11.1'
+    tag: '2026.12.1'
   initChownData:
     enabled: true
     image:
       registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
       repository: naya-technologies-by-epam/naya-dial-busybox
-      tag: '2026.11.1'
+      tag: '2026.12.1'
   testFramework:
     enabled: false
   resources:
@@ -1601,7 +1630,7 @@ ef-backend:
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-evaluation-framework-backend
-    tag: '2026.11.1'
+    tag: '2026.12.1'
     pullPolicy: IfNotPresent
   containerPorts:
     http: 8080
@@ -1682,7 +1711,7 @@ eval-metrics:
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-evaluation-metrics
-    tag: '2026.11.1'
+    tag: '2026.12.1'
     pullPolicy: IfNotPresent
   containerPorts:
     http: 5000

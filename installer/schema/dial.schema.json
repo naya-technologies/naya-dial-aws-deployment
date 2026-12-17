@@ -481,8 +481,8 @@
         },
         "user_management": {
           "type": "boolean",
-          "default": false,
-          "description": "Enable the DIAL user registry and enforce registered-user access."
+          "default": true,
+          "description": "Use registered-user access on fresh installs. Omit on upgrade to retain the installed setting."
         },
         "desktop_app": {
           "type": "boolean",

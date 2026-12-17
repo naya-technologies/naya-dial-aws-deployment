@@ -6,20 +6,26 @@ from pathlib import Path
 
 import yaml
 
-from helpers import Base, CHART_VALUES_TEXT, RELEASE, ROOT, make_ctx
-from dial_install import mirror, tools, values
+from helpers import Base, PLATFORM_CHART, ROOT, make_ctx
+from dial_install import mirror, releases, tools
 
-CHART_VALUES = yaml.safe_load(CHART_VALUES_TEXT)
+RELEASE = releases.from_local_chart(PLATFORM_CHART)
 
 
 class PackagedAssetsTests(Base):
-    def test_every_asset_named_by_the_release_exists(self):
-        addons = RELEASE["addons"]
-        knative = ROOT / "assets" / "knative" / addons["knative"]["version"]
-        for name in ("serving-crds.yaml", "serving-core.yaml", "net-istio.yaml"):
-            self.assertTrue((knative / name).is_file(), name)
-        self.assertTrue((ROOT / "assets" / "istio" / f"istio-{addons['istio']['version']}.yaml").is_file())
-        self.assertTrue((ROOT / "assets" / "charts" / f"cluster-autoscaler-{addons['cluster_autoscaler']['chart_version']}.tgz").is_file())
+    def test_assets_exist_for_the_local_chart_and_all_bundled_releases(self):
+        defaults = releases.load_defaults()
+        bundled = [releases.merge(defaults, releases.load_bundled(version)) for version in releases.bundled_ids()]
+        for release in [RELEASE, *bundled]:
+            with self.subTest(release=release["release"]):
+                addons = release["addons"]
+                knative = ROOT / "assets" / "knative" / addons["knative"]["version"]
+                for name in ("serving-crds.yaml", "serving-core.yaml", "net-istio.yaml"):
+                    self.assertTrue((knative / name).is_file(), name)
+                self.assertTrue((ROOT / "assets" / "istio" / f"istio-{addons['istio']['version']}.yaml").is_file())
+                charts = ROOT / "assets" / "charts"
+                self.assertTrue((charts / f"cluster-autoscaler-{addons['cluster_autoscaler']['chart_version']}.tgz").is_file())
+                self.assertTrue((charts / f"cilium-{release['cilium']['chart_version']}.tgz").is_file())
 
     def test_istio_gateway_load_balancer_is_internal_and_left_to_the_aws_controller(self):
         """Without `type: external` Kubernetes tries to build a Classic load balancer itself and rejects the
@@ -50,46 +56,81 @@ class PackagedAssetsTests(Base):
                        if d and d["kind"] == "Service" and d["metadata"]["name"] == "istio-ingressgateway")
         self.assertEqual(service["metadata"]["annotations"], wanted)
 
-    def test_knative_manifests_leave_no_upstream_image_after_redirect(self):
-        images = mirror.addons(values.effective(make_ctx(), CHART_VALUES))["knative"]
-        directory = ROOT / "assets" / "knative" / RELEASE["addons"]["knative"]["version"]
-        for name in ("serving-core.yaml", "net-istio.yaml"):
+    def test_knative_serving_and_net_istio_match_their_releases_and_pinned_images(self):
+        images = mirror.cluster_images(make_ctx(release=RELEASE))["knative"]
+        knative = RELEASE["addons"]["knative"]
+        directory = ROOT / "assets" / "knative" / knative["version"]
+        used = []
+        for name in ("serving-crds.yaml", "serving-core.yaml", "net-istio.yaml"):
+            version = knative["net_istio_version"] if name == "net-istio.yaml" else knative["version"]
             out = mirror.redirect_knative(images, (directory / name).read_text())
             self.assertNotIn("gcr.io", out, name)
-            self.assertNotIn("@sha256", out.replace("@sha256:" + "0" * 64, ""), name)
-
-    def test_every_knative_image_the_chart_pins_is_used_by_the_manifests(self):
-        images = mirror.addons(values.effective(make_ctx(), CHART_VALUES))["knative"]
-        directory = ROOT / "assets" / "knative" / RELEASE["addons"]["knative"]["version"]
-        used = set()
-        for name in ("serving-core.yaml", "net-istio.yaml"):
-            for ref in images.values():
-                if ref in mirror.redirect_knative(images, (directory / name).read_text()):
-                    used.add(ref)
-        self.assertEqual(used, set(images.values()))
+            documents = [doc for doc in yaml.safe_load_all(out) if doc]
+            versions = {doc["metadata"].get("labels", {}).get("app.kubernetes.io/version") for doc in documents}
+            self.assertEqual(versions - {None}, {version.removeprefix("knative-v")}, name)
+            for doc in documents:
+                if doc["kind"] == "Deployment":
+                    pod = doc["spec"]["template"]["spec"]
+                    used.extend(c["image"] for c in pod.get("initContainers", []) + pod["containers"])
+                elif doc["kind"] == "Image":
+                    used.append(doc["spec"]["image"])
+                elif doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "config-deployment":
+                    used.append(doc["data"]["queue-sidecar-image"])
+        # The queue proxy is used by both the image cache and the sidecar injector.
+        self.assertCountEqual(used, [*images.values(), images["serving-queue"]])
 
     def test_istio_asset_has_exactly_the_tokens_the_installer_replaces(self):
         text = (ROOT / "assets" / "istio" / f"istio-{RELEASE['addons']['istio']['version']}.yaml").read_text()
         self.assertEqual(set(re.findall(r"registry\.invalid/[a-z-]+", text)), {"registry.invalid/dial-hub"})
         for token in ("dial-image-tag", "dial-pilot-image", "dial-proxy-image"):
             self.assertIn(token, text)
-        kinds = {d["kind"] for d in yaml.safe_load_all(text) if d}
+        documents = [doc for doc in yaml.safe_load_all(text) if doc]
+        versions = {doc["metadata"]["labels"]["app.kubernetes.io/version"] for doc in documents}
+        self.assertEqual(versions, {RELEASE["addons"]["istio"]["version"]})
+        kinds = {d["kind"] for d in documents}
         self.assertIn("CustomResourceDefinition", kinds)
         self.assertIn("Deployment", kinds)
 
-    def test_istio_workloads_are_scheduled_on_the_dynamic_node_group(self):
+    def test_istio_workloads_and_injector_use_the_pinned_images(self):
+        images = mirror.cluster_images(make_ctx(release=RELEASE))["istio"]
         text = (ROOT / "assets" / "istio" / f"istio-{RELEASE['addons']['istio']['version']}.yaml").read_text()
-        for item in yaml.safe_load_all(text):
-            if item and item["kind"] == "Deployment":
-                self.assertEqual(item["spec"]["template"]["spec"]["nodeSelector"], {"workload": "dynamic"}, item["metadata"]["name"])
+        out = mirror.redirect_istio(images, text)
+        documents = [doc for doc in yaml.safe_load_all(out) if doc]
+        workloads = {}
+        for doc in documents:
+            if doc["kind"] == "Deployment":
+                pod = doc["spec"]["template"]["spec"]
+                self.assertEqual(pod["nodeSelector"], {"workload": "dynamic"}, doc["metadata"]["name"])
+                workloads[doc["metadata"]["name"]] = [c["image"] for c in pod.get("initContainers", []) + pod["containers"]]
+        self.assertEqual(workloads, {"istiod": [images["pilot"]], "istio-ingressgateway": [images["proxy"]]})
+        injector = next(doc["data"] for doc in documents
+                        if doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "istio-sidecar-injector")
+        settings = yaml.safe_load(injector["values"])["global"]
+        self.assertFalse(settings["variant"])  # The pinned image tag already includes its variant.
+        for role in ("proxy", "proxy_init"):
+            self.assertEqual(f"{settings['hub']}/{settings[role]['image']}:{settings['tag']}", images["proxy"])
+        config = yaml.safe_load(injector["config"])
+        self.assertEqual(config["defaultTemplates"], ["sidecar"])
+        self.assertIn(f"image: {images['busybox']}", config["templates"]["grpc-simple"])
+        self.assertNotIn("image: busybox:", out)
 
     def test_the_installer_never_downloads_when_the_package_carries_the_file(self):
         from dial_install.bootstrap import Bootstrap
         from unittest import mock
         with mock.patch.object(tools, "download_text", side_effect=AssertionError("download")):
-            bootstrap = Bootstrap(make_ctx(), lambda _m: None)
-            text = bootstrap._manifest("knative/knative-v1.21.0/serving-core.yaml", "https://example.invalid/x")
+            bootstrap = Bootstrap(make_ctx(release=RELEASE), lambda _m: None)
+            knative = RELEASE["addons"]["knative"]["version"]
+            text = bootstrap._manifest(f"knative/{knative}/serving-core.yaml", "https://example.invalid/x")
         self.assertIn("knative-serving", text)
+
+    def test_missing_pinned_knative_manifest_is_not_downloaded(self):
+        from dial_install.bootstrap import Bootstrap
+        from dial_install.errors import InstallerError
+        from unittest import mock
+        bootstrap = Bootstrap(make_ctx(release=RELEASE), lambda _m: None)
+        with mock.patch.object(tools, "download_text", side_effect=AssertionError("download")):
+            with self.assertRaisesRegex(InstallerError, "net-istio.yaml"):
+                bootstrap._manifest("knative/missing/net-istio.yaml", "https://example.invalid/net-istio.yaml")
 
     def test_an_asset_missing_from_the_package_is_a_clear_error(self):
         from dial_install.bootstrap import Bootstrap

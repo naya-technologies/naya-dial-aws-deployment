@@ -144,6 +144,13 @@ def latest_version(ctx: Context, entry: dict) -> str:
     return versions[-1][1]
 
 
+def _check_pinned_version(entry: dict, version: str) -> None:
+    """A digest for an image tagged with the add-on version binds that version, including across a handoff."""
+    if version != str(entry["version"]) and any(image.get("digest") and not image.get("tag") for image in entry["images"]):
+        raise InstallerError(f"{entry['display_name']} is pinned to {entry['version']} in this package.",
+                             "Omit --version or use an installer package that contains the requested version.")
+
+
 def pin(ctx: Context, entry: dict, requested: str | None = None) -> dict:
     """The entry with its version fixed: the one asked for, else the catalog's, and `latest` is looked up in the registry now."""
     memo = ctx.cache.setdefault("addon_versions", {})
@@ -152,6 +159,7 @@ def pin(ctx: Context, entry: dict, requested: str | None = None) -> dict:
         version = str(requested or entry["version"])
         if not _TAG.match(version):
             raise InstallerError(f"'{version}' is not a valid version.", "Use a tag of the registry, for example 2026.11.1.")
+        _check_pinned_version(entry, version)
         memo[key] = latest_version(ctx, entry) if version == "latest" else version
     return {**entry, "version": memo[key]}
 
@@ -260,8 +268,14 @@ def check_attachments(ctx: Context, entry: dict, options: dict[str, str], states
 
 # ---- values ----------------------------------------------------------------------------------------------------
 def image_registry(ctx: Context, entry: dict) -> str:
-    """Where the cluster pulls the add-on's images from: the customer's ECR when images are mirrored, else Naya's registry."""
-    return mirror.target_host(ctx) if ctx.cfg["registry"]["provider"] == "ecr-mirror" else entry["source"]["registry"]
+    """Private add-on images must be verified and copied to the customer's ECR before the cluster can use them."""
+    if ctx.cfg["registry"]["provider"] == "ecr-mirror":
+        return mirror.target_host(ctx)
+    source = entry["source"]["registry"]
+    if not mirror.is_public_registry(source):
+        raise InstallerError(f"{entry['display_name']} requires a private image from {source}.",
+                             "Set registry.provider: ecr-mirror in dial.yaml and request pull access from Naya.")
+    return source
 
 
 _PATTERNS = {                       # how each built-in setting must look (catalog options may give their own `pattern`)
@@ -410,36 +424,19 @@ def _service(ctx: Context, entry: dict) -> str:
 # ---- steps -------------------------------------------------------------------------------------------------------
 def copy_images(ctx: Context, entry: dict, say: Say) -> None:
     if ctx.cfg["registry"]["provider"] != "ecr-mirror":
-        say("  registry.provider is `public`: the cluster pulls the images directly, nothing to copy.")
+        source = image_registry(ctx, entry)
+        say(f"  registry.provider is `public`: the cluster pulls directly from {source}, nothing to copy.")
         return
-    check_digests(ctx, entry)
     pairs = source_images(entry)
+    digests = {source: image["digest"] for (source, _), image in zip(pairs, entry["images"]) if image.get("digest")}
     say(f"  Copying {len(pairs)} image(s) from {entry['source']['registry']} into your registry")
     copied, skipped = mirror.copy_pairs(
         ctx, pairs, lambda text: say("  " + text.strip()), source_hosts=(entry["source"]["registry"],),
+        expected_digests=digests,
         hint=f"The images of {entry['display_name']} {entry['version']} are in Naya's registry "
              f"({entry['source']['registry']}). Check that this machine can reach it (for a private registry, that your AWS account is allowed to pull "
              "from it: ask Naya) and that this version has been published; then run the command again.")
     say(f"  {copied} copied, {skipped} already there")
-
-
-def check_digests(ctx: Context, entry: dict) -> None:
-    """Images pinned by digest in the catalog: the tag must still point at exactly that image."""
-    pinned = [image for image in entry["images"] if image.get("digest")]
-    if not pinned or ctx.cloud.runner.dry_run:
-        return
-    host = entry["source"]["registry"]
-    config_dir = mirror._docker_config(ctx, [host])
-    try:
-        for image in pinned:
-            reference = f"{host}/{image['repository']}:{image_tag(entry, image)}"
-            found = ctx.cloud.runner.run([mirror.crane_path(ctx), "digest", reference], check=False,
-                                         env={"DOCKER_CONFIG": str(config_dir)}).stdout.strip()
-            if found != image["digest"]:
-                raise InstallerError(f"{reference} is not the image this installer was tested with.",
-                                     f"Expected {image['digest']}, the registry has {found or 'nothing'}. Nothing was installed.")
-    finally:
-        shutil.rmtree(config_dir, ignore_errors=True)
 
 
 # ---- the add-on's own node group ---------------------------------------------------------------------------------
@@ -585,7 +582,7 @@ def require_platform(ctx: Context) -> None:
             return
         raise InstallerError("DIAL is not installed in this cluster yet.", "Run `./dial-install apply` first.")
     target = ctx.release["chart"]["version"]
-    if not ctx.cache.get("local_chart") and current["chart_version"] != target:
+    if current["chart_version"] != target:
         raise InstallerError(
             f"The installed platform is {current['chart']}, but this configuration selects release {target}.",
             "Run `./dial-install upgrade` first, or set `release:` in dial.yaml to the installed release.")
@@ -770,6 +767,7 @@ def remove_steps(ctx: Context, name: str, say: Say, facts: dict, keep_images: bo
 
 def _from_facts(ctx: Context, entry: dict, facts: dict) -> tuple[dict, dict[str, str]]:
     """The pinned entry and the settings decided by an earlier step; the stack outputs it saw become known here too."""
+    _check_pinned_version(entry, facts["version"])
     if facts.get("stack_outputs"):
         ctx.cache.setdefault("addon_stack_outputs", {})[entry["id"]] = facts["stack_outputs"]
     return {**entry, "version": facts["version"]}, dict(facts["options"])

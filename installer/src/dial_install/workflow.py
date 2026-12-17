@@ -13,7 +13,7 @@ from .bootstrap import Bootstrap
 from .cloud import Cloud
 from .context import Context
 from .errors import InstallerError
-from .findings import FAIL, Finding, blocking, ok, render
+from .findings import FAIL, Finding, blocking, fail, ok, render
 from .modules import Module
 from .runner import Runner
 
@@ -48,14 +48,19 @@ def build_context(options: Options, runner: Runner) -> tuple[Context, list[Modul
     if options.chart_path:                      # vendor pre-publish check: the chart and its release.yaml are local
         release = releases.from_local_chart(options.chart_path, source)
     else:
+        requested = releases.normalize(options.release or raw.get("release") or "latest")
         try:
-            release = releases.resolve(options.release or raw.get("release"), cloud,
+            release = releases.resolve(requested, cloud,
                                        login=lambda: deploy.registry_login(cloud, repository), source=source)
         except InstallerError:
+            if requested == "latest" or requested in releases.bundled_ids():
+                raise  # A damaged bundled release cannot be repaired with an older saved chart.
             saved = handoff.saved_chart_dir(cloud, raw["name"], raw["aws"]["region"])    # inside a closed VPC: the kept chart
             if saved is None:
                 raise
             release = releases.from_local_chart(saved, source)
+            if release["release"] != requested or config.load_yaml(saved / "Chart.yaml")["version"] != requested:
+                raise InstallerError(f"The saved chart does not match requested release {requested}.")
             options = dataclasses.replace(options, chart_path=saved)
     resolved = config.resolve(raw, release)
     problems = config.semantic_errors(resolved)
@@ -69,6 +74,7 @@ def build_context(options: Options, runner: Runner) -> tuple[Context, list[Modul
     if options.chart_path:
         ctx.cache["local_chart"] = options.chart_path
     ctx.cache["allow_missing_images"] = options.allow_missing_images
+    ctx.cache["preserve_user_management"] = "user_management" not in raw.get("features", {})
     ctx.cache["output_dir"] = options.config_path.resolve().parent        # where files for the customer (the Desktop connection file) go
     return ctx, selected
 
@@ -109,6 +115,11 @@ def collect_findings(ctx: Context, modules: list[Module], *, with_chart: bool = 
         if module.slot == "registry" and any(f.level == FAIL for f in chart):
             continue                          # the image list comes from the chart; nothing to check without it
         findings += module.check(ctx)
+    if "images" in ctx.release and with_chart and not blocking(findings):
+        try:
+            mirror.check_artifacts(ctx)
+        except InstallerError as error:
+            findings.append(fail("registry", error.message, error.hint))
     findings += infra.template_size_findings(modules)
     findings += infra.state_findings(ctx, modules)
     return findings
@@ -170,20 +181,23 @@ def cmd_mirror(options: Options, runner: Runner, say: Say) -> int:
     for example AWS CloudShell, before or while the infrastructure is being created."""
     ctx, modules = build_context(options, runner)
     module = next((m for m in modules if m.slot == "registry" and m.has_hook("before_platform")), None)
-    if module is None:
+    if "images" not in ctx.release and ctx.cfg["registry"]["provider"] == "public":
         say("registry.provider is `public`: there is nothing to copy.")
         return 0
     chart_findings = checks.chart_findings(ctx)
-    problems = blocking(chart_findings) or blocking(module.check(ctx))
+    problems = blocking(chart_findings) or (blocking(module.check(ctx)) if module else [])
     if problems:
         for finding in problems:
             say(render(finding))
         return 1
     deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
-    if ctx.cfg["kubernetes"]["cni"] == "cilium":              # not product images, but needed first, and small
-        copied, skipped = mirror.copy_pairs(ctx, list(cilium_mod.image_pairs(ctx).values()), say)
+    if ctx.cfg["kubernetes"]["cni"] == "cilium":
+        copied, skipped = cilium_mod.copy_images(ctx, say)
         say(f"  Cilium images: {copied} copied, {skipped} already present")
-    module.before_platform(ctx, say)
+    if "images" in ctx.release:
+        mirror.copy_artifacts(ctx, say)
+    if module is not None:
+        module.before_platform(ctx, say)
     say("\nImages are in your registry. Run `./dial-install apply` to continue.")
     return 0
 
@@ -357,7 +371,9 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
         show([])
         infra.deploy(ctx, modules, say)
         deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
-        _before_platform(ctx, say)                  # copies the images: needs the Marketplace, so it happens outside
+        if "images" in ctx.release:
+            mirror.copy_artifacts(ctx, say)
+        _before_platform(ctx, say)
         _keep_for_the_vpc(ctx, options, say)
 
     def platform():
@@ -365,7 +381,7 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
         say("\n[2/3] Platform")
         show(infra_rows)
         screen.step(say, "cluster")
-        deploy.prepare(ctx)
+        deploy.prepare(ctx, first_install=True)
         Bootstrap(ctx, say).run()
         screen.step(say, "databases")
         _before_helm(ctx, say)
@@ -509,7 +525,8 @@ def _upgrade_review(ctx: Context, options: Options, say: Say, ask: Callable[[str
     if kept:
         say(f"\nSettings changed in the cluster by hand are kept ({len(kept)}): " + ", ".join(kept[:10]) + (" ..." if len(kept) > 10 else ""))
     # A local chart (vendor test) keeps its version while its content changes, so it is always installed.
-    if current and current["chart"].endswith(target) and not changes and not ctx.cache.get("local_chart"):
+    if (current and current["chart"].endswith(target) and not changes and not ctx.cache.get("local_chart")
+            and (ctx.release.get("code_apps", True) or not Bootstrap(ctx, say)._can_build())):
         say("\nAlready up to date. Nothing to do.")
         facts["noop"] = True
         return
@@ -537,6 +554,9 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
         problems = blocking(checks.tool_findings(ctx) + checks.identity_finding(ctx))
         if not problems:
             problems = blocking(checks.secret_findings(ctx) + checks.chart_findings(ctx))
+        if not problems and "images" in ctx.release:
+            registry = next(module for module in modules if module.slot == "registry")
+            problems = blocking(registry.check(ctx))
         if problems:
             for finding in problems:
                 say(render(finding))
@@ -570,6 +590,10 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
             _upgrade_review(ctx, options, say, ask, facts)
             if facts.get("noop"):
                 return
+        elif "cognito" not in ctx.cache:
+            # A resumed command has the saved confirmation, but no in-memory identity or admission settings.
+            deploy.prepare(ctx)
+        Bootstrap(ctx, say).restrict_builds()
         _before_helm(ctx, say)
         _prepare_admin(ctx, say, progress, create=False)
         deploy.helm_upgrade(ctx, say)

@@ -120,12 +120,61 @@ def split_ref(ref: str) -> tuple[str, str, str]:
 
 
 def addons(chart_values: dict) -> dict:
-    """The add-on image references pinned by the chart (`installer.addons`)."""
+    """Older product charts included their cluster images in installer.addons."""
     try:
         return chart_values["installer"]["addons"]
     except KeyError:
         raise InstallerError("This release's chart does not pin the cluster add-on images (installer.addons).",
                              "Use a chart built for dial-install 2.x, or download a newer installer package.") from None
+
+
+def artifact_pairs(ctx: Context, *, cilium: bool = False) -> dict[str, tuple[str, str]]:
+    """Component -> (private source tag, path:tag in the installation account)."""
+    catalog = ctx.release["images"]["artifacts"]
+    return {name: (f"{catalog['registry']}/{spec['image']}", f"{source_prefix(ctx)}/{spec['image']}")
+            for name, spec in catalog["images"].items() if name.startswith("cilium/") == cilium}
+
+
+def artifact_digests(ctx: Context, *, cilium: bool = False) -> dict[str, str]:
+    images = ctx.release["images"]["artifacts"]["images"]
+    return {source: images[name]["digest"] for name, (source, _) in artifact_pairs(ctx, cilium=cilium).items()}
+
+
+def copy_artifacts(ctx: Context, say: Callable[[str], None], *, cilium: bool = False) -> tuple[int, int]:
+    pairs = artifact_pairs(ctx, cilium=cilium)
+    return copy_pairs(ctx, list(pairs.values()), say,
+                      source_hosts=(ctx.release["images"]["artifacts"]["registry"],),
+                      expected_digests=artifact_digests(ctx, cilium=cilium))
+
+
+def check_artifacts(ctx: Context, *, cilium: bool = False) -> None:
+    if ctx.cloud.runner.dry_run:
+        return
+    host = ctx.release["images"]["artifacts"]["registry"]
+    directory = _docker_config(ctx, [host])
+    try:
+        _verify_sources(ctx, artifact_digests(ctx, cilium=cilium), {"DOCKER_CONFIG": str(directory)})
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def cluster_images(ctx: Context) -> dict:
+    """Resolve the image addresses used by the cluster, including in a closed VPC."""
+    if "images" not in ctx.release:
+        from . import deploy, values
+        return addons(values.effective(ctx, deploy.chart_defaults(ctx)))
+    host = target_host(ctx)
+    result = {}
+    for name, (_, path) in artifact_pairs(ctx).items():
+        group, _, component = name.partition("/")
+        if component:
+            result.setdefault(group, {})[component] = f"{host}/{path}"
+        else:
+            result[group] = f"{host}/{path}"
+    # The optional gRPC injector uses the BusyBox image already supplied with Grafana.
+    busybox = next(ref for ref in ctx.release["images"]["marketplace"] if ref.startswith("naya-dial-busybox:"))
+    result["istio"]["busybox"] = f"{placeholders.image_registry(ctx)}/{source_prefix(ctx)}/{busybox}"
+    return result
 
 
 def discover(ctx: Context, chart_values: dict) -> list[str]:
@@ -152,6 +201,16 @@ def _preloaded(image: str, names: tuple[str, ...]) -> bool:
     return split_ref(image)[1].rsplit("/", 1)[-1] in names
 
 
+def _marketplace_pin(ctx: Context, image: str) -> str | None:
+    if "images" not in ctx.release:
+        return None
+    key = image.removeprefix(f"{source_host(ctx)}/{source_prefix(ctx)}/")
+    expected = ctx.release["images"]["marketplace"].get(key)
+    if not expected:
+        raise InstallerError(f"{image} is not listed in the release image catalog.")
+    return expected
+
+
 def missing(ctx: Context, images: list[str], preloaded: tuple[str, ...] = ()) -> list[str]:
     """Images missing from their source, or from the destination for declared local builds."""
     source = source_host(ctx)
@@ -160,11 +219,15 @@ def missing(ctx: Context, images: list[str], preloaded: tuple[str, ...] = ()) ->
 
     try:
         crane = crane_path(ctx)
-        locations = (f"{target}/{image.removeprefix(source + '/')}" if _preloaded(image, preloaded) else image
-                     for image in images)
-        return [location for location in locations
-                if ctx.cloud.runner.run([crane, "digest", location], check=False,
-                                        env={"DOCKER_CONFIG": str(config_dir)}).returncode != 0]
+        absent = []
+        for image in images:
+            local = _preloaded(image, preloaded)
+            location = f"{target}/{image.removeprefix(source + '/')}" if local else image
+            result = ctx.cloud.runner.run([crane, "digest", location], check=False, env={"DOCKER_CONFIG": str(config_dir)})
+            expected = None if local else _marketplace_pin(ctx, image)
+            if result.returncode or (expected and not ctx.cloud.runner.dry_run and result.stdout.strip() != expected):
+                absent.append(location)
+        return absent
     finally:
         shutil.rmtree(config_dir, ignore_errors=True)
 
@@ -195,6 +258,8 @@ def redirect_istio(images: dict, manifest: str) -> str:
         raise InstallerError("The Istio pilot and proxy images must share registry, repository prefix and tag.")
     out = (manifest.replace("registry.invalid/dial-hub", f"{pilot_host}/{hub}").replace("dial-image-tag", pilot_tag)
            .replace("dial-pilot-image", pilot_name).replace("dial-proxy-image", proxy_name))
+    if "busybox" in images:
+        out = out.replace("image: busybox:1.28", f"image: {images['busybox']}")
     left = [token for token in ("registry.invalid", "dial-image-tag", "dial-pilot-image", "dial-proxy-image") if token in out]
     if left:
         raise InstallerError(f"The Istio manifest still contains unresolved tokens: {', '.join(left)}")
@@ -242,9 +307,28 @@ def _ensure_repository(ctx: Context, name: str) -> None:
     exists = ctx.cloud.aws("ecr", "describe-repositories", "--repository-names", name, check=False)
     if exists.returncode == 0:
         return
+    if "RepositoryNotFoundException" not in exists.stderr:
+        raise InstallerError(f"Could not verify the destination repository {name}.", "Check ecr:DescribeRepositories.")
     tags = [f"Key=dial-install:installation,Value={ctx.name}", *[f"Key={k},Value={v}" for k, v in ctx.cfg["tags"].items()]]
-    ctx.cloud.aws("ecr", "create-repository", "--repository-name", name,
-                  "--image-scanning-configuration", "scanOnPush=true", "--tags", *tags, write=True)
+    try:
+        ctx.cloud.aws("ecr", "create-repository", "--repository-name", name,
+                      "--image-scanning-configuration", "scanOnPush=true", "--tags", *tags, write=True)
+    except CommandError as error:
+        # Two variants of BuildKit or MCP proxy may finish the existence check concurrently.
+        if "RepositoryAlreadyExistsException" not in error.stderr:
+            raise
+        ctx.cloud.aws("ecr", "describe-repositories", "--repository-names", name)
+
+
+def _destination_digest(ctx: Context, crane: str, env: dict, destination: str) -> str:
+    if ctx.cloud.runner.dry_run:
+        return ""
+    result = ctx.cloud.runner.run([crane, "digest", destination], check=False, env=env)
+    if result.returncode == 0 and result.stdout.strip():
+        return result.stdout.strip()
+    if result.returncode and any(reason in result.stderr for reason in ("MANIFEST_UNKNOWN", "NAME_UNKNOWN")):
+        return ""
+    raise InstallerError(f"Cannot verify the existing tag {destination}.", "Check ECR read access and connectivity.")
 
 
 def crane_path(ctx: Context) -> str:
@@ -270,7 +354,7 @@ def copy_images(ctx: Context, images: list[str], say: Callable[[str], None],
     total = len(images)
 
     failures: list[str] = []
-    allowed = int(ctx.cache.get("allow_missing_images", 0))
+    allowed = 0 if "images" in ctx.release else int(ctx.cache.get("allow_missing_images", 0))
 
     def one(index: int, image: str) -> bool | None:
         """True when the image was copied, False when it was already there, None when it failed (and may be skipped)."""
@@ -282,15 +366,20 @@ def copy_images(ctx: Context, images: list[str], say: Callable[[str], None],
                 return False
             raise InstallerError(f"Missing preloaded image: {destination}",
                                  "Publish the local build before running the installer.")
-        wanted = runner.run([crane, "digest", image], check=False, env=env).stdout.strip()
-        present = runner.run([crane, "digest", destination], check=False, env=env).stdout.strip()
+        expected = _marketplace_pin(ctx, image)
+        read = runner.run([crane, "digest", image], check=False, env=env)
+        wanted = read.stdout.strip() if not read.returncode else ""
+        reference = _copy_reference(image, expected, wanted) if expected and not runner.dry_run else image
+        present = _destination_digest(ctx, crane, env, destination)
         if wanted and wanted == present:
             board.event(image, "present", f"  [{index}/{total}] {path}:{tag} already in your registry")
             return False
+        if expected and present and not runner.dry_run:
+            raise InstallerError(f"Refusing to overwrite {destination} with a different digest.")
         board.event(f"{path}:{tag}", "copying", f"  [{index}/{total}] copying {path}:{tag}")
         _ensure_repository(ctx, path)
         try:
-            runner.run([crane, "copy", image, destination], write=True, env=env)
+            runner.run([crane, "copy", reference, destination], write=True, env=env)
         except CommandError as error:
             if allowed:
                 failures.append(f"{path}:{tag}")
@@ -302,6 +391,8 @@ def copy_images(ctx: Context, images: list[str], say: Callable[[str], None],
                 "push to ECR (ecr:CreateRepository, ecr:PutImage, ecr:InitiateLayerUpload, ecr:UploadLayerPart, "
                 "ecr:CompleteLayerUpload, ecr:BatchCheckLayerAvailability).",
             ) from error
+        if expected and not runner.dry_run:
+            _verify_copy(ctx, crane, env, destination, expected)
         board.event(f"{path}:{tag}", "copied", f"  [{index}/{total}] done {path}:{tag}")
         return True
 
@@ -327,8 +418,33 @@ def copy_images(ctx: Context, images: list[str], say: Callable[[str], None],
     return copied, sum(1 for r in results if r is False)
 
 
+def _copy_reference(source: str, expected: str, actual: str) -> str:
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", expected) or actual != expected:
+        raise InstallerError(f"{source} is not the image this installer was tested with.",
+                             f"Expected {expected}, the registry has {actual or 'nothing'}. Check read access and the release tag.")
+    return f"{source.rsplit(':', 1)[0]}@{expected}"
+
+
+def _verify_sources(ctx: Context, expected: dict[str, str], env: dict) -> dict[str, str]:
+    verified = {}
+    if expected and not ctx.cloud.runner.dry_run:
+        crane = crane_path(ctx)
+        for source, digest in expected.items():
+            read = ctx.cloud.runner.run([crane, "digest", source], check=False, env=env)
+            verified[source] = _copy_reference(source, digest, read.stdout.strip() if not read.returncode else "")
+    return verified
+
+
+def _verify_copy(ctx: Context, crane: str, env: dict, destination: str, expected: str) -> None:
+    result = ctx.cloud.runner.run([crane, "digest", destination], check=False, env=env)
+    if result.returncode or result.stdout.strip() != expected:
+        raise InstallerError(f"Image verification failed for {destination}.",
+                             f"Expected {expected}, found {result.stdout.strip() or 'no image'}.")
+
+
 def copy_pairs(ctx: Context, pairs: list[tuple[str, str]], say: Callable[[str], None], *,
-               source_hosts: tuple[str, ...] = (), hint: str = "") -> tuple[int, int]:
+               source_hosts: tuple[str, ...] = (), hint: str = "",
+               expected_digests: dict[str, str] | None = None) -> tuple[int, int]:
     """Copy images that are not part of the product registry: `pairs` are (source reference, `path:tag` in the
     account's ECR). Used for images with their own upstream, such as Cilium and the optional add-ons. Public sources need
     no login; for a private ECR source, name its host in `source_hosts`. Returns (copied, skipped)."""
@@ -339,20 +455,26 @@ def copy_pairs(ctx: Context, pairs: list[tuple[str, str]], say: Callable[[str], 
     runner = ctx.cloud.runner
     copied = skipped = 0
     try:
+        # Resolve every pinned tag before copying, then transfer the verified manifest even if a tag moves.
+        verified = _verify_sources(ctx, expected_digests or {}, env)
         for source, destination in pairs:
             path, _, _ = destination.rpartition(":")
-            wanted = runner.run([crane, "digest", source], check=False, env=env).stdout.strip()
-            present = runner.run([crane, "digest", f"{target}/{destination}"], check=False, env=env).stdout.strip()
+            wanted = (expected_digests or {}).get(source) or runner.run([crane, "digest", source], check=False, env=env).stdout.strip()
+            present = _destination_digest(ctx, crane, env, f"{target}/{destination}")
             if wanted and wanted == present:
                 skipped += 1
                 continue
+            if present and source in verified:
+                raise InstallerError(f"Refusing to overwrite {target}/{destination} with a different digest.")
             say(f"    copying {source}")
             _ensure_repository(ctx, path)
             try:
-                runner.run([crane, "copy", source, f"{target}/{destination}"], write=True, env=env)
+                runner.run([crane, "copy", verified.get(source, source), f"{target}/{destination}"], write=True, env=env)
             except CommandError as error:
                 raise InstallerError(f"Could not copy {source}\n{error.stderr[-600:]}",
                                      hint or "Check that this machine can reach the source registry and may push to your ECR.") from error
+            if source in verified:
+                _verify_copy(ctx, crane, env, f"{target}/{destination}", wanted)
             copied += 1
     finally:
         shutil.rmtree(config_dir, ignore_errors=True)

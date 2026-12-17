@@ -25,12 +25,12 @@ def check(ctx):
         chart_values = deploy.chart_defaults(ctx)
         images = mirror.discover(ctx, chart_values)
     except Exception as error:  # noqa: BLE001 - reported as a finding, not a crash
-        return findings + [warn("registry", f"could not list the images of this release ({error})")]
+        return findings + [fail("registry", f"could not list the images of this release ({error})")]
     preloaded = tuple(chart_values.get("installer", {}).get("preloadedImages", ()))
     absent = mirror.missing(ctx, images, preloaded)
     if absent:
         findings.append(fail("registry", f"{len(absent)} of {len(images)} images are not available in their required registry",
-                             "Missing or not entitled:\n" + "\n".join(f"  {image}" for image in absent) +
+                             "Missing, not entitled, or unexpected digest:\n" + "\n".join(f"  {image}" for image in absent) +
                              "\nCheck the Marketplace subscription and publish any declared preloaded builds into your own ECR."))
     else:
         findings.append(ok("registry", f"{len(images)} images are available for {mirror.target_host(ctx)} "

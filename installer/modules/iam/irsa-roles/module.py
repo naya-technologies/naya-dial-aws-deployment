@@ -1,5 +1,7 @@
 """iam/irsa-roles."""
 
+from dial_install import mirror
+
 
 def parameters(ctx):
     compute, storage = ctx.outputs["compute"], ctx.outputs["storage"]
@@ -12,6 +14,7 @@ def parameters(ctx):
         "OIDCProviderUrl": oidc_url,
         "OIDCProviderIssuer": oidc_url.split("https://", 1)[-1],
         "DeploymentManagerRepositoryArn": storage["DeploymentManagerRepositoryArn"],
+        "McpProxyRepository": f"{mirror.source_prefix(ctx)}/naya-dial-mcp-proxy",
         "S3BucketName": storage["S3BucketName"],
         "RedisCacheArn": cache["RedisCacheArn"],
         "RedisUserArn": cache["RedisUserArn"],

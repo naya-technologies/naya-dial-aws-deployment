@@ -5,11 +5,14 @@ metadata:
   namespace: {{ .Values.namespace | quote }}
 rules:
   - apiGroups: [""]
-    resources: ["pods", "pods/log", "secrets"]
+    resources: ["pods", "pods/log"]
     verbs: ["get", "list", "watch", "delete", "create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch", "delete"{{ if .Values.appController.imageBuilds }}, "create"{{ end }}]
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["create", "get", "list", "watch", "delete"]
+    verbs: ["get", "list", "watch", "delete"{{ if .Values.appController.imageBuilds }}, "create"{{ end }}]
   - apiGroups: ["serving.knative.dev"]
     resources: ["services"]
     verbs: ["create", "get", "list", "watch", "delete"]

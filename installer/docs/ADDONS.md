@@ -1,8 +1,7 @@
 # Add-ons
 
-An add-on is an optional product that runs next to the base DIAL platform: AI Brain today, others later. Add-ons come from
-Naya's own registry, not from the AWS Marketplace. The base platform (Core, Chat, Admin, QuickApps, Flows, ...) is always installed; an
-add-on is installed, upgraded and removed on its own and never changes the platform's version.
+AI Brain, AI RAG and Bedrock Guardrail are optional products from Naya's registries. Install, upgrade or remove each add-on
+independently of the base DIAL platform. A platform installation leaves all add-ons disabled by default.
 
 ```
 ./dial-install add-ons list                 # what exists, what is installed
@@ -21,9 +20,8 @@ selects (`./dial-install status` shows it). If it is not, the command says so an
 
 **install** does, in this order, and stops at the first problem:
 
-1. copies the add-on's images from Naya's registry into your private ECR (same step as `apply` uses for the platform images;
-   what is already there is skipped). Naya's registry is public (Amazon ECR Public, no account or login needed); if a registry is private, your AWS
-   account must be allowed to pull from it, and the message names it. With `registry.provider: public` nothing is copied and the cluster pulls from Naya's registry directly;
+1. copies the add-on's images from Naya's registry into your private ECR, skipping matching images. Where supported,
+   `registry.provider: public` lets the cluster pull public images directly. AI RAG requires `ecr-mirror`.
 2. installs the add-on as its own Helm release `dial-addon-<id>` in the DIAL namespace, and waits until it is ready;
 3. registers its application type(s) in DIAL Core: it upgrades the platform release with Core's configuration extended, and restarts
    Core once so that it reads it (about a minute; users may see a short interruption). Nothing else in the platform changes.
@@ -42,21 +40,31 @@ them in DIAL first if you do not want them.
 
 ### Which version is installed
 
-Every time you run `install`, `upgrade` or `list`, the installer asks Naya's registry which is the newest version **at that moment**
-(the highest `YYYY.M.N` tag; nothing is remembered between runs, and an old version is never used when the registry cannot be read).
-To install a specific version instead: `--version <tag>`. `upgrade` moves to the newest one, or to the `--version` you name.
+For add-ons marked `latest`, such as AI Brain, the installer looks up the highest `YYYY.M.N` tag in the registry.
+Use `--version <tag>` to select another version of those add-ons. AI RAG and Bedrock Guardrail use the version and digest
+in the installer catalog. For these add-ons, omit `--version` or specify the exact catalog version.
 
-### Add-ons that use a model
+### AI RAG prerequisites
 
-`ai-rag` answers with a DIAL model. By default it uses the system default model, `default.model`. To use another model that DIAL Core
-offers:
+Set `registry.provider: ecr-mirror` in `dial.yaml`. The installer identity needs pull access to
+`458490025663.dkr.ecr.us-east-1.amazonaws.com/naya-dial-rag:2026.12.1` and push access to your ECR.
+The installer checks the source tag against the [catalog digest](../addons/ai-rag/addon.yaml), copies by digest
+and verifies the destination. The pod uses `naya-dial-rag:2026.12.1` in your ECR. The CUDA-enabled image also runs on CPU
+using its bundled OpenVINO model. The default node group requires no GPU.
+
+Before indexing documents, register and authorize `amazon.titan-embed-image-v1` in DIAL Core. The bundled
+`/config/aws_embedding.yaml` uses this deployment for page images. The base installer registers only `default.model`.
+
+For answers, choose a DIAL chat deployment that accepts images and `temperature`. RAG sends `temperature=0`.
+The installer marks its default Sonnet 5.5 deployment as lacking temperature support, so select a compatible model with
+`--model` when using that configuration. The flag sets the chat and query model. It leaves the Titan deployment unchanged.
 
 ```
 ./dial-install add-ons install ai-rag --model <model id>
 ./dial-install add-ons upgrade ai-rag --model <other model id>     # change it later
 ```
 
-The choice is remembered: a later `upgrade` without `--model` keeps it. The model must exist in DIAL (the id as DIAL Core knows it).
+On first install, omitting `--model` selects `default.model`. A later `upgrade` without `--model` keeps the installed choice.
 
 ### Add-ons with their own nodes (AI RAG)
 
@@ -120,7 +128,7 @@ for QuickApps and Flows) is shipped once in `addons/charts/` and is the default 
 |---|---|
 | `id` | Lower-case letters, digits, dashes; equal to the folder name. The Helm release is `<platform release>-addon-<id>`. |
 | `display_name`, `description` | Shown by `list`. |
-| `version` | `latest` (the default for every add-on: the newest `YYYY.M.N` tag in the registry when the command runs), or a tag to pin. |
+| `version` | `latest` selects the newest `YYYY.M.N` tag in the registry. A fixed tag selects a specific version. |
 | `source.registry` | Registry the images are copied from: `public.ecr.aws/<alias>` (Amazon ECR Public: anonymous pull, no login) or a private ECR host such as `<account>.dkr.ecr.<region>.amazonaws.com` (the customer's AWS account must be allowed to pull). |
 | `stack` | Optional. `template:` (relative to `addons/`) of the add-on's own CloudFormation stack `<name>-addon-<id>`, for example an IAM role. Its parameters come from `stack_parameters` in `hooks.py`, its outputs fill `PLACEHOLDER_STACK_<OUTPUT>` (`RoleArn` -> `STACK_ROLE_ARN`). An add-on has a `stack` or a `node_group`, not both. |
 | `core.interceptors`, `core.attach` | Optional. Interceptors registered in DIAL Core, and where they are attached: `deployments_option` (a setting with a comma-separated list) and `global_option` (`globalInterceptors`). |
@@ -141,7 +149,8 @@ fills: `DIAL_RELEASE_NAME`, `DIAL_NAMESPACE`, `DIAL_CORE_URL`, `IMAGE_REGISTRY` 
 (a host name, any other secret, a database, an IAM role) are not supported by the catalog yet: they change the infrastructure and need
 installer code first.
 
-To publish a new version: push the image with the next `YYYY.M.N` tag. Nothing in this package changes; customers run `add-ons upgrade` and get it.
+For a `latest` entry, publishing the next `YYYY.M.N` tag makes it available to `add-ons upgrade`. For a pinned entry,
+update the version and image digest together in the catalog.
 To add an add-on: copy a folder, change it, and add a row in the tests only if it needs behavior the others do not.
 
 ### How registration survives a platform upgrade

@@ -92,7 +92,7 @@ Lists what will be created and the host names that will be used. Nothing is chan
 Type `y` when asked. The installer then:
 
 1. creates the network, cluster, database, cache and sign-in in AWS (about 30-45 minutes);
-2. copies the product images from the AWS Marketplace into your own private ECR (10-30 minutes);
+2. stages the selected product and infrastructure images in your ECR, verifying their digests,
 3. prepares the cluster and installs DIAL (10-20 minutes).
 
 Keep the CloudShell tab open. If the connection drops, open CloudShell and run `./dial-install apply` again: it resumes.
@@ -131,13 +131,18 @@ Superset), the DNS records to create for the load balancer, and the first sign-i
     Password    <unique temporary password printed by the installer>
 ```
 
-The installer creates this first administrator in Cognito (when the admin group has no member yet) and the three groups of the
-permission levels: `user`, `developer` and `FULL_ADMIN`. The first administrator is the only account the installer adds. Users get their permissions from their group.
-Cognito asks for a new password at the first sign-in; the initial one is valid for 7 days. The user name is an e-mail address because
-the user pool signs users in by e-mail; no e-mail is sent to it. This administrator can open DIAL Admin and activate licenses even before its user record exists.
+When `FULL_ADMIN` has no members, a new installation creates `admin@dial.ai` in Cognito.
+The user pool requires a password change at first sign-in. The installer sends no email.
+Core checks the user pool issuer, the account identifier and group membership.
+The initial administrator can open Users and activate licenses before an ordinary registry entry exists.
 
-Then add users in Cognito, or set up federated sign-in (your identity provider), and put each user in a group. Once real
-administrators exist you can delete `admin@dial.ai`; the installer never creates it again while `FULL_ADMIN` has members. Upgrades do not create an administrator account.
+**Protect the temporary password.** The installer prints it and can keep it in local logs and the versioned
+S3 progress object. The storage template retains noncurrent versions for up to 90 days after replacement.
+Restrict access to these files and S3 versions. Change the password promptly. Reset it in Cognito if exposed.
+
+Register users in DIAL Admin and assign their Cognito groups. The developer group has Studio access.
+Once a permanent administrator can sign in, you can retire the initial account.
+A repeated setup with existing administrators keeps their memberships. An upgrade creates no new administrator.
 
 ## 9. DIAL X Desktop (optional)
 

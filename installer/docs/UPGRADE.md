@@ -14,17 +14,23 @@ You choose the release; the installer takes the chart, image, add-on, Kubernetes
 ./dial-install upgrade
 ```
 
-If the release is newer than your installer package, the installer reads its definition from the platform chart
-in AWS Marketplace, so you normally do **not** need to download a new package. You do need one when the
-message says the release needs a newer installer.
+### Release 2026.12.1
 
-`upgrade`:
+Use installer 2.1.0 with the matching image list. An upgrade from infrastructure revision 4 or earlier
+requires `--with-infra` for the Deployment Manager permission to read its local MCP proxy repository.
+An omitted `features.user_management` preserves existing admission. Register users before explicitly enabling it.
+If the existing services have different admission settings, the installer stops for an explicit choice.
 
-- confirms credentials, the secret and access to the chart;
-- shows the installed chart, the target chart, the release notes, and every configuration value that will change
-  (secret values are never printed);
-- prints the exact **rollback command** for the current revision;
-- asks for confirmation, runs one `helm upgrade`, waits for the workloads and verifies the license.
+The upgrade rechecks the App Controller service account and, when necessary, updates `dial-cluster-base`
+to remove permission to create Secrets and Jobs. This requires the ability to check effective permissions
+for the service account. Existing Code Apps should not be redeployed. A redeploy stops the previous instance
+before attempting the disabled build. The Python Interpreter uses a new pool for the new image.
+Finish active Python sessions before upgrading.
+
+The ordinary platform upgrade leaves the installed Istio, Knative, Cilium and autoscaler versions unchanged.
+An add-on requires the installed platform version to match the selected release, including inside a closed VPC.
+Review cluster component upgrades independently. A platform Helm rollback alone does not restore a separate
+cluster-base revision or infrastructure permissions.
 
 If the release changed the infrastructure templates, `upgrade` stops and tells you to add `--with-infra`:
 
@@ -87,10 +93,7 @@ Only the IAM principal that ran `apply` can use `kubectl` at first. List other a
 
 ## For the vendor: shipping a new DIAL version
 
-See [releases/README.md](../releases/README.md). In short: build the chart (with `release.yaml` inside), tag it in
-Marketplace with the release id (all image versions, add-ons included, are set in that chart), run `./dial-install verify-release`,
-optionally add `releases/<id>.yaml` to the installer, bump `infra_revision` if a template changed, `make dist`, and test
-`apply` then `upgrade` on a throw-away installation.
+See [releases/README.md](../releases/README.md) for chart packaging, image verification and release testing.
 
 ## Licensing
 

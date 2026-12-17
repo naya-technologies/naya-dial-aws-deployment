@@ -10,7 +10,7 @@ updateStrategy:
     maxUnavailable: 1
 image:
   registry: PLACEHOLDER_IMAGE_REGISTRY
-  repository: naya-dial-ai-rag
+  repository: naya-dial-rag
   tag: 'PLACEHOLDER_ADDON_VERSION'
   pullPolicy: IfNotPresent
 containerPorts:

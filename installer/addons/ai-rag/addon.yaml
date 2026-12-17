@@ -3,13 +3,14 @@ apiVersion: dial-addon/v1
 id: ai-rag
 display_name: AI RAG
 description: Answers questions from your documents (retrieval-augmented generation) using a DIAL model.
-version: latest                 # `latest`: the highest YYYY.M.N tag in the registry at the moment you run the command; or pin a tag
+version: "2026.12.1"
 
 source:
-  registry: public.ecr.aws/e8r1u6x9     # Naya's public registry (Amazon ECR Public: no login, no account permission)
+  registry: 458490025663.dkr.ecr.us-east-1.amazonaws.com
 
 images:
-  - repository: naya-dial-ai-rag
+  - repository: naya-dial-rag
+    digest: sha256:18244c9c308cb1263106b85fbf50ddf371191dacf6c0ab6e1ca533f62f478708
 
 chart: charts/dial-extension-2.1.0.tgz
 values: values.yaml

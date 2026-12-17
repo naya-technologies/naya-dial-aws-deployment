@@ -215,7 +215,7 @@ class InstallTests(Base):
         cluster = GuardCluster()
         ctx, text, _ = run(cluster)
         order = [e.split(" ->")[0] for e in cluster.events]
-        self.assertEqual(order, ["get-guardrail", "create-repository", f"copy {SOURCE}:1.0.1", "node group acme-addon-bedrock-guardrail",
+        self.assertEqual(order, ["get-guardrail", "create-repository", f"copy {SOURCE}@{DIGEST}", "node group acme-addon-bedrock-guardrail",
                                  "helm addon dial-addon-bedrock-guardrail", "helm platform", "restart core", "identity check", "chat check"])
         self.assertIn("is installed and registered in DIAL Core", text)
 

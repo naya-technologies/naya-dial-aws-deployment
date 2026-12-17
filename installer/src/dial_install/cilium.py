@@ -21,6 +21,7 @@ import yaml
 
 from . import ROOT, mirror
 from .context import Context
+from .errors import InstallerError
 from .findings import Finding, fail, ok
 
 NAMESPACE = "kube-system"
@@ -40,7 +41,9 @@ def chart_path(ctx: Context):
 
 
 def image_pairs(ctx: Context) -> dict[str, tuple[str, str]]:
-    """name -> (public source reference, destination `path:tag` in the account's ECR)."""
+    """name -> (source reference, destination `path:tag` in the account's ECR)."""
+    if "images" in ctx.release:
+        return {key.split("/")[1]: pair for key, pair in mirror.artifact_pairs(ctx, cilium=True).items()}
     cfg = settings(ctx)
     prefix = mirror.source_prefix(ctx)
     return {name: (f"{spec['source']}:{cfg['version']}", f"{prefix}/{spec['repository']}:{cfg['version']}")
@@ -90,11 +93,17 @@ def helm_values(ctx: Context) -> dict:
 # ---- checks ------------------------------------------------------------------------------------------
 def findings(ctx: Context) -> list[Finding]:
     cfg = settings(ctx)
-    result = [ok("cni", f"Cilium {cfg['version']} overlay, pod range {ctx.cfg['kubernetes']['pod_cidr']}, "
+    result = [ok("cni", f"Cilium chart {cfg['chart_version']}, pod range {ctx.cfg['kubernetes']['pod_cidr']}, "
                         f"one /{cfg['node_cidr_mask']} per node")]
     if not chart_path(ctx).is_file():
         result.append(fail("cni", f"the Cilium chart {chart_path(ctx).name} is not in this package",
                            "Download the installer package built for this release."))
+    if "images" in ctx.release:
+        try:
+            mirror.check_artifacts(ctx, cilium=True)
+        except InstallerError as error:
+            result.append(fail("cni", error.message, error.hint))
+        return result
     crane = mirror.crane_path(ctx) if not ctx.cloud.runner.dry_run else None
     if crane:
         for name, (source, _) in image_pairs(ctx).items():
@@ -110,6 +119,12 @@ def findings(ctx: Context) -> list[Finding]:
 
 
 # ---- installation between the two compute phases ------------------------------------------------------
+def copy_images(ctx: Context, say: Say) -> tuple[int, int]:
+    if "images" in ctx.release:
+        return mirror.copy_artifacts(ctx, say, cilium=True)
+    return mirror.copy_pairs(ctx, list(image_pairs(ctx).values()), say)
+
+
 def install(ctx: Context, say: Say) -> None:
     from .bootstrap import Bootstrap          # imported here: bootstrap imports this module
 
@@ -120,8 +135,7 @@ def install(ctx: Context, say: Say) -> None:
     Bootstrap(ctx, say).grant_access(list(dict.fromkeys([*principals, *([caller] if caller else [])])))
     cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", cloud.kube_context, write=True)
 
-    pairs = list(image_pairs(ctx).values())
-    copied, skipped = mirror.copy_pairs(ctx, pairs, say)
+    copied, skipped = copy_images(ctx, say)
     say(f"    Cilium images: {copied} copied, {skipped} already present")
 
     handle, path = tempfile.mkstemp(prefix="dial-cilium-", suffix=".yaml")

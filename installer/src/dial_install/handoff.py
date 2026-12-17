@@ -13,7 +13,7 @@ it needs the outside again, it says so in the same way.
 
 Nothing lives only in CloudShell: `dial.yaml`, the progress of a command, the platform chart and the installer itself are kept in
 S3 (`s3://dial-storage-<account>-<region>/dial-install/<name>/`), so a new or wiped CloudShell continues as if nothing happened.
-No secret is stored there.
+The progress object may contain the initial administrator's temporary password until setup finishes.
 """
 
 from __future__ import annotations
@@ -31,7 +31,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import ROOT
+from . import ROOT, config
+from .errors import InstallerError
 from .cloud import Cloud
 from .context import Context
 
@@ -284,6 +285,10 @@ def use_saved_chart(ctx: Context) -> bool:
     with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as archive:
         archive.extractall(directory, filter="data") if hasattr(tarfile, "data_filter") else archive.extractall(directory)  # noqa: S202
     chart = next(path for path in directory.iterdir() if (path / "Chart.yaml").is_file())
+    info = config.load_yaml(chart / "Chart.yaml")
+    if (info.get("version"), info.get("name")) != (ctx.release["chart"]["version"], ctx.release["chart"]["name"]):
+        raise InstallerError("The saved platform chart does not match the selected release.",
+                             "Prepare the chart for this version in the outside CloudShell first.")
     ctx.cache["local_chart"] = chart
     return True
 

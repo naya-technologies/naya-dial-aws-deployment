@@ -1,14 +1,19 @@
-# One DIAL release: everything the installer needs to know that is not an image.
-# Image versions (platform, build tools and cluster add-ons) are pinned in the platform chart tagged with this release
-# id in the Marketplace; the installer reads them from there.
+# Platform images are in values.yaml. The installer ships the matching digest list and cluster images.
 apiVersion: dial-release/v1
 release: 2026.12.1
 
-min_installer_version: 2.0.0     # older installers refuse this release
-infra_revision: 4                # bump when a CloudFormation template changes; upgrade then requires --with-infra
+min_installer_version: 2.1.0     # older installers refuse this release
+infra_revision: 5                # Deployment Manager can pull its MCP proxy from the customer's ECR
 notes: |
   Combines Evaluation, File Processing, pooled Python sessions and analytics with User Management and Flow Builder.
-  The chart uses the published 2026.11.3 image set until the new release images are available.
+  New installations enable User Management. Upgrades retain the current setting unless explicitly configured.
+  Upgrading an older infrastructure revision requires --with-infra for the MCP proxy read permission.
+  New Code App builds are disabled. Python Interpreter and Deployment Manager remain available.
+  Redeploying a previous Code App would stop the running instance before the build is refused.
+code_apps: false
+features:
+  user_management: true
+image_lock_sha256: bf52a633f4b6fa661729289c1fa0b73352ffce6df038c8e0cb6fec4592e17099
 
 chart:
   version: 2026.12.1
@@ -19,27 +24,16 @@ kubernetes:
 database:
   engine_version: "15.13"                   # Aurora PostgreSQL; `check` verifies AWS still offers it for new clusters
 
-# Versions of the add-on software the installer downloads or runs. Their images are in the chart (installer.addons).
+# Versions of the bundled cluster charts and manifests.
 addons:
   cluster_autoscaler:
     chart_version: 9.59.0                   # Helm chart of the autoscaler
     kubernetes: "1.35"                       # Kubernetes minor the autoscaler image in the chart is built for
   istio:
-    version: 1.29.1                         # version of the pre-rendered Istio manifest (assets/istio)
+    version: 1.31.5                         # version of the pre-rendered Istio manifest (assets/istio)
   knative:
-    version: knative-v1.21.0                # upstream release the manifests are downloaded from
+    version: knative-v1.24.2
+    net_istio_version: knative-v1.24.1
   rds_iam_bootstrap_image:                  # used for PostgreSQL licensing or Admin IAM login
     repository: naya-dial-postgres
     tag: 15-alpine
-
-# The upstream Cilium chart and the Marketplace container tags are versioned independently.
-cilium:
-  chart_version: 1.19.6
-  version: '2026.11.1'
-  images:
-    agent:
-      source: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-cilium
-      repository: naya-dial-cilium
-    operator:
-      source: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/naya-dial-cilium-operator
-      repository: naya-dial-cilium-operator

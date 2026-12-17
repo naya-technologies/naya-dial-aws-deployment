@@ -198,6 +198,7 @@ class ChartTests(Base):
         text = json.dumps(built)
         self.assertEqual(built["admin"]["frontend"]["env"]["ADMIN_ROLE_NAMES"], "FULL_ADMIN,admin,dial-admins")
         self.assertEqual(built["admin"]["frontend"]["env"]["AUTH_COGNITO_ADMIN_ROLE_NAMES"], "FULL_ADMIN,admin,dial-admins")
+        self.assertEqual(built["dial"]["chat"]["env"]["AUTH_COGNITO_ADMIN_ROLE_NAMES"], "FULL_ADMIN,admin,dial-admins")
         self.assertEqual(built["flows-core"]["env"]["ADMIN_ROLE_NAMES"], "FULL_ADMIN")
         manager = json.loads(built["deployment-manager"]["env"]["SPRING_APPLICATION_JSON"])
         self.assertEqual(json.loads(manager["providers"]["cognito"]["rolesMapping"])["FULL_ADMIN"], ["FULL_ADMIN"])   # Deployment Manager
@@ -209,6 +210,7 @@ class ChartTests(Base):
         self.assertEqual(env["aidial.userManagement.bootstrapAdmin.subject"], SUBJECT)
         self.assertEqual(env["aidial.userManagement.bootstrapAdmin.group"], "FULL_ADMIN")
         self.assertEqual(env["aidial.userManagement.bootstrapAdmin.issuer"], admin_provider["issuer"])
+        self.assertEqual(json.loads(env["aidial.access.studio.allowedRoles"]), ["dial-devs"])
         self.assertEqual(json.loads(env["aidial.access.admin.rules"]), [
             {"source": "roles", "function": "EQUAL", "targets": ["FULL_ADMIN", "admin", "dial-admins"]},
         ])
@@ -223,16 +225,56 @@ class ChartTests(Base):
                     if "managed-model-chat.json" in item.get("data", {}))
         self.assertNotIn("userRoles", json.loads(chat)["applications"]["managed-model-chat"])
 
-    def test_user_registry_can_be_enabled_for_a_fresh_bootstrap_test(self):
-        ctx = make_ctx(cfg=resolved(features={"user_management": True}))
-        ctx.cache["bootstrap_admin_subject"] = SUBJECT
+    def test_default_registry_uses_the_cognito_subject_created_during_installation(self):
+        from dial_install import handoff, workflow
+        pool = Pool()
+        ctx = make_ctx(responses=pool.responses())
+        progress = handoff.Progress(ctx, "apply")
+        workflow._prepare_admin(ctx, lambda _: None, progress)
+        workflow._prepare_admin(ctx, lambda _: None, progress)
+        self.assertEqual(pool.events.count(("create-user", ADMIN)), 1)
+        self.assertEqual(pool.events.count(("add", ADMIN, "FULL_ADMIN")), 1)
         built = values.build(ctx, yaml.safe_load(CHART_VALUES_TEXT))
         core = built["dial"]["core"]["env"]
         self.assertEqual(core["aidial.userManagement.enabled"], "true")
         self.assertEqual(core["aidial.userManagement.enforceRequests"], "true")
         self.assertEqual(core["aidial.userManagement.bootstrapAdmin.subject"], SUBJECT)
+        self.assertEqual(core["aidial.userManagement.bootstrapAdmin.group"], "FULL_ADMIN")
+        self.assertEqual(core["aidial.userManagement.bootstrapAdmin.issuer"], ctx.cache["cognito"]["issuer"])
         for component in (built["dial"]["chat"], built["admin"]["backend"], built["admin"]["frontend"]):
             self.assertEqual(component["env"]["USER_MANAGEMENT_ENFORCE_ACCESS"], "true")
+
+    def test_omitting_the_setting_keeps_the_installed_policy_while_explicit_values_win(self):
+        from unittest import mock
+        from dial_install import deploy, workflow
+        from helpers import example
+        from test_workflow import aws_fakes, cluster_fakes, options
+
+        for previous, explicit, expected in ((None, None, False), ("false", None, False), ("true", None, True),
+                                              ("true", False, False), ("false", True, True)):
+            raw = example()
+            if explicit is not None:
+                raw["features"] = {"user_management": explicit}
+            env = {"aidial.userManagement.enabled": previous} if previous is not None else {}
+            data = {"dial": {"core": {"env": env}}}
+            fake = make_ctx(responses={**aws_fakes(), **cluster_fakes(), ("helm", "get", "values"): ok_json(data)})
+            with mock.patch.object(config, "load", return_value=raw):
+                ctx, _ = workflow.build_context(options(), fake.cloud.runner)
+            ctx.outputs, ctx.secret = fake.outputs, fake.secret
+            deploy.prepare(ctx)
+            built = values.build(ctx, yaml.safe_load(CHART_VALUES_TEXT))
+            self.assertEqual(built["dial"]["core"]["env"]["aidial.userManagement.enforceRequests"], str(expected).lower())
+            self.assertEqual(built["dial"]["chat"]["env"]["USER_MANAGEMENT_ENFORCE_ACCESS"], str(expected).lower())
+
+    def test_partial_user_enforcement_needs_a_deliberate_choice(self):
+        from dial_install import deploy
+        installed = {"dial": {"core": {"env": {"aidial.userManagement.enabled": "true",
+                                              "aidial.userManagement.enforceRequests": "false"}}}}
+        ctx = make_ctx(responses={("helm", "get", "values"): ok_json(installed)})
+        ctx.cache["preserve_user_management"] = True
+        with self.assertRaisesRegex(InstallerError, "admission settings differ"):
+            deploy.prepare(ctx)
+        self.assertEqual(ctx.cloud.runner.writes, [])
 
     @unittest.skipUnless(HAVE_HELM, "helm is not installed")
     def test_the_chart_renders_with_the_group_names(self):

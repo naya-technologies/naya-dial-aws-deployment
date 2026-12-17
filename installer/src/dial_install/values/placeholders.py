@@ -183,6 +183,7 @@ def table(ctx: Context) -> dict[str, Callable[[], str]]:
         "ADMIN_GROUP": lambda: users.groups(cfg)["admin"],
         "ADMIN_SIGNIN_GROUPS": lambda: ",".join(users.admin_roles(cfg)),
         "CORE_ADMIN_RULES": lambda: json.dumps([{"source": "roles", "function": "EQUAL", "targets": users.admin_roles(cfg)}]),
+        "CORE_STUDIO_ROLES": lambda: json.dumps([users.groups(cfg)["developer"]]),
         "ADMIN_BACKEND_ROLE_MAPPING": lambda: json.dumps(json.dumps({
             **{role: ["FULL_ADMIN"] for role in users.admin_roles(cfg)},
             cfg["identity"]["groups"]["user"]: [],

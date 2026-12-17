@@ -21,7 +21,7 @@ CHART_VALUES = yaml.safe_load(CHART_VALUES_TEXT)
 TARGET = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
 HAVE_HELM = shutil.which("helm") is not None
 ADDONS = 10
-TOTAL = 46  # 21 workload images, 8 runtime helpers, 10 cluster add-ons and 7 Code Apps images
+TOTAL = 29  # 21 workload images, one interpreter and 7 Deployment Manager helpers
 
 
 # The repositories published in the Marketplace listing (provided by the vendor).
@@ -85,11 +85,8 @@ class DiscoveryTests(Base):
         for expected in ("naya-dial-evaluation-framework-backend:", "naya-dial-evaluation-metrics:",
                          "naya-dial-file-processing:", "naya-dial-core:", "naya-dial-ui:", "naya-dial-admin-backend:", "naya-dial-superset:",
                          "naya-dial-deployment-manager:", "naya-dial-code-interpreter:", "naya-dial-alb-controllers:",
-                         "naya-dial-influxdb:", "naya-dial-buildkit:2026.11.1-rootless", "naya-dial-syft:",
-                         "naya-dial-skopeo:", "naya-dial-git:", "naya-dial-mcp-proxy:2026.11.2-alpine", "naya-dial-app-builder-python:",
-                         "naya-dial-cluster-autoscaler:2026.11.1", "naya-dial-istio-pilot:2026.11.1", "naya-dial-istio-proxyv2:2026.11.1",
-                         "naya-dial-ui:", "naya-dial-kaniko-executor:", "naya-dial-python:",
-                         "naya-dial-knative-queue-proxy:2026.11.1", "naya-dial-net-istio-webhook:2026.11.1"):
+                         "naya-dial-influxdb:", "naya-dial-buildkit:2026.12.1-rootless", "naya-dial-syft:",
+                         "naya-dial-skopeo:", "naya-dial-git:", "naya-dial-mcp-proxy:2026.12.1-alpine"):
             self.assertIn(expected, names)
 
     def test_disabled_features_do_not_start_pods_but_their_images_are_still_listed_when_named_in_values(self):
@@ -202,6 +199,33 @@ class CopyTests(Base):
         self.assertIn("Could not copy " + SOURCE_HOST, raised.exception.message)
         self.assertIn("Marketplace subscription", raised.exception.hint)
 
+    def test_denied_destination_or_different_existing_tag_blocks_both_sources(self):
+        for error in (Result(1, "", "DENIED"), Result(1, "", "network timeout"), Result(0, "sha256:" + "0" * 64)):
+            def digest(argv):
+                return error if argv[2].startswith(TARGET + "/") else crane_digest(argv)
+
+            ctx = context({("/usr/bin/crane", "digest"): digest})
+            with mock.patch.object(tools, "which", return_value="/usr/bin/crane"):
+                with self.assertRaises(InstallerError):
+                    mirror.copy_artifacts(ctx, Say())
+                with self.assertRaises(InstallerError):
+                    mirror.copy_images(ctx, [CHART_VALUES["dial"]["core"]["env"]["aidial.codeInterpreter.sessionImage"]], Say())
+            self.assertEqual(ctx.cloud.runner.writes, [])
+
+    def test_stale_artifact_or_missing_access_stops_before_first_copy(self):
+        for result in (Result(1, "", "DENIED"), Result(0, "sha256:" + "0" * 64)):
+            ctx = context({("/usr/bin/crane", "digest"): lambda argv: result if "net-istio-webhook" in argv[2] else crane_digest(argv)})
+            with mock.patch.object(tools, "which", return_value="/usr/bin/crane"), self.assertRaises(InstallerError):
+                mirror.copy_artifacts(ctx, Say())
+            self.assertEqual(ctx.cloud.runner.writes, [])
+
+    def test_another_variant_can_create_the_repository_during_the_first_copy(self):
+        replies = iter([Result(1, "", "RepositoryNotFoundException"), Result(0)])
+        ctx = context({("aws", "ecr", "describe-repositories"): lambda _: next(replies),
+                       ("aws", "ecr", "create-repository"): Result(1, "", "RepositoryAlreadyExistsException")})
+        mirror._ensure_repository(ctx, "products/naya-dial-mcp-proxy")
+        self.assertEqual(len(ctx.cloud.runner.called("aws", "ecr", "describe-repositories")), 2)
+
     def test_dry_run_copies_nothing(self):
         ctx = context()
         ctx.cloud.runner.dry_run = True
@@ -265,17 +289,15 @@ if __name__ == "__main__":
 
 
 class AddonTests(Base):
-    def images(self, redirected=True):
-        ctx = make_ctx()
-        effective = values.effective(ctx, CHART_VALUES) if redirected else CHART_VALUES
-        return mirror.addons(effective)
+    def images(self):
+        return mirror.cluster_images(make_ctx())
 
-    def test_add_on_images_are_pinned_by_the_chart(self):
-        refs = mirror.addons(values.effective(make_ctx(cfg=resolved(registry={"provider": "public"})), CHART_VALUES))
-        self.assertEqual(refs["clusterAutoscaler"], f"{SOURCE_HOST}/naya-technologies-by-epam/naya-dial-cluster-autoscaler:2026.11.1")
+    def test_add_on_images_are_pinned_by_the_installer(self):
+        refs = self.images()
+        self.assertEqual(refs["clusterAutoscaler"], f"{TARGET}/naya-technologies-by-epam/naya-dial-cluster-autoscaler:2026.12.1")
         self.assertEqual(set(refs["knative"]), {"serving-activator", "serving-autoscaler", "serving-controller", "serving-webhook",
                                                 "serving-queue", "net-istio-controller", "net-istio-webhook"})
-        self.assertEqual(sum(len(v) if isinstance(v, dict) else 1 for v in refs.values()), ADDONS)
+        self.assertEqual(len(mirror.artifact_pairs(make_ctx())), ADDONS)
 
     def test_a_chart_without_the_section_is_a_clear_error(self):
         with self.assertRaises(InstallerError):
@@ -286,10 +308,11 @@ class AddonTests(Base):
         flat = [refs["clusterAutoscaler"], *refs["istio"].values(), *refs["knative"].values()]
         self.assertTrue(all(r.startswith(TARGET + "/naya-technologies-by-epam/naya-dial-") for r in flat), flat)
 
-    def test_public_mode_keeps_the_marketplace_references(self):
+    def test_direct_platform_pulls_still_use_local_infrastructure_copies(self):
         ctx = make_ctx(cfg=resolved(registry={"provider": "public"}))
-        refs = mirror.addons(values.effective(ctx, CHART_VALUES))
-        self.assertTrue(refs["clusterAutoscaler"].startswith(SOURCE_HOST))
+        refs = mirror.cluster_images(ctx)
+        self.assertTrue(refs["clusterAutoscaler"].startswith(TARGET + "/"))
+        self.assertTrue(refs["istio"]["busybox"].startswith(SOURCE_HOST + "/"))
 
     def test_installer_section_never_reaches_helm(self):
         built = values.build(make_ctx(), CHART_VALUES)
@@ -313,7 +336,7 @@ class AddonTests(Base):
 
     def test_istio_manifest_gets_the_pinned_images(self):
         images = self.images()["istio"]
-        text = (ROOT / "assets" / "istio" / "istio-1.29.1.yaml").read_text()
+        text = (ROOT / "assets" / "istio" / "istio-1.31.5.yaml").read_text()
         out = mirror.redirect_istio(images, text)
         for token in ("registry.invalid", "dial-image-tag", "dial-pilot-image", "dial-proxy-image"):
             self.assertNotIn(token, out)
@@ -324,7 +347,9 @@ class AddonTests(Base):
         self.assertEqual(found, {images["pilot"], images["proxy"]})
         # the sidecar injector builds proxy images from the same values
         self.assertIn(f'"hub": "{TARGET}/naya-technologies-by-epam"', out)
-        self.assertIn('"tag": "2026.11.1"', out)
+        self.assertIn('"tag": "1.31.5-distroless"', out)
+        self.assertIn("image: " + images["busybox"], out)
+        self.assertNotIn("image: busybox:", out)
 
     def test_mismatched_istio_images_are_rejected(self):
         with self.assertRaises(InstallerError):
@@ -341,7 +366,7 @@ class BootstrapRedirectTests(Base):
                 mock.patch.object(Bootstrap, "knative_private_dns", lambda self: None), \
                 mock.patch("time.sleep"):
             bootstrap = Bootstrap(ctx, lambda _m: None)
-            bootstrap.images = mirror.addons(values.effective(ctx, CHART_VALUES))
+            bootstrap.images = mirror.cluster_images(ctx)
             bootstrap.cluster_autoscaler()
             bootstrap.knative_with_istio()
         return ctx.cloud.runner
@@ -366,19 +391,19 @@ class BootstrapRedirectTests(Base):
         runner = self.run_bootstrap("ecr-mirror")
         autoscaler = next(c for c in runner.writes if "cluster-autoscaler" in " ".join(c) and c[0] == "helm")
         self.assertIn(f"image.repository={TARGET}/naya-technologies-by-epam/naya-dial-cluster-autoscaler", autoscaler)
-        self.assertIn("image.tag=2026.11.1", autoscaler)
+        self.assertIn("image.tag=2026.12.1", autoscaler)
 
-    def test_public_mode_uses_the_source_registry_directly(self):
+    def test_direct_platform_pull_uses_customer_autoscaler(self):
         runner = self.run_bootstrap("public")
         autoscaler = next(c for c in runner.writes if "cluster-autoscaler" in " ".join(c) and c[0] == "helm")
-        self.assertIn(f"image.repository={SOURCE_HOST}/naya-technologies-by-epam/naya-dial-cluster-autoscaler", autoscaler)
+        self.assertIn(f"image.repository={TARGET}/naya-technologies-by-epam/naya-dial-cluster-autoscaler", autoscaler)
 
 
 class VerifyReleaseTests(Base):
     def test_reports_missing_images(self):
         from dial_install import workflow
         from test_workflow import aws_fakes, options, Capture, patched_tools
-        absent = "naya-dial-knative-webhook"
+        absent = "naya-dial-bedrock"
         runner = runner_for({**aws_fakes(deployed=False),
                              ("/usr/bin/crane", "digest"): lambda argv: Result(1, "", "MANIFEST_UNKNOWN") if absent in argv[2] else crane_digest(argv)})
         say = Capture()
@@ -437,7 +462,7 @@ class VerifyLocalChartTests(Base):
 
     @unittest.skipUnless(HAVE_HELM, "helm is not installed")
     def test_a_missing_tag_fails_the_check(self):
-        code, say, _ = self.run_verify(absent="naya-dial-istio-pilot")
+        code, say, _ = self.run_verify(absent="naya-dial-bedrock")
         self.assertEqual(code, 1)
         self.assertIn("MISSING", say.text)
 
@@ -470,7 +495,7 @@ INVENTORY = json.loads((Path(__file__).parent / "fixtures" / "registry-inventory
 
 @unittest.skipUnless(HAVE_HELM, "helm is not installed")
 class RegistryInventoryTests(Base):
-    """Every image the chart uses exists, under that exact name and tag, in the recorded registry inventory."""
+    """Keep the candidate list separate from the last confirmed registry contents."""
 
     def images(self, **database):
         ctx = make_ctx(cfg=resolved(database=database) if database else resolved())
@@ -478,30 +503,19 @@ class RegistryInventoryTests(Base):
         preloaded = tuple(CHART_VALUES["installer"]["preloadedImages"])
         return [ref for ref in mirror.discover(ctx, CHART_VALUES) if not mirror._preloaded(ref, preloaded)]
 
-    def missing(self, images):
-        absent = []
-        for image in images:
-            repository, tag = image.removeprefix(SOURCE_HOST + "/naya-technologies-by-epam/").rsplit(":", 1)
-            if tag not in INVENTORY.get(repository, []):
-                absent.append(image)
-        return absent
+    def test_the_mirrored_product_images_match_the_release_list_and_digest_pins(self):
+        listed = (ROOT / "releases/2026.12.1-marketplace-uris.txt").read_text().splitlines()[1:]
+        images = set(self.images())
+        self.assertEqual(images, set(listed))
+        self.assertEqual({ref.rsplit("/", 1)[-1] for ref in images}, set(make_ctx().release["images"]["marketplace"]))
 
-    def test_every_image_exists_with_the_exact_name_and_tag(self):
-        self.assertEqual(self.missing(self.images()), [])
-
-    def test_mirror_uses_the_exact_published_chart_images(self):
-        # Cilium and RAG are installed outside the platform chart.
-        published = (ROOT / "tests/fixtures/marketplace-2026.11.3.txt").read_text().splitlines()[1:]
-        separate = {"naya-dial-cilium", "naya-dial-cilium-operator", "naya-dial-rag"}
-        pins = {ref for ref in published if ref.rsplit("/", 1)[1].split(":")[0] not in separate}
-        self.assertEqual(set(self.images()), pins)
-
-    def test_the_variants_are_the_ones_the_registry_has(self):
+    def test_the_variants_are_the_ones_the_release_requires(self):
         text = " ".join(self.images())
-        for variant in ("naya-dial-buildkit:2026.11.1-rootless", "naya-dial-mcp-proxy:2026.11.2-alpine", "naya-dial-mcp-proxy:2026.11.2-debian"):
+        for variant in ("naya-dial-buildkit:2026.12.1-rootless", "naya-dial-mcp-proxy:2026.12.1-alpine",
+                        "naya-dial-mcp-proxy:2026.12.1-debian"):
             self.assertIn(variant, text)
-        for minor in (8, 9, 10, 11, 12):
-            self.assertIn(f"naya-dial-python:2026.11.1-3.{minor}", text)
+        for unused in ("naya-dial-python:", "kaniko-executor:", "app-builder-python:"):
+            self.assertNotIn(unused, text)
 
     def test_the_inventory_is_complete_for_the_listing(self):
         self.assertEqual(set(INVENTORY), set(MARKETPLACE_REPOSITORIES.split()) and {r.split("/")[-1] for r in MARKETPLACE_REPOSITORIES.split()})
@@ -536,7 +550,7 @@ class KnativeRolloutTests(Base):
                 mock.patch.object(Bootstrap, "knative_private_dns", lambda self: None), \
                 mock.patch("time.sleep"):
             bootstrap = Bootstrap(ctx, lambda _m: None)
-            bootstrap.images = mirror.addons(values.effective(ctx, CHART_VALUES))
+            bootstrap.images = mirror.cluster_images(ctx)
             bootstrap.knative_with_istio()
         writes = [" ".join(w) for w in ctx.cloud.runner.writes]
         self.assertEqual([w.split("--replicas=")[1] for w in writes if "scale deployment autoscaler controller" in w], ["0", "1"])
@@ -553,13 +567,14 @@ class MissingImageToleranceTests(Base):
         from dial_install.runner import Result
         ctx = make_ctx()
         ctx.cache["account_id"] = "123456789012"
+        ctx.release = {k: v for k, v in ctx.release.items() if k != "images"}  # older, unpinned release
         ctx.cache["allow_missing_images"] = allowed
         images = [f"{mirror.source_host(ctx)}/{mirror.source_prefix(ctx)}/img{i}:1" for i in range(4)]
 
         class Runner(FakeRunner):
             def run(self, argv, **kw):
                 if argv[1:2] == ["digest"]:
-                    return Result(0, "sha256:aaa" if "123456789012" not in argv[2] else "")
+                    return Result(0, "sha256:aaa") if "123456789012" not in argv[2] else Result(1, "", "MANIFEST_UNKNOWN")
                 if argv[1:2] == ["copy"] and argv[2].endswith("img2:1"):
                     raise CommandError(argv, 1, "denied")
                 return Result(0, "")

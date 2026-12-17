@@ -81,7 +81,9 @@ class MarketplaceSourceTests(Base):
 
     def test_unbundled_release_is_pulled_and_merged(self):
         logins = []
-        cloud = self.cloud({("helm", "pull"): self.pull_response(manifest(release="2030.1", chart={"version": "2030.1"}))})
+        data = releases.load_bundled("2026.10.4")     # manifests predating installer-managed images are self-contained
+        data.update(release="2030.1", chart={"version": "2030.1"})
+        cloud = self.cloud({("helm", "pull"): self.pull_response(data)})
         merged = releases.resolve("2030.1", cloud, login=lambda: logins.append(1))
         self.assertEqual(merged["chart"]["version"], "2030.1")
         self.assertEqual(merged["release_source"], "registry chart")
@@ -97,9 +99,15 @@ class MarketplaceSourceTests(Base):
         self.assertIn("release.yaml", raised.exception.message)
 
     def test_manifest_for_another_release_is_rejected(self):
-        cloud = self.cloud({("helm", "pull"): self.pull_response(manifest(release="2029.9"))})
-        with self.assertRaises(InstallerError):
+        cloud = self.cloud({("helm", "pull"): self.pull_response(releases.load_bundled("2026.10.4"))})
+        with self.assertRaisesRegex(InstallerError, "carries a manifest"):
             releases.resolve("2030.1", cloud, login=lambda: None)
+
+    def test_image_catalog_is_required_for_a_release_that_pins_one(self):
+        with self.assertRaisesRegex(InstallerError, "missing or has changed"):
+            releases.validate(manifest(image_lock_sha256="0" * 64), "changed")
+        with self.assertRaisesRegex(InstallerError, "missing or has changed"):
+            releases.validate(manifest(release="2030.1.2"), "missing")
 
     def test_pull_failure_is_explained(self):
         with self.assertRaises(InstallerError) as raised:

@@ -2,11 +2,13 @@
 
 import copy
 import unittest
+from pathlib import Path
 
 import yaml
 
 from helpers import Base, FAKE_OUTPUTS, ROOT, example, make_ctx, ok_json, resolved
 from dial_install import config, infra, modules
+from dial_install.bootstrap import Bootstrap
 from dial_install.errors import InstallerError
 from dial_install.runner import Result
 
@@ -335,6 +337,61 @@ class SettingsReachTheTemplatesTests(Base):
         self.assertTrue(any(p["PolicyName"] == "DialBucketAccess" for p in core["Policies"]))
 
 
+    def test_mcp_proxy_pull_is_read_only_and_scoped_to_the_installation_repository(self):
+        from dial_install import releases
+        source = "oci://999999999999.dkr.ecr.eu-west-1.amazonaws.com/products/tenant"
+        ctx = make_ctx(cfg=resolved(registry={"source": source}), release=releases.offline_latest(source))
+        module = next(m for m in ctx.modules if m.slot == "iam")
+        self.assertEqual(module.parameters(ctx)["McpProxyRepository"], "products/tenant/naya-dial-mcp-proxy")
+        role = template(module)["Resources"]["DeploymentManagerServiceRole"]
+        statements = role["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+        read = next(rule for rule in statements if rule["Sid"] == "ReadMcpProxyBaseImage")
+        self.assertEqual(read["Effect"], "Allow")
+        self.assertEqual(set(read["Action"]), {"ecr:GetDownloadUrlForLayer", "ecr:BatchGetImage", "ecr:BatchCheckLayerAvailability"})
+        self.assertEqual(read["Resource"]["Sub"],
+                         "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${McpProxyRepository}")
+
+
+class AppControllerRoleTests(Base):
+    def test_upgrade_keeps_existing_settings_and_rechecks_permissions(self):
+        changes = []
+        previous = {"namespace": "dial", "storageClass": {"makeDefault": "false"}, "loadBalancerCrds": {"enabled": False}}
+
+        def permitted(argv):
+            self.assertIn("system:serviceaccount:dial:dial-app-controller", argv)
+            self.assertIn("system:serviceaccounts:dial", argv)
+            return Result(0, "yes") if not changes else Result(1, "no")
+
+        def upgrade(argv):
+            self.assertNotIn("--install", argv)
+            changes.append(yaml.safe_load(Path(argv[argv.index("--values") + 1]).read_text()))
+            return Result(0)
+
+        ctx = make_ctx(responses={
+            ("kubectl", "--context", "dial-acme", "auth", "can-i"): permitted,
+            ("helm", "get", "values", "dial-cluster-base"): ok_json(previous),
+            ("helm", "upgrade", "dial-cluster-base"): upgrade,
+        })
+        for _ in range(2):
+            Bootstrap(ctx, lambda _: None).restrict_builds()
+        self.assertEqual(changes, [{**previous, "appController": {"imageBuilds": False}}])
+        self.assertEqual(len(ctx.cloud.runner.writes), 1)
+
+    def test_grants_outside_the_base_role_block_the_install(self):
+        ctx = make_ctx(responses={
+            ("kubectl", "--context", "dial-acme", "auth", "can-i", "create", "secrets"): Result(1, "no"),
+            ("kubectl", "--context", "dial-acme", "auth", "can-i", "create", "jobs.batch"): Result(0, "yes"),
+        })
+        with self.assertRaisesRegex(InstallerError, "can still create"):
+            Bootstrap(ctx, lambda _: None).cluster_base()
+
+    def test_permission_check_errors_cannot_be_mistaken_for_denied_builds(self):
+        ctx = make_ctx(responses={("kubectl", "--context", "dial-acme", "auth", "can-i"): Result(1, "", "Forbidden")})
+        with self.assertRaisesRegex(InstallerError, "Cannot check"):
+            Bootstrap(ctx, lambda _: None).restrict_builds()
+        self.assertEqual(ctx.cloud.runner.writes, [])
+
+
 class CiliumTests(Base):
     """The overlay network option: two-phase cluster, pod range checks and the platform values it needs."""
 
@@ -410,7 +467,7 @@ class CiliumTests(Base):
         self.assertEqual(values["ipam"]["operator"]["clusterPoolIPv4PodCIDRList"], ["100.96.0.0/18"])
         self.assertEqual(values["k8sServiceHost"], "abc.gr7.us-east-1.eks.amazonaws.com")
         self.assertTrue(values["image"]["repository"].startswith("123456789012.dkr.ecr."))
-        self.assertTrue(values["operator"]["image"]["override"].endswith("naya-dial-cilium-operator:v1.19.6"))
+        self.assertTrue(values["operator"]["image"]["override"].endswith("naya-dial-cilium-operator:2026.12.1"))
 
 
 class CiliumDeployTests(Base):
@@ -443,7 +500,7 @@ class CiliumOrderTests(Base):
         with mock.patch.object(tools, "which", side_effect=lambda t: f"/usr/bin/{t}"), \
                 mock.patch.object(Bootstrap, "knative_private_dns", lambda self: None), mock.patch("time.sleep"):
             bootstrap = Bootstrap(ctx, lambda _m: None)
-            bootstrap.images = mirror.addons(values.effective(ctx, chart))
+            bootstrap.images = mirror.cluster_images(ctx)
             bootstrap.knative_with_istio()
         writes = [" ".join(w) for w in ctx.cloud.runner.writes]
         host = next(i for i, w in enumerate(writes) if "patch deployment webhook" in w and "hostNetwork" in w)

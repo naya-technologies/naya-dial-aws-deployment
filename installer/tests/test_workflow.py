@@ -1,7 +1,9 @@
 """End-to-end command tests with a scripted fake AWS / Kubernetes / Helm."""
 
 import json
+import sys
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -74,11 +76,15 @@ SOURCE_HOST = "709825985650.dkr.ecr.us-east-1.amazonaws.com"
 MIRRORED = set()          # destination refs "copied" so far (reset by run_full_apply)
 
 
+ARTIFACTS = RELEASE["images"]["artifacts"]
+DIGESTS = {**RELEASE["images"]["marketplace"], **{i["image"]: i["digest"] for i in ARTIFACTS["images"].values()}}
+
+
 def crane_digest(argv):
     ref = argv[2]
-    if ref.startswith(SOURCE_HOST):
-        return Result(0, "sha256:" + "a" * 64 + "\n")
-    return Result(0, "sha256:" + "a" * 64 + "\n") if ref in MIRRORED else Result(1, "", "MANIFEST_UNKNOWN")
+    if ref.startswith((SOURCE_HOST, ARTIFACTS["registry"], "999999999999.")) or ref in MIRRORED:
+        return Result(0, DIGESTS.get(ref.rsplit("/", 1)[-1], "sha256:" + "a" * 64) + "\n")
+    return Result(1, "", "MANIFEST_UNKNOWN")
 
 
 def crane_copy(argv):
@@ -105,6 +111,7 @@ def registry_fakes():
 
 def cluster_fakes(chart="naya-helm-deployment-2026.10.1"):
     return {
+        ("kubectl", "--context", "dial-acme", "auth", "can-i"): Result(1, "no\n"),
         ("kubectl", "--context", "dial-acme", "-n", "istio-system", "get", "svc"): ok_json(
             {"status": {"loadBalancer": {"ingress": [{"hostname": "istio.elb.amazonaws.com"}]}}}),
         ("kubectl", "--context", "dial-acme", "-n", "dial", "get", "deployment", "-o"): ok_json(
@@ -138,14 +145,16 @@ class Capture:
         return "\n".join(self.lines)
 
 
+@contextmanager
 def patched_tools():
-    return mock.patch.multiple(
-        "dial_install.checks", shutil=mock.Mock(which=lambda tool: f"/usr/bin/{tool}"))
+    with mock.patch.multiple("dial_install.checks", shutil=mock.Mock(which=lambda tool: f"/usr/bin/{tool}")), \
+            mock.patch.object(tools, "which", side_effect=lambda tool: f"/usr/bin/{tool}"):
+        yield
 
 
 class CheckTests(Base):
     def run_check(self, extra=None, **aws_kw):
-        responses = {**aws_fakes(deployed=False), **(extra or {})}
+        responses = {**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes(), **(extra or {})}
         runner = FakeRunner(responses)
         say = Capture()
         with patched_tools(), mock.patch.object(secrets, "fetch", wraps=secrets.fetch):
@@ -197,7 +206,7 @@ class CheckTests(Base):
         self.assertNotIn("secret:", text)
 
     def test_missing_tool_is_reported_with_fix(self):
-        runner = FakeRunner(aws_fakes(deployed=False))
+        runner = FakeRunner({**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()})
         say = Capture()
         with mock.patch("dial_install.checks.shutil.which", return_value=None), mock.patch.object(tools, "which", return_value=None):
             code = workflow.cmd_check(options(), runner, say)
@@ -217,7 +226,7 @@ class CheckTests(Base):
 
 class PlanTests(Base):
     def test_plan_lists_every_stack_and_changes_nothing(self):
-        runner = FakeRunner(aws_fakes(deployed=False))
+        runner = FakeRunner({**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()})
         say = Capture()
         with patched_tools():
             code = workflow.cmd_plan(options(), runner, say)
@@ -229,7 +238,7 @@ class PlanTests(Base):
         self.assertEqual(runner.writes, [])
 
 
-def run_full_apply(config_path=None):
+def run_full_apply(config_path=None, capture_platform=None):
     """A non-dry-run `apply` against the scripted fake: stacks appear once `cloudformation deploy` ran."""
     MIRRORED.clear()
     runner = FakeRunner({**aws_fakes(), **cluster_fakes(), **registry_fakes()})
@@ -243,6 +252,8 @@ def run_full_apply(config_path=None):
     def run(argv, **kw):
         if argv[:3] == ["aws", "cloudformation", "deploy"]:
             state["deployed"] = True
+        if capture_platform is not None and argv[:4] == ["helm", "upgrade", "--install", "dial"]:
+            capture_platform(yaml.safe_load(Path(argv[argv.index("--values") + 1]).read_text()))
         return original(argv, **kw)
 
     runner.responses[("aws", "cloudformation", "describe-stacks")] = describe
@@ -310,6 +321,23 @@ class ApplyTests(Base):
             if argv[0] == "aws":
                 self.assertIn("--region", argv)
 
+    def test_first_install_uses_the_newly_created_identity_for_user_management(self):
+        captured = []
+        runner, code, say = run_full_apply(capture_platform=captured.append)
+        self.assertEqual(code, 0, say.text)
+        self.assertEqual(len(captured), 1)
+        values = captured[0]
+        core = values["dial"]["core"]["env"]
+        group = runner.called("aws", "cognito-idp", "admin-add-user-to-group")[0]
+        self.assertEqual(core["aidial.userManagement.bootstrapAdmin.group"], group[group.index("--group-name") + 1])
+        self.assertEqual(core["aidial.userManagement.bootstrapAdmin.subject"], "bootstrap-test-subject")
+        frontend = values["admin"]["frontend"]["env"]
+        self.assertEqual(core["aidial.userManagement.bootstrapAdmin.issuer"], frontend["AUTH_COGNITO_HOST"])
+        self.assertEqual(core["aidial.userManagement.enforceRequests"], "true")
+        self.assertEqual(values["dial"]["chat"]["env"]["AUTH_COGNITO_ADMIN_ROLE_NAMES"], frontend["ADMIN_ROLE_NAMES"])
+        temp = runner.called("aws", "cognito-idp", "admin-create-user")[0]
+        self.assertNotIn(temp[temp.index("--temporary-password") + 1], json.dumps(values))
+
     def test_values_file_is_not_left_behind_and_not_passed_inline(self):
         runner = self.full_runner()
         self.run_apply(runner)
@@ -333,7 +361,8 @@ class ApplyTests(Base):
         self.assertEqual(runner.writes, [])
 
     def test_declining_confirmation_changes_nothing(self):
-        runner = FakeRunner({**aws_fakes(deployed=False)})
+        runner = FakeRunner({**aws_fakes(deployed=False), **registry_fakes(),
+                             ("helm", "show", "values"): Result(0, CHART_VALUES_TEXT)})
         say = Capture()
         with patched_tools():
             code = workflow.cmd_apply(options(), runner, say, ask=lambda _p: "n")
@@ -361,6 +390,37 @@ class UpgradeTests(Base):
         self.assertTrue(any(a[:2] == ["helm", "upgrade"] for a in runner.writes))
         infrastructure = [a for a in runner.writes if "cloudformation" in a and "dial-install:component=sleep-wake" not in a]
         self.assertFalse(infrastructure, "upgrade must not touch infrastructure by default (only the sleep / wake control is refreshed)")
+
+    def test_direct_upgrade_checks_workload_digest_before_infrastructure_even_without_manager(self):
+        raw = workflow.config.load(options().config_path)
+        raw.update(registry={"provider": "public"}, features={"deployment_manager": False})
+
+        def changed(argv):
+            return Result(0, "sha256:" + "0" * 64) if "/naya-dial-core:" in argv[2] else crane_digest(argv)
+
+        with mock.patch.object(workflow.config, "load", return_value=raw):
+            code, output, runner = self.run_upgrade("naya-helm-deployment-2026.11.3", with_infra=True,
+                                                   extra={("/usr/bin/crane", "digest"): changed})
+        self.assertEqual(code, 1)
+        self.assertIn("naya-dial-core", output.text)
+        self.assertEqual(runner.writes, [])
+
+    def test_resumed_upgrade_restores_identity_and_installed_admission_mode(self):
+        state = {"command": "upgrade", "argv": sys.argv[1:], "done": ["prepare"],
+                 "facts": {"confirmed": True}, "outputs": FAKE_OUTPUTS, "account": "123456789012"}
+        documents = []
+
+        def platform(argv):
+            documents.append(yaml.safe_load(Path(argv[argv.index("--values") + 1]).read_text()))
+            return Result(0)
+
+        with mock.patch.object(workflow.handoff, "load_state", return_value=state):
+            code, output, _ = self.run_upgrade("naya-helm-deployment-2026.11.3",
+                                               extra={("helm", "upgrade", "--install", "dial"): platform})
+        self.assertEqual(code, 0, output.text)
+        self.assertEqual(len(documents), 1)
+        self.assertEqual(documents[0]["dial"]["core"]["env"]["aidial.userManagement.enforceRequests"], "false")
+        self.assertIn("AUTH_COGNITO_HOST", documents[0]["admin"]["frontend"]["env"])
 
     def rendered_live_values(self, secret_doc, mutate=None):
         """What Helm would report for a release installed from exactly this config and secret."""
@@ -409,13 +469,13 @@ class UpgradeTests(Base):
 
     def test_not_installed_is_a_clear_error(self):
         from dial_install.errors import InstallerError
-        runner = FakeRunner({**aws_fakes(), ("helm", "list"): Result(0, "[]")})
+        runner = FakeRunner({**aws_fakes(), **cluster_fakes(), **registry_fakes(), ("helm", "list"): Result(0, "[]")})
         with patched_tools(), self.assertRaises(InstallerError) as raised:
             workflow.cmd_upgrade(options(), runner, Capture(), ask=lambda _p: "y")
         self.assertIn("apply", raised.exception.hint)
 
     def test_release_not_in_package_is_read_from_the_marketplace_chart(self):
-        manifest = yaml.safe_load((ROOT / "releases" / f"{RELEASE['release']}.yaml").read_text())
+        manifest = yaml.safe_load((ROOT / "releases" / "2026.10.4.yaml").read_text())
         manifest.update(release="2027.1.0", notes="Adds feature X.\nNo infrastructure change.")
         manifest["chart"] = {"version": "2027.1.0"}
 
@@ -445,7 +505,7 @@ class UpgradeTests(Base):
         import test_workflow as me
         me.INFRA_REVISION["value"] = 0
         try:
-            runner = FakeRunner({**aws_fakes(), **cluster_fakes("naya-helm-deployment-2026.8.1-old")})
+            runner = FakeRunner({**aws_fakes(), **cluster_fakes("naya-helm-deployment-2026.8.1-old"), **registry_fakes()})
             with patched_tools(), self.assertRaises(InstallerError) as raised:
                 workflow.cmd_upgrade(options(), runner, Capture(), ask=lambda _p: "y")
             self.assertIn("--with-infra", raised.exception.hint)
@@ -644,18 +704,42 @@ class AdapterNamesTests(Base):
 class MirrorCommandTests(Base):
     """`mirror` copies only the images, so it can run in CloudShell while the infrastructure is being built."""
 
+    def test_mirrors_only_the_selected_images_then_skips_verified_copies(self):
+        for cni, expected in (("vpc-cni", 39), ("cilium", 41)):
+            MIRRORED.clear()
+            raw = workflow.config.load(options().config_path)
+            raw["kubernetes"] = {"cni": cni}
+            responses = {**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()}
+            MIRRORED.clear()     # start with an empty destination
+            runner = FakeRunner(responses)
+            with patched_tools(), mock.patch.object(workflow.config, "load", return_value=raw):
+                for _ in range(2):
+                    self.assertEqual(workflow.cmd_mirror(options(), runner, Capture()), 0)
+            copies = runner.called("/usr/bin/crane", "copy")
+            self.assertFalse([cmd for cmd in runner.writes if cmd[0] == "aws" and cmd[1:3] != ["ecr", "create-repository"]])
+            self.assertEqual(len(copies), expected)
+            self.assertEqual(len(MIRRORED), expected)
+            for command in copies:
+                tag = command[3].rsplit("/", 1)[1]
+                self.assertTrue(command[2].endswith("@" + DIGESTS[tag]))
+                self.assertTrue(command[3].startswith("123456789012.dkr.ecr.us-east-1.amazonaws.com/"))
+                self.assertNotIn("rag:", tag)
+            self.assertEqual(sum(cmd[2].startswith(SOURCE_HOST + "/") for cmd in copies), 29)
+            self.assertEqual(sum(cmd[2].startswith(ARTIFACTS["registry"] + "/") for cmd in copies), expected - 29)
+
     def test_copies_images_and_creates_nothing_else(self):
-        runner = FakeRunner({**aws_fakes(deployed=False), ("helm", "show", "values"): Result(0, CHART_VALUES_TEXT)})
+        runner = FakeRunner({**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()})
         say = Capture()
-        with patched_tools(), mock.patch("dial_install.mirror.copy_images", return_value=(3, 40)) as copy:
+        with patched_tools(), mock.patch("dial_install.mirror.copy_images", return_value=(3, 26)) as copy:
             code = workflow.cmd_mirror(options(), runner, say)
         self.assertEqual(code, 0, say.text)
         copy.assert_called_once()
         self.assertFalse(runner.called("aws", "cloudformation", "deploy"))
         self.assertIn("Images are in your registry", say.text)
 
-    def test_public_registry_has_nothing_to_copy(self):
-        runner = FakeRunner({**aws_fakes(deployed=False)})
+    def test_direct_marketplace_pulls_copy_infrastructure_and_buildkit_bases(self):
+        MIRRORED.clear()
+        runner = FakeRunner({**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()})
         say = Capture()
         opts = options()
         with patched_tools(), mock.patch.object(workflow.config, "load", wraps=workflow.config.load) as load:
@@ -664,7 +748,10 @@ class MirrorCommandTests(Base):
         with patched_tools(), mock.patch.object(workflow.config, "load", return_value=raw):
             code = workflow.cmd_mirror(opts, runner, say)
         self.assertEqual(code, 0)
-        self.assertIn("nothing to copy", say.text)
+        copies = runner.called("/usr/bin/crane", "copy")
+        self.assertEqual(len(copies), 12)
+        self.assertEqual(sum(cmd[2].startswith(ARTIFACTS["registry"] + "/") for cmd in copies), 10)
+        self.assertEqual(sum("/naya-dial-mcp-proxy@" in cmd[2] for cmd in copies), 2)
 
 
 class UninstallTests(Base):

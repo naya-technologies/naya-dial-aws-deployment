@@ -55,10 +55,10 @@ def _parser() -> argparse.ArgumentParser:
 
     sub.add_parser("init", help="ask a few questions and write dial.yaml")
     common(sub.add_parser("check", help="verify everything is ready (changes nothing)"))
-    mirror = sub.add_parser("mirror", help="copy the product images into your private ECR only (apply does this too)")
+    mirror = sub.add_parser("mirror", help="stage product and infrastructure images in your ECR")
     common(mirror)
     mirror.add_argument("--allow-missing-images", type=int, default=0, metavar="N",
-                        help="continue when up to N images cannot be copied (default 0)")
+                        help="allow up to N failed copies for older releases without digest pins")
     common(sub.add_parser("plan", help="show what apply will create or update (changes nothing)"))
 
     apply = sub.add_parser("apply", help="create the infrastructure and install DIAL")
@@ -68,7 +68,7 @@ def _parser() -> argparse.ArgumentParser:
     apply.add_argument("--continue", dest="continue_run", action="store_true",
                        help="carry on an installation that was interrupted (for example when CloudShell logged you out); no questions")
     apply.add_argument("--allow-missing-images", type=int, default=0, metavar="N",
-                       help="continue when up to N images cannot be copied (default 0); the affected components stay down")
+                       help="allow up to N failed copies for older releases without digest pins")
 
     upgrade = sub.add_parser("upgrade", help="move an installed DIAL to the version in this package")
     common(upgrade)
@@ -98,7 +98,7 @@ def _parser() -> argparse.ArgumentParser:
         one.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
         one.add_argument("--dry-run", action="store_true", help="print the commands instead of running them")
         if action in ("install", "upgrade"):
-            one.add_argument("--version", dest="addon_version", help="a specific version (registry tag) instead of the newest one")
+            one.add_argument("--version", dest="addon_version", help="a registry tag for add-ons without a fixed digest")
             one.add_argument("--instance-type", help="add-ons with their own nodes (AI RAG): EC2 instance type of the node group")
             one.add_argument("--nodes", help="add-ons with their own nodes: number of nodes (1-10)")
             one.add_argument("--no-dedicated-nodes", action="store_true",

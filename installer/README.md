@@ -8,7 +8,7 @@ Install and upgrade DIAL on AWS from one configuration file.
 ./dial-install install-tools   # download kubectl, helm and crane into ~/.dial-install/bin
 ./dial-install check           # verify everything is ready (changes nothing)
 ./dial-install plan            # show what will be created (changes nothing)
-./dial-install mirror          # copy only the product images into your private ECR
+./dial-install mirror          # stage the selected product and infrastructure images in your ECR
 ./dial-install apply           # build the infrastructure and install DIAL
 ./dial-install status          # stacks, installed version, DNS records to create
 ./dial-install upgrade         # move to a newer DIAL release later
@@ -38,13 +38,13 @@ Every command that reads `dial.yaml` accepts the same options:
 | `install-tools` | Downloads `kubectl`, `helm` and `crane` (checksum verified). Not needed with the `-offline-` package. | No | none |
 | `check` | Verifies tools, credentials, secret, certificate, chart, quotas, images. | No | common |
 | `plan` | Lists the stacks and platform changes `apply` will make. | No | common |
-| `mirror` | Copies the product images from the Marketplace registry into your private ECR, several at a time, and nothing else. `apply` does the same step and skips what is already there, so run `mirror` first from a fast place (for example CloudShell) to save time. | ECR only | common, `--allow-missing-images N` continue when up to N images cannot be copied |
+| `mirror` | Copies the selected images to your ECR. Matching digests are skipped. | ECR only | common, `--allow-missing-images N` for older releases without digest pins |
 | `apply` | Creates or updates the infrastructure, copies images, installs DIAL. Safe to repeat; it resumes. | Yes | `-y/--yes` skip the question, `--dry-run` print the commands, `--continue` carry on an interrupted installation (no questions), `--allow-missing-images N` continue when up to N images cannot be copied (those components stay down) |
 | `status` | Shows the stacks, the installed chart version and the DNS records to create. With `features.desktop_app` it also checks and recreates the DIAL X Desktop connection file. | No | common |
 | `upgrade` | Moves an installed DIAL to the release in this package. | Yes | `-y/--yes`, `--dry-run`, `--with-infra` also update the CloudFormation stacks |
 | `grant-access <arn>` | Gives an IAM user or role cluster-admin through an EKS access entry. | EKS only | common |
 | `uninstall` (alias `remove`) | Removes everything this installation created, in an order that cannot get stuck, and checks at the end that nothing is left. Asks you to type the installation name. Details: [docs/UNINSTALL.md](docs/UNINSTALL.md). | **Deletes** | `-y/--yes`, `--dry-run`, `--keep-images` keep the mirrored images, `--keep-secret`, `--keep-snapshot` keep the final database snapshot |
-| `add-ons` (alias `addons`) | `list`, `install <id>`, `upgrade <id>`, `remove <id>`: optional products (AI Brain, ...) from Naya's registry, installed next to the platform. Details: [docs/ADDONS.md](docs/ADDONS.md). | `install`, `upgrade`, `remove` change the cluster and your ECR | `-y/--yes`, `--dry-run`; `install`/`upgrade`: `--version <tag>` (default: the newest), `--model <id>`, `--instance-type <type>`, `--nodes <n>`, `--no-dedicated-nodes` (settings of add-ons that have them); `remove`: `--keep-images` |
+| `add-ons` (alias `addons`) | `list`, `install <id>`, `upgrade <id>`, `remove <id>`: optional products (AI Brain, ...) from Naya's registry, installed next to the platform. Details: [docs/ADDONS.md](docs/ADDONS.md). | `install`, `upgrade`, `remove` change the cluster and your ECR | `-y/--yes`, `--dry-run`; `install`/`upgrade`: `--version <tag>` (use the catalog version for pinned add-ons), `--model <id>`, `--instance-type <type>`, `--nodes <n>`, `--no-dedicated-nodes` (settings of add-ons that have them); `remove`: `--keep-images` |
 | `sleep`, `wake` | Starts the state machine `<name>-sleep` or `<name>-wake` and waits: nodes and database stop or start. Details: [docs/SLEEP_WAKE.md](docs/SLEEP_WAKE.md). | Yes (stops / starts) | `-y/--yes`, `--dry-run` |
 | `releases` | Lists the releases in this package. | No | none |
 | `verify-release` | Vendor: checks that every image of a release exists in the Marketplace registry. | No | common (`--chart <dir>`: check a local chart before publishing) |
@@ -84,7 +84,7 @@ No `pip install`, no repository clone: unpack the package and run it. The `-offl
 | Add-ons (optional) | `./dial-install add-ons`, catalog in [addons/](addons/) | Products from Naya's registry, each its own Helm release; see [docs/ADDONS.md](docs/ADDONS.md) |
 | Sleep / wake | `<name>-sleep-wake` stacks, end of `apply` | Two Step Functions state machines, their Lambda and optional schedules; see [docs/SLEEP_WAKE.md](docs/SLEEP_WAKE.md) |
 | Cluster prerequisites | Helm chart `dial-cluster-base` (inside this package) | Namespace, storage class, permissions, CRDs |
-| Images | `registry/ecr-mirror` | Copies the product images from the Marketplace registry into your private ECR |
+| Images | `registry/ecr-mirror` | Copies platform and cluster images into your ECR. See [image prerequisites](docs/PREREQUISITES.md). |
 | Platform | Helm chart `naya-helm-deployment` from the AWS Marketplace registry | The DIAL umbrella chart; sources in [../charts](../charts/README.md) |
 
 Every layer is a small module. See [docs/DEVELOPING.md](docs/DEVELOPING.md).
@@ -95,17 +95,17 @@ Every layer is a small module. See [docs/DEVELOPING.md](docs/DEVELOPING.md).
 - Secrets live in one AWS Secrets Manager secret that **you** create. The installer only reads it.
 - Helm is never run with `--wait`; readiness is verified separately with clear messages.
 - Every AWS call carries an explicit region; every kubectl/helm call carries an explicit context.
-- Infrastructure state is CloudFormation itself. `dial.yaml` and the progress of a command are kept in the installation's S3 bucket
-  (no secret), so a new or wiped CloudShell continues where the last one stopped. Nothing is needed on the machine that runs the installer.
+- CloudFormation owns infrastructure state. Keep installer logs, the S3 progress object and its previous versions private.
+  They can contain the first administrator's temporary password. See [first sign-in](docs/INSTALL.md).
 - A private cluster API: the same command runs in two places (your CloudShell, then a CloudShell inside the VPC) and prints what to do.
 - `apply` and `upgrade` never delete anything. Only `uninstall` deletes, only what this installation created
   (stacks carrying the installer's tag, repositories tagged with the installation name), and only after you type the name.
 
-## Status of this version (2.0.0)
+## Release 2026.12.1 (installer 2.1.0)
 
-Tested: configuration, validation, module contracts, CloudFormation templates (cfn-lint), value generation,
-and the complete `check / plan / mirror / apply / upgrade / status` flows against a scripted fake of AWS, Kubernetes
-and Helm. Installed end to end on real AWS accounts (new VPC, public load balancer, Cognito sign-in).
+The platform chart includes User Management, Flow Builder, Evaluation, File Processing and pooled Python sessions.
+New Code App builds are disabled. A saved Code App may still exist, but its build will fail.
+Deployment Manager keeps its own build permissions. RAG is an [optional add-on](docs/ADDONS.md).
 
-Known open items, including the license behavior of `dial-core` 2026.10.1, are listed in
-[docs/DEVELOPING.md](docs/DEVELOPING.md#open-items).
+Use the installer that matches the chart. Run `./dial-install check` before installing and read the
+[upgrade instructions](docs/UPGRADE.md) before changing an existing deployment.

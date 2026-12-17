@@ -22,20 +22,24 @@ endpoint). It downloads nothing else: Istio, Knative and the Cluster Autoscaler 
 - **Package `dial-install-<version>.tar.gz`** (small) expects those three tools on the machine; `install-tools` downloads them
   from their official sites. AWS CloudShell is a good place for it.
 
-## Container images (default: copied into your own ECR)
+## Container images
 
-By default the installer copies the product images from the AWS Marketplace registry into **your private ECR**
-(`registry.provider: ecr-mirror`) and the cluster pulls from there. This needs:
+The standard profile copies 29 product image variants from AWS Marketplace into your ECR.
+For cluster setup it copies 10 images for Istio, Knative and Cluster Autoscaler from
+`458490025663.dkr.ecr.us-east-1.amazonaws.com`. Choosing Cilium adds two images from the same registry.
+RAG is installed only when requested. The installer needs connectivity to both source registries and the destination.
+It streams the copies directly between registries.
 
-- internet access from the machine that runs the installer (AWS CloudShell has it);
-- ECR permissions: `ecr:GetAuthorizationToken`, `ecr:DescribeRepositories`, `ecr:CreateRepository`,
-  `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`,
-  `ecr:PutImage`, `ecr:TagResource`;
-- nothing else: images stream registry-to-registry, so no Docker daemon and no local disk space are needed.
-
-About 37 images are copied: the platform workloads, the build tools used by the Deployment Manager, and the cluster add-ons
-(Cluster Autoscaler, Istio, Knative), so the cluster needs no access to Docker Hub, Quay, GCR or GHCR for images. Several GB in total. The first copy takes 10-30 minutes; later runs copy only what changed.
-Set `registry.provider: public` to skip the copy and pull straight from the Marketplace registry.
+- Your installation identity needs `ecr:GetAuthorizationToken`, read access to the source repositories
+  and permission to read back the destination. Read operations include `ecr:BatchGetImage`,
+  `ecr:GetDownloadUrlForLayer` and `ecr:BatchCheckLayerAvailability`.
+- The Artifacts registry owner must authorize the purchasing account to pull the selected repositories.
+  Confirm access in advance. The installer checks the image tags and expected digests before fresh setup.
+- Your own ECR requires `ecr:DescribeRepositories`, `ecr:CreateRepository`, `ecr:TagResource`,
+  `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload` and `ecr:PutImage`.
+- With `registry.provider: public`, pods pull product images directly from Marketplace. The installer still copies
+  infrastructure images and, with Deployment Manager enabled, the Alpine and Debian MCP proxy bases used by BuildKit.
+  The RAG add-on requires `ecr-mirror`.
 
 ## Add-ons (optional)
 

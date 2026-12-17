@@ -12,6 +12,8 @@ storageClass:
 appController:
   # ServiceAccount created by the dial-platform chart for the App Controller.
   serviceAccountName: dial-app-controller
+  # Older releases shipped a complete Python image builder.
+  imageBuilds: false
 
 # AWS Load Balancer Controller CRDs. Installed as regular templates (not crds/) so that
 # `helm upgrade` keeps them current; they are never removed with the release (resource-policy keep).

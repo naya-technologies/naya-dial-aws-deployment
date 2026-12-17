@@ -118,6 +118,9 @@ placeholders:
   CORE_ADMIN_RULES:
     source: derived
     description: Core authorization rules for FULL_ADMIN and existing administrative roles.
+  CORE_STUDIO_ROLES:
+    source: derived
+    description: Cognito developer group allowed to edit Studio resources in addition to administrators.
   ADMIN_BACKEND_ROLE_MAPPING:
     source: derived
     description: JSON string for the Cognito groups to DIAL Admin roles mapping.

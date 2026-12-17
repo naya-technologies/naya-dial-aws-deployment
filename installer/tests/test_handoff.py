@@ -315,13 +315,20 @@ class ReleaseFromTheKeptChartTests(Base):
     """Inside a closed VPC the Marketplace cannot be asked for a release that is not in the package: the kept chart carries it."""
 
     def test_a_release_the_package_does_not_know_comes_from_the_chart_kept_in_s3(self):
-        import test_workflow as w
+        import yaml
         from dial_install import workflow
+        from dial_install.errors import InstallerError
         s3 = S3()
-        chart = ROOT.parent / "charts" / "dial-platform"
+        manifest = workflow.releases.load_bundled("2026.10.4")
+        manifest["release"] = manifest["chart"]["version"] = "2099.1.1"
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-            archive.add(str(chart), arcname="naya-helm-deployment")
+            for name, doc in (("Chart.yaml", {"name": "naya-helm-deployment", "version": manifest["release"]}),
+                              ("release.yaml", manifest)):
+                body = yaml.safe_dump(doc).encode()
+                info = tarfile.TarInfo("naya-helm-deployment/" + name)
+                info.size = len(body)
+                archive.addfile(info, io.BytesIO(body))
         s3.objects[f"s3://dial-storage-123456789012-us-east-1/dial-install/acme/chart.tgz"] = buffer.getvalue()
         runner = FakeRunner({**s3.responses(), ("aws", "sts", "get-caller-identity"): ok_json({"Account": "123456789012"}),
                              ("helm", "pull"): Result(1, "", "i/o timeout"), ("aws", "ecr", "get-login-password"): Result(1, "", "timeout")})
@@ -332,7 +339,9 @@ class ReleaseFromTheKeptChartTests(Base):
             raw["release"] = "2099.1.1"                        # not in the package
             config.write_text(yaml.safe_dump(raw))
             ctx, _ = workflow.build_context(workflow.Options(config_path=config), runner)
-        self.assertEqual(ctx.release["release"], yaml.safe_load((chart / "release.yaml").read_text())["release"])
+            with self.assertRaisesRegex(InstallerError, "does not match"):
+                workflow.build_context(workflow.Options(config_path=config, release="2099.1.2"), runner)
+        self.assertEqual(ctx.release["release"], "2099.1.1")
         self.assertTrue(Path(ctx.cache["local_chart"], "Chart.yaml").is_file())
 
     def test_without_a_kept_chart_the_error_is_the_marketplace_one(self):
