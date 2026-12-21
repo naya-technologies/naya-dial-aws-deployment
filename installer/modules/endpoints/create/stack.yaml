@@ -8,12 +8,20 @@ Parameters:
     Type: String
   PrivateSubnet2Id:
     Type: String
-  PrivateRouteTableId:
+  PrivateRouteTableIds:
+    Type: CommaDelimitedList
+    Description: Unique route tables of both private subnets for the S3 and DynamoDB gateways
+  KeepCognitoEndpoint:
     Type: String
-    Description: Route table that gets the S3 gateway endpoint
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Preserve an existing installer-owned endpoint on upgrade without intercepting user pool DNS
   EndpointSecurityGroupId:
     Type: String
     Description: Security group that allows HTTPS from the cluster to the interface endpoints
+
+Conditions:
+  HasCognitoEndpoint: !Equals [!Ref KeepCognitoEndpoint, 'true']
 
 Resources:
   # Needed by EKS nodes and the load balancer controller.
@@ -53,7 +61,7 @@ Resources:
       VpcId: !Ref VPCId
       ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
       VpcEndpointType: Gateway
-      RouteTableIds: [!Ref PrivateRouteTableId]
+      RouteTableIds: !Ref PrivateRouteTableIds
 
   # Needed by the sleep / wake worker Lambda (it runs in the VPC): its lock table, the database and the node groups' scaling groups.
   DynamoDBEndpoint:
@@ -62,7 +70,7 @@ Resources:
       VpcId: !Ref VPCId
       ServiceName: !Sub 'com.amazonaws.${AWS::Region}.dynamodb'
       VpcEndpointType: Gateway
-      RouteTableIds: [!Ref PrivateRouteTableId]
+      RouteTableIds: !Ref PrivateRouteTableIds
 
   RDSEndpoint:
     Type: AWS::EC2::VPCEndpoint
@@ -104,6 +112,26 @@ Resources:
       SubnetIds: [!Ref PrivateSubnet1Id, !Ref PrivateSubnet2Id]
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
+  EKSAuthEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPCId
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.eks-auth'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnet1Id, !Ref PrivateSubnet2Id]
+      SecurityGroupIds: [!Ref EndpointSecurityGroupId]
+
+  LicenseManagerEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPCId
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.license-manager'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnet1Id, !Ref PrivateSubnet2Id]
+      SecurityGroupIds: [!Ref EndpointSecurityGroupId]
+
   ELBEndpoint:
     Type: AWS::EC2::VPCEndpoint
     Properties:
@@ -114,14 +142,15 @@ Resources:
       SubnetIds: [!Ref PrivateSubnet1Id, !Ref PrivateSubnet2Id]
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
-  # Cognito's endpoint is not offered in every Availability Zone; one subnet is enough.
+  # Both Cognito modes use a pool domain. Keep an old endpoint, but route the API and OAuth via controlled egress.
   CognitoIdpEndpoint:
+    Condition: HasCognitoEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
       ServiceName: !Sub 'com.amazonaws.${AWS::Region}.cognito-idp'
       VpcEndpointType: Interface
-      PrivateDnsEnabled: true
+      PrivateDnsEnabled: false
       SubnetIds: [!Ref PrivateSubnet2Id]
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 

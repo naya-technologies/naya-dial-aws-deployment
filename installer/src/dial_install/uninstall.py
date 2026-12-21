@@ -18,11 +18,13 @@ import time
 from typing import Callable
 
 from . import addons, licenses, power
-from .bootstrap import Bootstrap
+from .bootstrap import Bootstrap, ISTIO_NAMESPACE
 from .context import Context
-from .errors import CommandError
+from .errors import CommandError, InstallerError, SessionExpired
+from .values import placeholders
 
 REVISION_TAG = "dial-install:infra-revision"        # set on every stack by infra.deploy
+ISTIO_SERVICE = f"{ISTIO_NAMESPACE}/istio-ingressgateway"
 LAST_SLOTS = ("endpoints", "network", "storage")    # deleted after everything else, in this order
 Say = Callable[[str], None]
 
@@ -39,31 +41,46 @@ class Uninstaller:
         self.dry_run = ctx.cloud.runner.dry_run
         self._buckets: list[str] = []
         self.namespace = ctx.release["helm_release"]["namespace"]
+        self.ingress_group = placeholders.resolve(ctx, {"ALB_GROUP_NAME"})["ALB_GROUP_NAME"]
         self.vpc_id: str | None = None
 
     # ---- what exists ---------------------------------------------------------------------------
     def owned_stacks(self) -> dict[str, str]:
         """slot -> stack name, for the installation's stacks that exist and carry the installer's tag."""
+        self.vpc_id = None
         found: dict[str, str] = {}
         for module in self.ctx.modules:
             if not module.stack_file:
                 continue
             name = self.ctx.stack_name(module.slot)
-            data = self.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name", name, check=False)
+            try:
+                data = self.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name", name)
+            except CommandError as error:
+                if "does not exist" in error.stderr:
+                    continue
+                raise
             if not data or not data.get("Stacks"):
                 continue
-            tags = {t["Key"] for t in data["Stacks"][0].get("Tags", [])}
+            tags = {t["Key"]: t.get("Value") for t in data["Stacks"][0].get("Tags", [])}
             if REVISION_TAG not in tags:
                 self.say(f"  skipping stack {name}: it was not created by dial-install")
                 continue
+            if tags.get("dial-install:installation") != self.ctx.name:
+                raise InstallerError(f"Cannot confirm that stack {name} belongs to this installation.",
+                                     "Check the dial-install:installation tag before removing any resources.")
+            if module.slot == "network":
+                self.vpc_id = self._network_vpc(data["Stacks"][0])
             found[module.slot] = name
         return found
 
-    def _outputs(self, stack: str) -> dict[str, str]:
-        data = self.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name", stack, check=False)
-        if not data or not data.get("Stacks"):
-            return {}
-        return {o["OutputKey"]: o["OutputValue"] for o in data["Stacks"][0].get("Outputs", [])}
+    def _network_vpc(self, stack: dict) -> str | None:
+        """The network stack exports a created VPC, but takes an existing/shared one as a parameter."""
+        output = next((o["OutputValue"] for o in stack.get("Outputs", []) if o["OutputKey"] == "VPCId"), None)
+        parameter = next((p["ParameterValue"] for p in stack.get("Parameters", []) if p["ParameterKey"] == "VPCId"), None)
+        if parameter != self.ctx.cfg["network"].get("vpc_id") or (parameter and output and parameter != output):
+            raise InstallerError("The network stack's VPC does not match the installation configuration.",
+                                 "Check the installation name, region and network.vpc_id before uninstalling.")
+        return parameter or output
 
     def _resources(self, stack: str, resource_type: str) -> list[str]:
         data = self.cloud.aws_json("cloudformation", "describe-stack-resources", "--stack-name", stack, check=False)
@@ -92,7 +109,7 @@ class Uninstaller:
     def plan(self) -> list[str]:
         stacks = self.owned_stacks()
         lines = [f"Cluster workloads: DIAL, Knative, Istio, load balancers, volumes (cluster {self.ctx.cluster_name})",
-                 f"Private DNS zone {self.namespace}.knative.{self.ctx.name}.internal"]
+                 f"Private DNS zone {self.namespace}.knative.{self.ctx.name}.internal if created by this installation"]
         lines += [f"CloudFormation stack {addons.node_stack(self.ctx, name)} (add-on {name})" for name in self.addon_node_groups()]
         lines += [f"CloudFormation stack {name} ({slot})" for slot, name in stacks.items()]
         lines += [f"Sleep / wake control (stacks {power.control_stack(self.ctx)} and {power.artifacts_stack(self.ctx)}) if it exists"]
@@ -110,15 +127,13 @@ class Uninstaller:
     def run(self) -> list[str]:
         """Remove everything; returns what is still left (empty when the account is clean)."""
         stacks = self.owned_stacks()
-        network = stacks.get("network")
-        if network:
-            self.vpc_id = self._outputs(network).get("VPCId")
         self.report_license()
+        self.private_zone()                  # verify the CNAME while the Istio load balancer still exists
         self.database_awake(stacks.get("database"))
-        self.cluster_workloads()
+        if "compute" in stacks:
+            self.cluster_workloads()
         self.addon_stacks()
         self.sleep_wake_control()
-        self.private_zone()
         self.database_protection(stacks.get("database"))
         self.delete_stacks(stacks)
         self.disks()
@@ -127,7 +142,13 @@ class Uninstaller:
         return self.leftovers()
 
     def report_license(self) -> None:
-        rows = licenses.consumed(self.cloud)
+        try:
+            rows = licenses.consumed(self.cloud)
+        except SessionExpired:
+            raise
+        except InstallerError as error:
+            self.say(f"  DIAL X usage unavailable. {error.message}")
+            return
         if rows:
             self.say("  License usage in this account: " + licenses.describe(rows) + ".")
             self.say("  DIAL's checkouts are provisional: once DIAL is removed nothing renews them and AWS returns them by itself. "
@@ -143,7 +164,7 @@ class Uninstaller:
             self.say("    the cluster does not exist; skipping")
         else:
             self.cloud.aws("eks", "update-kubeconfig", "--name", self.ctx.cluster_name,
-                           "--alias", self.cloud.kube_context, check=False)
+                           "--alias", self.cloud.kube_context, write=True)
             kubectl = self.cloud.kubectl
             kubectl("-n", self.namespace, "delete", "ingress", "--all", "--wait=false", write=True, check=False)
             kubectl("-n", "istio-system", "delete", "svc", "istio-ingressgateway", "--wait=false", write=True, check=False)
@@ -158,11 +179,44 @@ class Uninstaller:
                     write=True, check=False)
         self._remove_orphans()
 
+    def _controller_owns(self, tags: list[dict], *, security_group: bool = False) -> bool:
+        values = {t["Key"]: t["Value"] for t in tags}
+        if values.get("elbv2.k8s.aws/cluster") != self.ctx.cluster_name:
+            return False
+        ingress = values.get("ingress.k8s.aws/stack")
+        service = values.get("service.k8s.aws/stack")
+        if ingress and service:
+            raise InstallerError(f"Conflicting load balancer ownership tags for ingress {ingress} and service {service}.")
+        if security_group and values.get("elbv2.k8s.aws/resource") == "backend-sg":
+            return not (ingress or service)
+        return ingress == self.ingress_group or service == ISTIO_SERVICE
+
+    def _owned_elb_resources(self, resources: list[dict], arn_key: str) -> list[dict]:
+        """VPC membership limits the search. Only the controller's tags establish ownership."""
+        owned = []
+        for resource in resources:
+            if resource.get("VpcId") != self.vpc_id:
+                continue
+            arn = resource[arn_key]
+            try:
+                data = self.cloud.aws_json("elbv2", "describe-tags", "--resource-arns", arn)
+            except CommandError as error:
+                if "(LoadBalancerNotFound)" in error.stderr or "(TargetGroupNotFound)" in error.stderr:
+                    continue                     # the controller already removed it
+                raise
+            entries = (data or {}).get("TagDescriptions", [])
+            if len(entries) != 1 or entries[0].get("ResourceArn") != arn:
+                raise InstallerError(f"Cannot confirm the ownership tags of {arn}.")
+            tags = entries[0].get("Tags", [])
+            if self._controller_owns(tags):
+                owned.append({**resource, "Tags": tags})
+        return owned
+
     def _balancers(self) -> list[dict]:
         if not self.vpc_id:
             return []
-        data = self.cloud.aws_json("elbv2", "describe-load-balancers", check=False) or {}
-        return [b for b in data.get("LoadBalancers", []) if b.get("VpcId") == self.vpc_id]
+        data = self.cloud.aws_json("elbv2", "describe-load-balancers") or {}
+        return self._owned_elb_resources(data.get("LoadBalancers", []), "LoadBalancerArn")
 
     def _wait_for_load_balancers(self, minutes: int) -> None:
         if self.dry_run:
@@ -173,17 +227,25 @@ class Uninstaller:
 
     def _remove_orphans(self) -> None:
         """Load balancers, target groups and security groups the controller could not remove."""
+        if not self.vpc_id:
+            return
         for balancer in self._balancers():
-            self.cloud.aws("elbv2", "delete-load-balancer", "--load-balancer-arn", balancer["LoadBalancerArn"],
-                           write=True, check=False)
-        if not self._balancers() or self.dry_run:
-            groups = self.cloud.aws_json("elbv2", "describe-target-groups", check=False) or {}
+            arn = balancer["LoadBalancerArn"]
+            try:
+                self.cloud.aws("elbv2", "delete-load-balancer", "--load-balancer-arn", arn, write=True)
+            except CommandError as error:
+                if "(LoadBalancerNotFound)" in error.stderr:
+                    continue
+                raise
             if not self.dry_run:
-                time.sleep(20)
-            for group in groups.get("TargetGroups", []):
-                if group.get("VpcId") == self.vpc_id and self.vpc_id:
-                    self.cloud.aws("elbv2", "delete-target-group", "--target-group-arn", group["TargetGroupArn"],
-                                   write=True, check=False)
+                self.cloud.aws("elbv2", "wait", "load-balancers-deleted", "--load-balancer-arns", arn)
+        groups = self.cloud.aws_json("elbv2", "describe-target-groups") or {}
+        for group in self._owned_elb_resources(groups.get("TargetGroups", []), "TargetGroupArn"):
+            try:
+                self.cloud.aws("elbv2", "delete-target-group", "--target-group-arn", group["TargetGroupArn"], write=True)
+            except CommandError as error:
+                if "(TargetGroupNotFound)" not in error.stderr:
+                    raise
         self._remove_controller_security_groups()
 
     def _remove_controller_security_groups(self) -> None:
@@ -191,14 +253,23 @@ class Uninstaller:
         stop the network stack from deleting its VPC."""
         if not self.vpc_id or self.dry_run:
             return
-        for _ in range(3):                      # a group can only go after the groups that refer to it
+        for attempt in range(3):                # a group can only go after the groups that refer to it
             found = self.cloud.aws_json("ec2", "describe-security-groups", "--filters", f"Name=vpc-id,Values={self.vpc_id}",
-                                        check=False) or {}
-            groups = [g for g in found.get("SecurityGroups", []) if g.get("GroupName", "").startswith("k8s-")]
-            if not groups:
-                return
+                                        f"Name=tag:elbv2.k8s.aws/cluster,Values={self.ctx.cluster_name}") or {}
+            groups = [g for g in found.get("SecurityGroups", []) if g.get("VpcId") == self.vpc_id
+                      and g.get("GroupName", "").startswith("k8s-") and self._controller_owns(g.get("Tags", []), security_group=True)]
+            dependency = False
             for group in groups:
-                self.cloud.aws("ec2", "delete-security-group", "--group-id", group["GroupId"], write=True, check=False)
+                try:
+                    self.cloud.aws("ec2", "delete-security-group", "--group-id", group["GroupId"], write=True)
+                except CommandError as error:
+                    if "(InvalidGroup.NotFound)" in error.stderr:
+                        continue
+                    if "(DependencyViolation)" not in error.stderr or attempt == 2:
+                        raise
+                    dependency = True
+            if not dependency:
+                return
             time.sleep(5)
 
     def addon_stacks(self) -> None:
@@ -239,18 +310,45 @@ class Uninstaller:
     def private_zone(self) -> None:
         zone_name = f"{self.namespace}.knative.{self.ctx.name}.internal"
         if not self.vpc_id:
+            self.say(f"  Skipping private DNS and load balancer cleanup: no owned network stack identifies the VPC for {zone_name}.")
             return
-        zone_id = Bootstrap(self.ctx, self.say)._find_private_zone(zone_name, self.vpc_id)
-        if not zone_id:
+        bootstrap = Bootstrap(self.ctx, self.say)
+        detail = bootstrap._find_private_zone(zone_name, self.vpc_id)
+        if not detail:
             return
-        self.say(f"  Removing the private DNS zone {zone_name}")
-        records = self.cloud.aws_json("route53", "list-resource-record-sets", "--hosted-zone-id", zone_id, check=False) or {}
-        changes = [{"Action": "DELETE", "ResourceRecordSet": r} for r in records.get("ResourceRecordSets", [])
-                   if r["Type"] not in ("NS", "SOA")]
-        if changes:
+        zone = detail["HostedZone"]
+        zone_id = zone["Id"].rsplit("/", 1)[-1]
+        if not bootstrap.owns_private_zone(zone):
+            self.say(f"  Keeping private DNS zone {zone_name} ({zone_id}) and its records: installer ownership is unconfirmed.")
+            return
+        if len(detail["VPCs"]) != 1:
+            raise InstallerError(f"Private DNS zone {zone_name} ({zone_id}) is associated with other VPCs.",
+                                 "Review its associations before removing this installation.")
+        records = self.cloud.aws_json("route53", "list-resource-record-sets", "--hosted-zone-id", zone_id)
+        custom = [r for r in records["ResourceRecordSets"]
+                  if r["Name"].rstrip(".") != zone_name or r["Type"] not in ("NS", "SOA")]
+        if custom and (len(custom) != 1 or not self._istio_record(zone_name, custom[0])):
+            raise InstallerError(f"Private DNS zone {zone_name} ({zone_id}) has records that cannot be attributed to this installation.",
+                                 "Check the wildcard CNAME against the Istio load balancer and review any additional records.")
+        self.say(f"  Removing the private DNS zone {zone_name} ({zone_id})")
+        if custom:
+            changes = [{"Action": "DELETE", "ResourceRecordSet": custom[0]}]
             self.cloud.aws("route53", "change-resource-record-sets", "--hosted-zone-id", zone_id,
-                           "--change-batch", json.dumps({"Changes": changes}), write=True, check=False)
-        self.cloud.aws("route53", "delete-hosted-zone", "--id", zone_id, write=True, check=False)
+                           "--change-batch", json.dumps({"Changes": changes}), write=True)
+        self.cloud.aws("route53", "delete-hosted-zone", "--id", zone_id, write=True)
+
+    def _istio_record(self, zone_name: str, record: dict) -> bool:
+        """Route 53 escapes the wildcard and may return absolute DNS names with a trailing dot."""
+        values = record.get("ResourceRecords", [])
+        if len(values) != 1:
+            return False
+        name = record["Name"].rstrip(".").replace(r"\052.", "*.")
+        target = values[0]["Value"].rstrip(".")
+        normalized = {**record, "Name": name, "ResourceRecords": [{"Value": target}]}
+        if normalized != Bootstrap.knative_record(zone_name, target):
+            return False
+        return any(lb.get("DNSName", "").rstrip(".") == target
+                   and {"Key": "service.k8s.aws/stack", "Value": ISTIO_SERVICE} in lb["Tags"] for lb in self._balancers())
 
     def database_protection(self, stack: str | None) -> None:
         if not stack:

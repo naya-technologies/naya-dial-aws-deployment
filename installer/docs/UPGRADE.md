@@ -16,8 +16,18 @@ You choose the release; the installer takes the chart, image, add-on, Kubernetes
 
 ### Release 2026.12.1
 
-Use installer 2.1.0 with the matching image list. An upgrade from infrastructure revision 4 or earlier
-requires `--with-infra` for the Deployment Manager permission to read its local MCP proxy repository.
+Use installer 2.2.0 with the matching image list. An upgrade from infrastructure revision 5 or earlier
+requires `--with-infra`. Check both selected subnets, endpoint ownership and the Cognito sign-in path before
+starting the upgrade. A previous installer-owned Cognito interface endpoint is retained with private DNS
+disabled. Review the effect on other users of that VPC first. Existing endpoint ingress rules managed by the
+links stack stay in that stack. A fresh installation creates the rule before starting workers.
+
+For SAML, add [the explicit group mapping](CONFIGURATION.md#saml-groups). Verify the pool tier, review previously
+stored group values and revoke old sessions before enabling the trigger. Confirm that the initial local
+administrator retains access after sign-in and token refresh. A platform rollback alone cannot undo a pool or
+network change. For earlier revisions the stack update also grants Deployment Manager read access to its
+local MCP proxy repository.
+
 An omitted `features.user_management` preserves existing admission. Register users before explicitly enabling it.
 If the existing services have different admission settings, the installer stops for an explicit choice.
 
@@ -30,9 +40,15 @@ Finish active Python sessions before upgrading.
 The ordinary platform upgrade leaves the installed Istio, Knative, Cilium and autoscaler versions unchanged.
 An add-on requires the installed platform version to match the selected release, including inside a closed VPC.
 Review cluster component upgrades independently. A platform Helm rollback alone does not restore a separate
-cluster-base revision or infrastructure permissions.
+cluster-base revision or infrastructure permissions. Removing the SAML configuration from an existing
+federated stack stops the infrastructure preflight. A migration to native-only sign-in needs separate
+planning to remove the previous provider, triggers and role grants safely.
 
 If the release changed the infrastructure templates, `upgrade` stops and tells you to add `--with-infra`:
+
+**Review the infrastructure changes before running this command.** With this option, the installer
+applies the infrastructure before asking about the Helm upgrade. Declining that prompt leaves any
+completed CloudFormation changes in place.
 
 ```
 ./dial-install upgrade --with-infra

@@ -274,11 +274,15 @@ class Bootstrap:
         if self.cloud.runner.dry_run or not hostname:
             self.cloud.aws("route53", "create-hosted-zone", "--name", zone_name, write=True)
             return
-        zone_id = self._find_private_zone(zone_name, vpc_id) or self._create_private_zone(zone_name, vpc_id)
-        batch = json.dumps({"Changes": [{"Action": "UPSERT", "ResourceRecordSet": {
-            "Name": f"*.{zone_name}", "Type": "CNAME", "TTL": 30, "ResourceRecords": [{"Value": hostname}]}}]})
+        zone = self._find_private_zone(zone_name, vpc_id)
+        zone_id = zone["HostedZone"]["Id"].rsplit("/", 1)[-1] if zone else self._create_private_zone(zone_name, vpc_id)
+        batch = json.dumps({"Changes": [{"Action": "UPSERT", "ResourceRecordSet": self.knative_record(zone_name, hostname)}]})
         self.cloud.aws("route53", "change-resource-record-sets", "--hosted-zone-id", zone_id,
                        "--change-batch", batch, write=True)
+
+    @staticmethod
+    def knative_record(zone_name: str, hostname: str) -> dict:
+        return {"Name": f"*.{zone_name}", "Type": "CNAME", "TTL": 30, "ResourceRecords": [{"Value": hostname}]}
 
     def _wait_for_ingress_hostname(self, timeout: int = 600) -> str:
         deadline = time.monotonic() + timeout
@@ -291,24 +295,38 @@ class Bootstrap:
         raise InstallerError("Timed out waiting for the Istio load balancer.",
                              "Check `kubectl -n istio-system get svc istio-ingressgateway`.")
 
-    def _find_private_zone(self, zone_name: str, vpc_id: str) -> str | None:
-        data = self.cloud.aws_json("route53", "list-hosted-zones-by-name", "--dns-name", zone_name, check=False) or {}
+    def _find_private_zone(self, zone_name: str, vpc_id: str) -> dict | None:
+        data = self.cloud.aws_json("route53", "list-hosted-zones-by-name", "--dns-name", zone_name) or {}
+        match = None
         for zone in data.get("HostedZones", []):
             if zone["Name"].rstrip(".") != zone_name or not zone["Config"].get("PrivateZone"):
                 continue
             zone_id = zone["Id"].rsplit("/", 1)[-1]
-            detail = self.cloud.aws_json("route53", "get-hosted-zone", "--id", zone_id, check=False) or {}
-            if any(v["VPCId"] == vpc_id for v in detail.get("VPCs", [])):
-                return zone_id
-        return None
+            detail = self.cloud.aws_json("route53", "get-hosted-zone", "--id", zone_id)
+            if any(v["VPCId"] == vpc_id and v["VPCRegion"] == self.ctx.region for v in detail.get("VPCs", [])):
+                if match:
+                    raise InstallerError(f"More than one private DNS zone {zone_name} matches VPC {vpc_id}.")
+                match = detail
+        return match
+
+    def _private_zone_markers(self) -> tuple[str, str]:
+        return f"dial-install-{self.ctx.name}-", f"DIAL Knative private DNS for {self.ctx.name}"
+
+    def owns_private_zone(self, zone: dict) -> bool:
+        """The creation reference is immutable. A customer-provided zone can have the same name and VPC."""
+        prefix, comment = self._private_zone_markers()
+        reference = zone.get("CallerReference", "")
+        return (reference.startswith(prefix) and reference[len(prefix):].isdigit()
+                and zone["Config"].get("Comment") == comment)
 
     def _create_private_zone(self, zone_name: str, vpc_id: str) -> str:
+        prefix, comment = self._private_zone_markers()
         try:
             data = self.cloud.aws_json(
                 "route53", "create-hosted-zone", "--name", zone_name,
                 "--vpc", f"VPCRegion={self.ctx.region},VPCId={vpc_id}",
-                "--caller-reference", f"dial-install-{self.ctx.name}-{int(time.time())}",
-                "--hosted-zone-config", f"Comment=DIAL Knative private DNS for {self.ctx.name},PrivateZone=true",
+                "--caller-reference", f"{prefix}{int(time.time())}",
+                "--hosted-zone-config", f"Comment={comment},PrivateZone=true",
             )
         except CommandError as error:
             raise InstallerError(

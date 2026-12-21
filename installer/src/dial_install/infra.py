@@ -35,11 +35,38 @@ class Pending(dict):
         return f"<{key}>"
 
 
+def deployed_stack(ctx: Context, slot: str) -> dict | None:
+    """Read the raw stack for ownership and phase decisions. Only an explicit missing stack means absence."""
+    name = ctx.stack_name(slot)
+    try:
+        data = ctx.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name", name)
+    except CommandError as error:
+        if "ValidationError" in error.stderr and "does not exist" in error.stderr:
+            return None
+        raise
+    stacks = data.get("Stacks") if isinstance(data, dict) else None
+    if not isinstance(stacks, list) or len(stacks) != 1 or not isinstance(stacks[0], dict) or not stacks[0]:
+        raise InstallerError(f"Cannot determine the deployed state of stack {name}.")
+    return stacks[0]
+
+
 def stack_status(ctx: Context, stack: str) -> str | None:
     data = ctx.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name", stack, check=False)
     if not data or not data.get("Stacks"):
         return None
     return data["Stacks"][0]["StackStatus"]
+
+
+def settled_stack(ctx: Context, slot: str) -> dict | None:
+    """A resumed update may still report the old phase until CloudFormation finishes."""
+    stack = deployed_stack(ctx, slot)
+    while stack and stack.get("StackStatus", "").endswith("_IN_PROGRESS"):
+        name = ctx.stack_name(slot)
+        if ctx.cloud.runner.dry_run:
+            raise InstallerError(f"Stack {name} is still changing. Run again after it finishes.")
+        wait_for_stack(ctx, name, lambda _m: None)
+        stack = deployed_stack(ctx, slot)
+    return stack
 
 
 def state_findings(ctx: Context, modules: list[Module]) -> list[Finding]:

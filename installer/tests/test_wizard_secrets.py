@@ -70,6 +70,7 @@ class WizardTests(Base):
             "1", "2", "vpc-0123456789abcdef0", "subnet-0a1,subnet-0b2", "subnet-0c3,subnet-0d4",
             "2", "10.0.0.0/8, 172.16.0.0/12",
             "2", "CorpIdP", "https://idp.example.org/metadata.xml", "y",
+            "DIAL #1", "dial #1", "R&D", "",
             "2", "n", "n", "n", "n", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(answers))), RELEASE)
         self.assertEqual(cfg["domain"]["hosts"]["chat"], "h-chat.example.org")
@@ -77,9 +78,16 @@ class WizardTests(Base):
         self.assertEqual(cfg["network"]["exposure"], "public")
         self.assertEqual(cfg["network"]["allowed_cidrs"], ["10.0.0.0/8", "172.16.0.0/12"])
         self.assertEqual(cfg["identity"]["provider"], "cognito-saml")
+        self.assertEqual(cfg["identity"]["saml"]["group_mapping"], {"user": "DIAL #1", "developer": "R&D"})
         self.assertFalse(cfg["features"]["analytics"])
         self.assertEqual(cfg["database"]["auth"], "iam")
         self.assertEqual(config.semantic_errors(cfg), [])
+
+    def test_saml_requires_an_explicit_group_and_never_defaults_admin(self):
+        answers = ["2", "COGNITO", "Corp", "https://example.org", "", "", "", "", "[]", "Staff", "", ""]
+        saml = wizard.Wizard(ask=scripted(answers), say=lambda _m: None)._identity()["saml"]
+        self.assertEqual(saml["provider_name"], "Corp")
+        self.assertEqual(saml["group_mapping"], {"user": "Staff"})
 
     def test_desktop_support_is_a_question_and_defaults_to_no(self):
         off = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", "1", "10.20.0.0/22", "", "", "1", "", "1", "1", "y", "", "", "y", "", SECRET])

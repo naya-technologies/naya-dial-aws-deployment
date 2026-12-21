@@ -291,7 +291,8 @@
           ],
           "properties": {
             "provider_name": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^(?=\\S)(?!.*\\s$)[^\\u0000-\\u001f\\u007f]{1,32}$"
             },
             "metadata_url": {
               "type": "string",
@@ -300,6 +301,16 @@
             "idp_signout": {
               "type": "boolean",
               "default": false
+            },
+            "group_mapping": {
+              "type": "object",
+              "description": "Map each enabled DIAL permission level to its exact SAML GroupName. Set at least one before deploying infrastructure.",
+              "additionalProperties": false,
+              "properties": {
+                "user": {"$ref": "#/$defs/samlGroup"},
+                "developer": {"$ref": "#/$defs/samlGroup"},
+                "admin": {"$ref": "#/$defs/samlGroup"}
+              }
             }
           }
         },
@@ -374,6 +385,7 @@
         "backup_retention_days": {
           "type": "integer",
           "minimum": 1,
+          "maximum": 35,
           "description": "Days automated backups are kept (1-35). Default 7."
         },
         "deletion_protection": {
@@ -596,6 +608,10 @@
     }
   },
   "$defs": {
+    "samlGroup": {
+      "type": "string",
+      "pattern": "^(?=\\S)(?!.*\\s$)[^\\[\\]\\u0000-\\u001f\\u007f]{1,256}$"
+    },
     "nodegroup": {
       "type": "object",
       "additionalProperties": false,

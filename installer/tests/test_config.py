@@ -37,6 +37,17 @@ class SchemaTests(Base):
         raw["identity"] = {"provider": "cognito-saml"}
         self.assertIn("identity.saml: is required", validate(raw, self.schema))
 
+    def test_aurora_backup_retention_is_checked_before_stack_creation(self):
+        raw = example()
+        for days in (0, 1, 14, 35, 36, True, 1.5, "7"):
+            with self.subTest(days=days):
+                raw["database"] = {"backup_retention_days": days}
+                problems = validate(raw, self.schema)
+                if type(days) is int and 1 <= days <= 35:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any("database.backup_retention_days" in problem for problem in problems))
+
     def test_domain_needs_base_or_all_hosts(self):
         raw = example()
         del raw["domain"]["base"]

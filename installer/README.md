@@ -101,7 +101,12 @@ Every layer is a small module. See [docs/DEVELOPING.md](docs/DEVELOPING.md).
 - `apply` and `upgrade` never delete anything. Only `uninstall` deletes, only what this installation created
   (stacks carrying the installer's tag, repositories tagged with the installation name), and only after you type the name.
 
-## Release 2026.12.1 (installer 2.1.0)
+## Release 2026.12.1 (installer 2.2.0)
+
+The installer checks for an active DIAL X license and readable usage in the installation Region before creating
+infrastructure. For a private network, verify both subnet routes and the Cognito sign-in path described in the
+[prerequisites](docs/PREREQUISITES.md). SAML installations need an explicit [group mapping](docs/CONFIGURATION.md#saml-groups).
+Review [infrastructure revision 6](docs/UPGRADE.md#release-2026121) before changing an existing installation.
 
 The platform chart includes User Management, Flow Builder, Evaluation, File Processing and pooled Python sessions.
 New Code App builds are disabled. A saved Code App may still exist, but its build will fail.

@@ -422,9 +422,7 @@ Resources:
       IpProtocol: tcp
       FromPort: 443
       ToPort: 443
-      # The whole VPC, not a security group: EKS attaches its own cluster security group to the worker
-      # nodes, and that group does not exist yet when the nodes boot. They must reach the EC2 API
-      # through the endpoint during start-up, or they never join the cluster.
+      # The installer-created VPC allows HTTPS to the endpoints from the VPC range.
       CidrIp: !Ref VPCCidr
 
   # ALB to EKS egress rule

@@ -13,6 +13,9 @@ from dial_install.errors import InstallerError
 from dial_install.runner import Result
 
 
+NO_STACKS = {("aws", "cloudformation", "describe-stacks"): Result(254, "", "ValidationError: Stack does not exist")}
+
+
 class _CfnLoader(yaml.SafeLoader):
     pass
 
@@ -139,7 +142,7 @@ class StackContractTests(Base):
         for module in self.all_stack_modules():
             produced = set(template(module).get("Outputs", {}))
             derived = {"AlbSubnetIds", "PublicSubnet1Id", "PublicSubnet2Id", "PrivateSubnet1Id", "PrivateSubnet2Id",
-                       "PrivateRouteTableId", "VPCId"} if module.slot == "network" else set()
+                       "PrivateRouteTableIds", "VPCId"} if module.slot == "network" else set()
             missing = set(module.provides) - produced - derived
             self.assertFalse(missing, f"{module.label} promises outputs the template does not have: {missing}")
 
@@ -154,9 +157,7 @@ class StackContractTests(Base):
         self.assertIn("{{resolve:secretsmanager:${DBSecretArn}:SecretString:db_master_password}}", text)
         self.assertNotIn("DBMasterPassword", text)
 
-    def test_nodes_can_reach_endpoints_before_the_cluster_security_group_exists(self):
-        """EKS attaches its own security group to the nodes, and it does not exist until the nodes boot.
-        They must reach the EC2 endpoint through the VPC range or they never join the cluster."""
+    def test_created_vpc_preserves_its_existing_endpoint_access_rule(self):
         module = next(m for m in modules.discover() if m.label == "network/create")
         rule = template(module)["Resources"]["VPCESecurityGroupIngress"]["Properties"]
         self.assertEqual(rule["CidrIp"], {"Ref": "VPCCidr"})
@@ -169,7 +170,7 @@ class NetworkProviderContractTests(Base):
     def test_same_outputs(self):
         by_name = {m.directory.name: m for m in modules.discover() if m.slot == "network"}
         self.assertEqual(set(by_name["create"].provides), set(by_name["existing-vpc"].provides))
-        self.assertEqual(set(by_name["create"].provides), set(FAKE_OUTPUTS["network"]))
+        self.assertEqual(set(by_name["create"].provides), set(make_ctx().outputs["network"]))
 
     def test_create_finalize_picks_subnets_by_exposure(self):
         module = next(m for m in modules.discover() if m.slot == "network" and m.directory.name == "create")
@@ -181,14 +182,16 @@ class NetworkProviderContractTests(Base):
 
     def test_existing_vpc_finalize_with_aws_answers(self):
         cfg = config.resolve(example("full"), ctx_release())
+        vpc = {"VpcId": cfg["network"]["vpc_id"], "OwnerId": "222222222222"}
         subnets = [
-            {"SubnetId": s, "VpcId": "vpc-0123456789abcdef0", "AvailabilityZone": az, "AvailableIpAddressCount": 200}
+            {**vpc, "SubnetId": s, "AvailabilityZone": az, "AvailableIpAddressCount": 200, "State": "available"}
             for s, az in (("subnet-0aaa111", "a"), ("subnet-0bbb222", "b"), ("subnet-0ccc333", "a"), ("subnet-0ddd444", "b"))
         ]
         runner_answers = {
+            ("aws", "ec2", "describe-vpcs"): ok_json({"Vpcs": [vpc]}),
             ("aws", "ec2", "describe-subnets"): ok_json({"Subnets": subnets}),
             ("aws", "ec2", "describe-route-tables"): ok_json({"RouteTables": [
-                {"RouteTableId": "rtb-9", "Routes": [{"DestinationCidrBlock": "0.0.0.0/0", "NatGatewayId": "nat-1"}]}]}),
+                {**vpc, "RouteTableId": "rtb-9", "Associations": [{"Main": True}]}]}),
         }
         ctx = make_ctx(cfg=cfg, responses=runner_answers)
         module = next(m for m in modules.discover() if m.directory.name == "existing-vpc")
@@ -196,16 +199,17 @@ class NetworkProviderContractTests(Base):
                                                                "RedisSecurityGroupId", "VPCESecurityGroupId")})
         self.assertEqual(out["PrivateSubnet1Id"], "subnet-0aaa111")
         self.assertEqual(out["PrivateSubnet2Id"], "subnet-0bbb222")
-        self.assertEqual(out["PrivateRouteTableId"], "rtb-9")
+        self.assertEqual(out["PrivateRouteTableIds"], "rtb-9")
         self.assertEqual(out["AlbSubnetIds"], "subnet-0aaa111,subnet-0bbb222")   # internal -> private subnets
         self.assertFalse(set(module.provides) - set(out))
 
     def test_existing_vpc_rejects_same_az_subnets(self):
         cfg = config.resolve(example("full"), ctx_release())
-        subnets = [{"SubnetId": s, "VpcId": "vpc-0123456789abcdef0", "AvailabilityZone": "a", "AvailableIpAddressCount": 200}
+        vpc = {"VpcId": cfg["network"]["vpc_id"], "OwnerId": "222222222222"}
+        subnets = [{**vpc, "SubnetId": s, "AvailabilityZone": "a", "AvailableIpAddressCount": 200, "State": "available"}
                    for s in ("subnet-0aaa111", "subnet-0bbb222", "subnet-0ccc333", "subnet-0ddd444")]
         ctx = make_ctx(cfg=cfg, responses={
-            ("aws", "ec2", "describe-vpcs"): ok_json({"Vpcs": [{"VpcId": "vpc-0123456789abcdef0"}]}),
+            ("aws", "ec2", "describe-vpcs"): ok_json({"Vpcs": [vpc]}),
             ("aws", "ec2", "describe-vpc-attribute"): ok_json({"EnableDnsSupport": {"Value": True}, "EnableDnsHostnames": {"Value": True}}),
             ("aws", "ec2", "describe-subnets"): ok_json({"Subnets": subnets}),
         })
@@ -253,20 +257,20 @@ class InfraTests(Base):
             self.assertEqual(bool(found), blocked, state)
 
     def test_deploy_dry_run_prints_commands_and_never_writes(self):
-        ctx = make_ctx(dry_run=True, with_outputs=False)
+        ctx = make_ctx(dry_run=True, with_outputs=False, responses=NO_STACKS)
         lines = []
         infra.deploy(ctx, modules.select(ctx.cfg), lines.append)
         deploys = ctx.cloud.runner.called("aws", "cloudformation", "deploy")
-        self.assertEqual(len(deploys), 9)
         self.assertEqual([c[c.index("--stack-name") + 1] for c in deploys],
-                         [f"acme-{s}" for s in ("network", "endpoints", "storage", "compute", "links", "cache", "database", "identity", "iam")])
+                         [f"acme-{s}" for s in ("network", "endpoints", "storage", "compute", "compute", "links",
+                                                 "cache", "database", "identity", "iam")])
         for call in deploys:
             self.assertIn("--region", call)
             self.assertIn("CAPABILITY_NAMED_IAM", call)
         self.assertNotIn("Password", " ".join(" ".join(c) for c in deploys))
 
     def test_database_stack_receives_secret_arn_not_password(self):
-        ctx = make_ctx(dry_run=True, with_outputs=False)
+        ctx = make_ctx(dry_run=True, with_outputs=False, responses=NO_STACKS)
         infra.deploy(ctx, modules.select(ctx.cfg), lambda _m: None)
         db = next(c for c in ctx.cloud.runner.called("aws", "cloudformation", "deploy") if "acme-database" in c)
         self.assertIn(f"DBSecretArn={ctx.secret_arn}", db)
@@ -398,14 +402,14 @@ class CiliumTests(Base):
     def cfg(self, **kube):
         return resolved(kubernetes={"cni": "cilium", **kube})
 
-    def test_default_has_no_cilium_stack_changes(self):
-        ctx = make_ctx()
+    def test_default_does_not_install_cilium(self):
+        ctx = make_ctx(responses=NO_STACKS)
         module = next(m for m in modules.select(ctx.cfg) if m.slot == "compute")
-        self.assertEqual(module.deploy_phases(ctx), [{"parameters": {"Phase": "final"}}])
+        self.assertTrue(all("after" not in phase for phase in module.deploy_phases(ctx)))
         self.assertEqual(module.parameters(ctx)["Cni"], "vpc-cni")
 
     def test_new_cilium_cluster_is_bootstrapped_then_finished(self):
-        ctx = make_ctx(cfg=self.cfg(), responses={("aws", "cloudformation", "describe-stacks"): Result(254, "", "does not exist")})
+        ctx = make_ctx(cfg=self.cfg(), responses=NO_STACKS)
         module = next(m for m in modules.select(ctx.cfg) if m.slot == "compute")
         phases = module.deploy_phases(ctx)
         self.assertEqual([p["parameters"]["Phase"] for p in phases], ["bootstrap", "final"])
@@ -474,7 +478,7 @@ class CiliumDeployTests(Base):
     def test_dry_run_deploys_control_plane_then_installs_cilium_then_nodes(self):
         from unittest import mock
         from dial_install import tools
-        ctx = make_ctx(cfg=resolved(kubernetes={"cni": "cilium"}), dry_run=True, with_outputs=False)
+        ctx = make_ctx(cfg=resolved(kubernetes={"cni": "cilium"}), dry_run=True, with_outputs=False, responses=NO_STACKS)
         lines = []
         with mock.patch.object(tools, "which", side_effect=lambda t: f"/usr/bin/{t}"):
             infra.deploy(ctx, modules.select(ctx.cfg), lines.append)

@@ -9,21 +9,26 @@ from unittest import mock
 
 import yaml
 
-from helpers import Base, CHART_VALUES_TEXT, FAKE_OUTPUTS, PLATFORM_CHART, RELEASE, ROOT, SECRET_ARN, make_ctx, ok_json, resolved
-from dial_install import checks, deploy, secrets, tools, workflow
+from helpers import (Base, CHART_VALUES_TEXT, FAKE_OUTPUTS, PLATFORM_CHART, RELEASE, ROOT, SECRET_ARN,
+                     created_vpc_responses, make_ctx, ok_json, resolved)
+from dial_install import checks, deploy, licenses, secrets, tools, workflow
 from dial_install.runner import FakeRunner, Result
 
 CHART_VALUES = yaml.safe_load(CHART_VALUES_TEXT)
 
 CERT_NAMES = ["*.dial.acme.example"]
 INFRA_REVISION = {"value": RELEASE["infra_revision"]}      # what the fake stacks report; tests change it to simulate older stacks
+ACTIVE_LICENSE = {"LicenseArn": "arn:lic:1", "ProductSKU": licenses.PRODUCT_SKU,
+                  "ReceivedMetadata": {"ReceivedStatus": "ACTIVE"}}
+NO_STACK = Result(254, "", "ValidationError: Stack does not exist")
 
 
 def stack_outputs(argv):
     stack = argv[argv.index("--stack-name") + 1]
     slot = stack.removeprefix("acme-")
     raw = FAKE_OUTPUTS.get(slot)
-    tags = [{"Key": "dial-install:infra-revision", "Value": str(INFRA_REVISION["value"])}]
+    tags = [{"Key": "dial-install:infra-revision", "Value": str(INFRA_REVISION["value"])},
+            {"Key": "dial-install:installation", "Value": "acme"}]
     outputs = [{"OutputKey": k, "OutputValue": v} for k, v in (raw or {}).items()]
     return Result(0, json.dumps({"Stacks": [{"StackStatus": "CREATE_COMPLETE", "Outputs": outputs, "Tags": tags}]}))
 
@@ -40,6 +45,10 @@ def describe_nodegroup(argv):
 
 def aws_fakes(secret_doc=None, deployed=True):
     answers = {
+        **created_vpc_responses(),
+        ("aws", "license-manager", "list-received-licenses"): ok_json({"Licenses": [ACTIVE_LICENSE]}),
+        ("aws", "license-manager", "get-license-usage"): ok_json({"LicenseUsage": {"EntitlementUsages": [
+            {"Name": "small", "ConsumedValue": "0", "MaxCount": "100", "Unit": "Count"}]}}),
         ("aws", "eks", "list-nodegroups"): ok_json({"nodegroups": list(NODE_GROUPS)}),
         ("aws", "eks", "describe-nodegroup"): describe_nodegroup,
         ("aws", "sts", "get-caller-identity"): ok_json({"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:user/me"}),
@@ -54,8 +63,7 @@ def aws_fakes(secret_doc=None, deployed=True):
         ("aws", "cognito-idp", "describe-user-pool-client"): ok_json({"UserPoolClient": {"ClientSecret": "cognito-secret"}}),
         ("aws", "route53", "create-hosted-zone"): ok_json({"HostedZone": {"Id": "/hostedzone/Z1"}}),
     }
-    if deployed:
-        answers[("aws", "cloudformation", "describe-stacks")] = stack_outputs
+    answers[("aws", "cloudformation", "describe-stacks")] = stack_outputs if deployed else NO_STACK
     return answers
 
 
@@ -242,16 +250,16 @@ def run_full_apply(config_path=None, capture_platform=None):
     """A non-dry-run `apply` against the scripted fake: stacks appear once `cloudformation deploy` ran."""
     MIRRORED.clear()
     runner = FakeRunner({**aws_fakes(), **cluster_fakes(), **registry_fakes()})
-    state = {"deployed": False}
+    deployed = set()
 
     def describe(argv):
-        return stack_outputs(argv) if state["deployed"] else Result(255, "", "does not exist")
+        return stack_outputs(argv) if argv[argv.index("--stack-name") + 1] in deployed else NO_STACK
 
     original = runner.run
 
     def run(argv, **kw):
         if argv[:3] == ["aws", "cloudformation", "deploy"]:
-            state["deployed"] = True
+            deployed.add(argv[argv.index("--stack-name") + 1])
         if capture_platform is not None and argv[:4] == ["helm", "upgrade", "--install", "dial"]:
             capture_platform(yaml.safe_load(Path(argv[argv.index("--values") + 1]).read_text()))
         return original(argv, **kw)
@@ -303,7 +311,11 @@ class ApplyTests(Base):
             elif argv[0] == "helm" and "cluster-autoscaler" in argv:
                 kinds.append("helm:autoscaler")
         # The IAM policy uses the user pool ARN produced by the identity stack.
-        self.assertEqual(kinds[:9], [f"stack:acme-{s}" for s in ("network", "endpoints", "storage", "compute", "links", "cache", "database", "identity", "iam")])
+        order = ("network", "endpoints", "storage", "compute", "compute", "links", "cache", "database", "identity", "iam")
+        self.assertEqual(kinds[:len(order)], [f"stack:acme-{s}" for s in order])
+        deployments = runner.called("aws", "cloudformation", "deploy")
+        self.assertIn("Phase=bootstrap", deployments[3])
+        self.assertIn("Phase=final", deployments[4])
         self.assertLess(kinds.index("helm:autoscaler"), kinds.index("helm:dial"))
         creates = runner.called("aws", "cognito-idp", "admin-create-user")
         self.assertEqual(len(creates), 1)
@@ -532,6 +544,13 @@ class UpgradeTests(Base):
         first = runner.writes[0]
         self.assertEqual(first[:3], ["aws", "cloudformation", "deploy"])
 
+    def test_declining_platform_after_infra_reports_the_completed_changes(self):
+        _, output, runner = self.run_upgrade("naya-helm-deployment-2026.8.1-old", answer="n", with_infra=True)
+        self.assertTrue(runner.called("aws", "cloudformation", "deploy"))
+        self.assertFalse(runner.called("helm", "upgrade"))
+        self.assertIn("Infrastructure changes have already been applied", output.text)
+        self.assertNotIn("Nothing was changed", output.text)
+
     def test_diff_masks_exactly_the_sensitive_paths(self):
         hidden = ["a.password", "a.secrets.X", "dial.core.configuration.encryption.key", "x.INFLUX_API_TOKEN",
                   "superset.secrets.SUPERSET_METADATA_DATABASE_URI", "dial.core.secrets.aidial.config.json", "g.adminPassword"]
@@ -647,7 +666,7 @@ class LicenseReportTests(Base):
         from helpers import make_ctx
         usage = {"LicenseUsage": {"EntitlementUsages": rows}}
         return make_ctx(responses={
-            ("aws", "license-manager", "list-received-licenses"): ok_json({"Licenses": [{"LicenseArn": "arn:lic:1"}]}),
+            ("aws", "license-manager", "list-received-licenses"): ok_json({"Licenses": [ACTIVE_LICENSE]}),
             ("aws", "license-manager", "get-license-usage"): ok_json(usage)})
 
     def test_consumed_units_are_listed_and_the_marketplace_meter_is_ignored(self):
@@ -664,7 +683,7 @@ class LicenseReportTests(Base):
         ctx = self.ctx([{"Name": "small", "ConsumedValue": "14", "MaxCount": 100}])
         finding = checks.license_findings(ctx)[0]
         self.assertIn("small 14/100", finding.message)
-        self.assertEqual(finding.level, "ok")                     # information, never a blocker
+        self.assertEqual(finding.level, "ok")
 
     def test_check_says_so_when_nothing_is_consumed(self):
         from dial_install import checks
@@ -778,7 +797,8 @@ class UninstallTests(Base):
     """`uninstall` removes only what the installation owns, in an order that cannot get stuck."""
 
     def run_uninstall(self, extra=None, **kw):
-        stack = {"Stacks": [{"StackStatus": "CREATE_COMPLETE", "Tags": [{"Key": "dial-install:infra-revision", "Value": "1"}],
+        stack = {"Stacks": [{"StackStatus": "CREATE_COMPLETE", "Tags": [{"Key": "dial-install:infra-revision", "Value": "1"},
+                                                                         {"Key": "dial-install:installation", "Value": "acme"}],
                              "Outputs": [{"OutputKey": "VPCId", "OutputValue": "vpc-0a1"}]}]}
         runner = FakeRunner({**aws_fakes(), ("aws", "cloudformation", "describe-stacks"): ok_json(stack),
                              ("aws", "cloudformation", "describe-stack-resources"): ok_json({"StackResources": [
@@ -819,7 +839,9 @@ class UninstallTests(Base):
         self.assertIn("acme-compute", order[:-3])
 
     def test_security_groups_left_by_the_load_balancer_controller_go_before_the_network(self):
-        groups = {"SecurityGroups": [{"GroupId": "sg-1", "GroupName": "k8s-traffic-acme"},
+        groups = {"SecurityGroups": [{"GroupId": "sg-1", "GroupName": "k8s-traffic-acme", "VpcId": "vpc-0a1",
+                                      "Tags": [{"Key": "elbv2.k8s.aws/cluster", "Value": "acme-cluster"},
+                                               {"Key": "elbv2.k8s.aws/resource", "Value": "backend-sg"}]},
                                      {"GroupId": "sg-2", "GroupName": "default"}]}
         _, _, runner = self.run_uninstall(extra={("aws", "ec2", "describe-security-groups"): ok_json(groups)}, assume_yes=True)
         writes = self.writes(runner)

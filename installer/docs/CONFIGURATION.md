@@ -20,9 +20,10 @@ working examples are in [examples/](../examples/).
 | `network.vpc_id`, `network.subnets.private/public` | none | For existing/shared VPCs. Two subnets in two zones each. |
 | `network.exposure` | `internal` | Load balancer scheme: `internal` or `public`. |
 | `network.allowed_cidrs` | `[0.0.0.0/0]` | Up to 5 source networks allowed to reach the load balancer (HTTPS, and HTTP for the redirect). |
-| `network.create_vpc_endpoints` | `true` for `create`, else `false` | Create the VPC endpoints for AWS services. |
+| `network.create_vpc_endpoints` | `true` for `create`, else `false` | Let the installer manage service endpoints in a VPC you own. Leave this off in a shared VPC. See [network prerequisites](PREREQUISITES.md#your-own-vpc-optional). |
 | `identity.provider` | `cognito` | `cognito` or `cognito-saml`. |
-| `identity.saml.*` | none | `provider_name`, `metadata_url` (https), `idp_signout`. Required for SAML. |
+| `identity.saml.*` | none | SAML uses `provider_name`, `metadata_url` (HTTPS) and `group_mapping`. Set `idp_signout` only if your IdP supports single logout. |
+| `identity.saml.group_mapping` | none | Map one or more DIAL levels to distinct external group names. See [SAML groups](#saml-groups). |
 | `identity.groups.user`, `.developer` | `user`, `developer` | Cognito groups for regular users and developers. The installer always uses `FULL_ADMIN` for the first administrator, `admin@dial.ai`. An explicit `identity.groups.admin` in an older config is accepted as a legacy DIAL Admin role. |
 | `identity.self_registration` | `false` | Let users sign themselves up. |
 | `database.min_capacity`, `max_capacity` | `1`, `4` | Aurora Serverless v2 capacity (ACU). The database scales between the two on its own; raise `max_capacity` if it becomes the bottleneck. |
@@ -58,6 +59,39 @@ Edits to this file take effect on the next `apply` (infrastructure) or `upgrade`
 Changing `name`, the VPC or the region of an installed environment is not supported; install a new one.
 
 Optional products are not configured in this file: see [ADDONS.md](ADDONS.md) (`./dial-install add-ons`).
+
+## SAML groups
+
+Choose SAML in `dial-install init` and enter each trusted group name exactly as the identity provider sends it.
+Leave unused levels blank. A SAML installation needs at least one explicit mapping.
+
+```yaml
+identity:
+  provider: cognito-saml
+  self_registration: false
+  saml:
+    provider_name: CorporateIdP
+    metadata_url: https://idp.example.org/metadata.xml
+    group_mapping:
+      user: DIAL-Users
+      developer: DIAL-Studio
+      admin: DIAL-Admins
+```
+
+Use a stable NameID and the `Email`, `FullName` and `GroupName` attributes. Send multiple groups as
+separate SAML values. Include the attribute in every assertion and send the literal string `[]` when
+the last membership is removed. A missing or blank value can leave an earlier Cognito attribute intact.
+An OAuth refresh reads the stored attributes. Verify revocation with a fresh IdP sign-in.
+
+The pre-token trigger maps only the configured SAML provider's group names to the DIAL groups in
+`cognito:groups` for ID and access tokens. The admin level maps to `FULL_ADMIN`. Native users keep their
+existing memberships. Linked or ambiguous identities are rejected. Registration in DIAL User Management
+and the assignment of a license tier remain separate steps.
+
+The SAML trigger uses Cognito event version 2 and requires Essentials or Plus. It removes the
+`aws.cognito.signin.user.admin` scope so an access token cannot be used to edit mapped attributes.
+Review any integration that uses Cognito self-service profile APIs before upgrading. A Cognito-only
+installation has no SAML trigger. See the [upgrade procedure](UPGRADE.md#release-2026121).
 
 ## Models
 

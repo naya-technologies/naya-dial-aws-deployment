@@ -3,7 +3,7 @@
 The customer environment cannot be assumed to have `jsonschema`, so this module
 implements the small subset used by schema/dial.schema.json:
 type, enum, const, required, properties, additionalProperties(false), pattern,
-items, minItems, maxItems, minimum, anyOf, allOf, if/then and local $ref.
+items, minItems, maxItems, minimum, maximum, anyOf, allOf, if/then and local $ref.
 
 It returns plain, customer-readable messages: "network.vpc_id: is required".
 """
@@ -73,6 +73,8 @@ def _walk(value: Any, schema: dict, root: dict, path: str, errors: list[str]) ->
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if "minimum" in schema and value < schema["minimum"]:
             errors.append(f"{_label(path)}: must be at least {schema['minimum']}")
+        if "maximum" in schema and value > schema["maximum"]:
+            errors.append(f"{_label(path)}: must be at most {schema['maximum']}")
 
     if isinstance(value, list):
         if "minItems" in schema and len(value) < schema["minItems"]:

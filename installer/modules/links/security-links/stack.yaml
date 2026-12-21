@@ -6,9 +6,14 @@ Parameters:
     Type: String
   VPCESecurityGroupId:
     Type: String
+    Default: ''
+    Description: Preserved only on stacks that already own the endpoint ingress rule.
   ClusterSecurityGroupId:
     Type: String
     Description: Security group EKS attaches to the worker nodes
+
+Conditions:
+  KeepEndpointIngress: !Not [!Equals [!Ref VPCESecurityGroupId, '']]
 
 Resources:
   # Load balancer <-> worker nodes. Without these the target groups time out.
@@ -28,9 +33,10 @@ Resources:
       IpProtocol: -1
       DestinationSecurityGroupId: !Ref ClusterSecurityGroupId
 
-  # Worker nodes -> interface VPC endpoints (Bedrock, Secrets Manager, ...).
+  # Keep the existing logical ID and properties for installations created before compute owned this rule.
   EndpointIngressFromCluster:
     Type: AWS::EC2::SecurityGroupIngress
+    Condition: KeepEndpointIngress
     Properties:
       GroupId: !Ref VPCESecurityGroupId
       IpProtocol: tcp

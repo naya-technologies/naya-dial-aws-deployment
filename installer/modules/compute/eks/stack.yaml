@@ -15,6 +15,11 @@ Parameters:
   PrivateSubnet2Id:
     Type: String
 
+  VPCESecurityGroupId:
+    Type: String
+    Default: ''
+    Description: Security group of managed interface endpoints when this stack owns the ingress rule.
+
   # Managed node groups (core / dynamic / system)
   CoreNodeInstanceType:
     Type: String
@@ -94,13 +99,13 @@ Parameters:
     Type: String
     Default: final
     AllowedValues: [bootstrap, final]
-    Description: Only used with Cni cilium. bootstrap = control plane without nodes; final = nodes and add-ons.
+    Description: Bootstrap creates the control plane and managed endpoint ingress. Final adds nodes and add-ons.
 
 Conditions:
   ContainerLogsEnabled: !Equals [!Ref EnableContainerLogs, 'true']
   UseCilium: !Equals [!Ref Cni, cilium]
-  # Nodes and add-ons exist except while Cilium is being installed on the empty cluster.
-  DeployNodes: !Not [!And [!Condition UseCilium, !Equals [!Ref Phase, bootstrap]]]
+  CreateEndpointIngress: !Not [!Equals [!Ref VPCESecurityGroupId, '']]
+  DeployNodes: !Equals [!Ref Phase, final]
   CiliumAddons: !And [!Condition UseCilium, !Condition DeployNodes]
   LogsWithNodes: !And [!Condition ContainerLogsEnabled, !Condition DeployNodes]
 
@@ -185,6 +190,18 @@ Resources:
       Tags:
         - Key: Name
           Value: !Ref ClusterName
+
+  # Bootstrap must complete before Phase=final enables any node group. An unconditional
+  # DependsOn here would suppress workers when the rule is absent or owned by links.
+  EndpointIngressFromCluster:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: CreateEndpointIngress
+    Properties:
+      GroupId: !Ref VPCESecurityGroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !GetAtt EKSCluster.ClusterSecurityGroupId
 
   # Managed node groups
   CoreNodeGroup:

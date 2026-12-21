@@ -2,12 +2,13 @@
 apiVersion: dial-release/v1
 release: 2026.12.1
 
-min_installer_version: 2.1.0     # older installers refuse this release
-infra_revision: 5                # Deployment Manager can pull its MCP proxy from the customer's ECR
+min_installer_version: 2.2.0
+infra_revision: 6
 notes: |
   Combines Evaluation, File Processing, pooled Python sessions and analytics with User Management and Flow Builder.
   New installations enable User Management. Upgrades retain the current setting unless explicitly configured.
-  Upgrading an older infrastructure revision requires --with-infra for the MCP proxy read permission.
+  Upgrading an older infrastructure revision requires --with-infra for private endpoints and SAML group mapping.
+  For SAML, configure identity.saml.group_mapping and review the existing user pool before upgrading.
   Istio and Knative come from Marketplace. New clusters install Cluster Autoscaler from ECR Public.
   Cilium and the separate AI RAG add-on also use ECR Public when selected.
   New Code App builds are disabled. Python Interpreter and Deployment Manager remain available.

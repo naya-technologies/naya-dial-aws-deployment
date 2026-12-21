@@ -178,8 +178,15 @@ def semantic_errors(cfg: dict) -> list[str]:
     if len(names) != len({name.casefold() for name in names}):
         problems.append("identity.groups: the user, developer and admin groups need three different names")
     for level in ("user", "developer"):
-        if cfg["identity"]["groups"][level].casefold() in {"admin", FULL_ADMIN_GROUP.casefold()}:
-            problems.append(f"identity.groups.{level}: admin and {FULL_ADMIN_GROUP} are reserved for administrator access")
+        if cfg["identity"]["groups"][level].casefold() in {"admin", "configadmin", FULL_ADMIN_GROUP.casefold()}:
+            problems.append(f"identity.groups.{level}: admin, ConfigAdmin and {FULL_ADMIN_GROUP} are reserved for administrator access")
+    saml = cfg["identity"].get("saml", {})
+    if saml.get("provider_name", "").casefold() == "cognito":
+        problems.append("identity.saml.provider_name: COGNITO is reserved for native sign-in")
+    if "group_mapping" in saml:
+        external = list(saml["group_mapping"].values())
+        if not external or len(external) != len({group.casefold() for group in external}):
+            problems.append("identity.saml.group_mapping: provide distinct IdP group names for one or more permission levels")
     if cfg.get("power", {}).get("lambda_network") == "public" and not cfg["kubernetes"]["public_endpoint"]:
         problems.append("power.lambda_network: public needs kubernetes.public_endpoint: true (the worker would run outside the VPC "
                         "and could not reach a private cluster API)")

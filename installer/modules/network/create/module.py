@@ -1,5 +1,6 @@
 """network/create - a brand-new VPC."""
 
+from dial_install.endpoints import cognito_egress
 from dial_install.findings import ok, warn
 
 # AWS default quotas; used only when Service Quotas cannot be read.
@@ -15,6 +16,7 @@ def check(ctx):
     public = network.get("public_subnets", True)
     layout = "NAT gateway, 2 public + 2 private subnets" if public else "2 private subnets only: no internet gateway, no NAT"
     findings.append(ok("network", f"will create a VPC {network['cidr']} ({layout})"))
+    findings.append(cognito_egress(ctx))
     if not public:
         findings.append(warn("network", "the new VPC has no way out; your organization's network must provide it",
                              "AWS services are reached through VPC endpoints. Anything without one, such as the Cognito sign-in "
@@ -54,4 +56,5 @@ def parameters(ctx):
 def finalize_outputs(ctx, raw):
     placement = "PublicSubnet" if ctx.cfg["network"]["exposure"] == "public" else "PrivateSubnet"
     raw = {"PublicSubnet1Id": "", "PublicSubnet2Id": "", **raw}       # absent without public subnets
+    raw["PrivateRouteTableIds"] = raw.pop("PrivateRouteTableId")  # a single table shared by both subnets
     return {**raw, "AlbSubnetIds": f"{raw[placement + '1Id']},{raw[placement + '2Id']}"}

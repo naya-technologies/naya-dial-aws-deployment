@@ -239,12 +239,12 @@ class ApplyInTwoPlacesTests(Base):
                              ("kubectl", "--context", "dial-acme", "--request-timeout=15s"): Result(0 if cluster else 1, "", "i/o timeout"),
                              ("helm", "pull"): self.pull})
         runner.responses[("aws", "cloudformation", "describe-stacks")] = (
-            lambda argv: w.stack_outputs(argv) if deployed["yes"] else Result(255, "", "does not exist"))
+            lambda argv: w.stack_outputs(argv) if argv[argv.index("--stack-name") + 1] in deployed else w.NO_STACK)
         original = runner.run
 
         def run(argv, **kw):
             if argv[:3] == ["aws", "cloudformation", "deploy"]:
-                deployed["yes"] = True
+                deployed.add(argv[argv.index("--stack-name") + 1])
             probe = "--cli-connect-timeout" in argv
             if not outside and not probe and argv[0] == "aws" and argv[1] in ("cloudformation", "route53", "lambda", "acm", "license-manager"):
                 raise AssertionError(f"called outside work from inside the VPC: {argv[:3]}")
@@ -281,7 +281,7 @@ class ApplyInTwoPlacesTests(Base):
         original = FAKE_OUTPUTS["storage"]["S3BucketName"]
         FAKE_OUTPUTS["storage"]["S3BucketName"] = BUCKET            # the real name: dial-storage-<account>-<region>
         self.addCleanup(FAKE_OUTPUTS["storage"].__setitem__, "S3BucketName", original)
-        s3, deployed = S3(), {"yes": False}
+        s3, deployed = S3(), set()
         w.MIRRORED.clear()
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "dial.yaml"

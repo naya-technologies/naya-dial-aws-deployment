@@ -140,7 +140,9 @@ The initial administrator can open Users and activate licenses before an ordinar
 S3 progress object. The storage template retains noncurrent versions for up to 90 days after replacement.
 Restrict access to these files and S3 versions. Change the password promptly. Reset it in Cognito if exposed.
 
-Register users in DIAL Admin and assign their Cognito groups. The developer group has Studio access.
+Register users in DIAL Admin. For Cognito-managed users, assign their Cognito groups. For SAML users, use the
+[groups in your identity provider](CONFIGURATION.md#saml-groups). Test sign-in and permissions separately.
+The developer group has Studio access.
 Once a permanent administrator can sign in, you can retire the initial account.
 A repeated setup with existing administrators keeps their memberships. An upgrade creates no new administrator.
 

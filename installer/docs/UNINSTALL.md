@@ -12,26 +12,29 @@ Options: `--keep-images` keeps the mirrored product images in your ECR (the next
 
 What it does, in this order:
 
-1. Reports the AWS Marketplace license usage (see "License" below).
+1. Reports DIAL X license usage and checks the ownership of the private Knative zone. A missing
+   license or unreadable usage is reported separately from zero usage.
+   If ownership is verified, the installer removes the zone while the gateway target is still identifiable.
 2. Removes the ingresses and the Istio gateway while the load balancer controller still runs, waits until the
    load balancers are gone, then uninstalls the Helm releases and deletes the volumes and namespaces.
    A database stopped by the sleep state machine is started first (AWS cannot delete a stopped database). The sleep / wake control
    (`<name>-sleep-wake` and `<name>-sleep-wake-artifacts`) is removed after the workloads.
    Installed add-ons are uninstalled first, and the node groups of add-ons that have one (CloudFormation stacks `<name>-addon-<id>`) are deleted right after the workloads.
-3. Removes the private DNS zone `<namespace>.knative.<name>.internal`.
-4. Turns off the database deletion protection.
-5. Deletes the independent stacks together, then removes load balancers, target groups and security groups left
+3. Turns off the database deletion protection.
+4. Deletes the independent stacks together, then removes load balancers, target groups and security groups left
    behind, then `endpoints`, `network` and `storage` (emptying the bucket and the repositories first).
-6. Deletes the disks (EBS volumes) the cluster left behind, the mirrored images, the secret, the log groups and the final database snapshot (unless kept).
-7. Checks that nothing of the installation is left and lists what is, exiting with an error if something is.
+5. Deletes the disks (EBS volumes) the cluster left behind, the mirrored images, the secret, the log groups and the final database snapshot (unless kept).
+6. Checks that nothing of the installation is left and lists what is, exiting with an error if something is.
 
-It touches only what the installation owns: stacks that carry the installer's tag, repositories tagged
-`dial-install:installation=<name>`, and objects named after the installation.
+An infrastructure stack must have a revision tag and the matching `dial-install:installation=<name>` tag.
+Mirrored repositories are selected by installation tag. A failed cleanup of controller-owned load balancers,
+target groups or security groups stops the command before it deletes the network stack. Resolve the
+reported error, then resume with the same installation name and configuration.
 
 ## License tiers
 
 Return this environment's provisional tiers in DIAL Admin under **License
-Management** before uninstalling. The installer reports account-wide usage.
+Management** before uninstalling. The installer reports usage for the first active DIAL X license in this Region.
 DIAL's license checkouts are provisional: removing DIAL stops their renewal and AWS returns the units by itself (it can take days until the numbers show it).
 Units that stay counted are perpetual checkouts, which cannot be returned through the API (ask the AWS Marketplace seller).
 
@@ -43,7 +46,15 @@ Units that stay counted are perpetual checkouts, which cannot be returned throug
 
 The same procedure, if you cannot run the command. Replace `<name>` with the `name:` from `dial.yaml`. If you installed add-ons, first run `helm uninstall dial-addon-<id> -n dial` for each, and delete the CloudFormation stacks `<name>-addon-<id>` (node groups) before any other stack.
 
-### 1. Remove the load balancers and the application
+### 1. Verify ownership and remove the private Knative zone
+
+Confirm the installation, VPC, Region and cluster tags before deleting anything. For
+`dial.knative.<name>.internal`, check the zone's creator, all VPC associations and the wildcard CNAME
+against the installation's Istio load balancer. Check Route 53 Profiles separately if you use them.
+Leave externally managed zones and records for their owner. Stop if the evidence is ambiguous.
+For an installer-owned zone with no other consumers, remove its application record and then the zone.
+
+### 2. Remove the load balancers and the application
 
 Do this while the cluster still runs. The AWS Load Balancer Controller removes the load balancers it created only while it
 exists; if you delete the application first, load balancers stay behind and block the network.
@@ -51,18 +62,14 @@ exists; if you delete the application first, load balancers stay behind and bloc
 ```
 kubectl --context dial-<name> -n dial delete ingress --all
 kubectl --context dial-<name> -n istio-system delete svc istio-ingressgateway
-# wait until no load balancer named k8s-* is left:
-aws elbv2 describe-load-balancers --query 'LoadBalancers[].LoadBalancerName' --region <region>
+# Wait for this installation's verified load balancer ARNs to disappear.
+aws elbv2 describe-load-balancers --query 'LoadBalancers[].LoadBalancerArn' --region <region>
 
 helm --kube-context dial-<name> uninstall dial -n dial
 helm --kube-context dial-<name> uninstall cluster-autoscaler -n kube-system
 helm --kube-context dial-<name> uninstall dial-cluster-base -n kube-system
 kubectl --context dial-<name> -n dial delete pvc --all
 ```
-
-### 2. Remove the private DNS zone
-
-`dial.knative.<name>.internal` (Route 53, private). Delete its records, then the zone.
 
 ### 3. Turn off database deletion protection
 
@@ -81,8 +88,9 @@ aws cloudformation delete-stack --stack-name <name>-compute --region <region>
 aws cloudformation wait stack-delete-complete --stack-name <name>-compute --region <region>
 ```
 
-If `network` fails to delete, a security group or network interface of a load balancer is left: delete the
-`k8s-*` security groups of that VPC, then delete the stack again.
+If network deletion fails, inspect the failing resource and the controller tags. Confirm the cluster
+and ingress group, gateway service or backend security group before removing an orphan. A VPC ID
+or a `k8s-*` name alone cannot establish ownership.
 
 ### 5. Things the stacks leave behind
 

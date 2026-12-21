@@ -8,12 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, adapters, addons, adopt, checks, desktop, handoff, screen, power, users, licenses, cilium as cilium_mod, config, deploy, infra, mirror, modules as modules_mod, releases, uninstall as uninstall_mod
+from . import __version__, adapters, addons, adopt, checks, desktop, handoff, screen, power, users, cilium as cilium_mod, config, deploy, infra, mirror, modules as modules_mod, releases, uninstall as uninstall_mod
 from .bootstrap import Bootstrap
 from .cloud import Cloud
 from .context import Context
 from .errors import InstallerError
-from .findings import FAIL, Finding, blocking, fail, ok, render
+from .findings import FAIL, WARN, Finding, blocking, fail, ok, render
 from .modules import Module
 from .runner import Runner
 
@@ -108,13 +108,14 @@ def collect_findings(ctx: Context, modules: list[Module], *, with_chart: bool = 
     findings += checks.secret_findings(ctx)
     findings += checks.certificate_findings(ctx)
     findings += checks.license_findings(ctx)
-    findings += power.findings(ctx)
     chart = checks.chart_findings(ctx) if with_chart else []
     findings += chart
     for module in modules:
         if module.slot == "registry" and any(f.level == FAIL for f in chart):
             continue                          # the image list comes from the chart; nothing to check without it
         findings += module.check(ctx)
+    if not any(f.subject in ("network", "endpoints") for f in blocking(findings)):
+        findings += power.findings(ctx)
     if "images" in ctx.release and with_chart and not blocking(findings):
         try:
             mirror.check_artifacts(ctx)
@@ -213,6 +214,9 @@ def cmd_plan(options: Options, runner: Runner, say: Say) -> int:
         return 1
 
     say(f"Plan for '{ctx.name}' in {ctx.region} (dial-install {__version__}, release {_release_label(ctx)})\n")
+    for finding in findings:
+        if finding.level == WARN or finding.subject == "license":
+            say(render(finding))
     say("Infrastructure (CloudFormation stacks):")
     for module in modules:
         action_name = infra.planned_action(ctx, module).upper()
@@ -222,7 +226,7 @@ def cmd_plan(options: Options, runner: Runner, say: Say) -> int:
     say(f"\nPlatform: release {ctx.release['release']}, chart {version}")
     say(f"  Kubernetes {ctx.cfg['kubernetes']['version']}, Aurora PostgreSQL {ctx.cfg['database']['engine_version']}")
     hosts = ctx.cfg["domain"]["hosts"]
-    say("Public host names:")
+    say("Service host names:")
     for service, host in hosts.items():
         say(f"  {service:<9} https://{host}")
     say("\nAfter `apply` finishes you must:")
@@ -527,7 +531,8 @@ def _upgrade_review(ctx: Context, options: Options, say: Say, ask: Callable[[str
     # A local chart (vendor test) keeps its version while its content changes, so it is always installed.
     if (current and current["chart"].endswith(target) and not changes and not ctx.cache.get("local_chart")
             and (ctx.release.get("code_apps", True) or not Bootstrap(ctx, say)._can_build())):
-        say("\nAlready up to date. Nothing to do.")
+        say("\nInfrastructure applied. The platform is already up to date." if options.with_infra
+            else "\nAlready up to date. Nothing to do.")
         facts["noop"] = True
         return
     if changes:
@@ -539,7 +544,8 @@ def _upgrade_review(ctx: Context, options: Options, say: Say, ask: Callable[[str
     if current:
         say(f"\nTo undo this upgrade later:\n  {deploy.rollback_command(ctx, current['revision'])}")
     if not _confirm(options, say, "\nUpgrade now?", ask):
-        say("Cancelled. Nothing was changed.")
+        say("Platform upgrade cancelled. Infrastructure changes have already been applied." if options.with_infra
+            else "Cancelled. Nothing was changed.")
         raise _Stop(0)
     facts["confirmed"] = True
 
@@ -553,7 +559,15 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
         say(f"Upgrading '{ctx.name}' to release {_release_label(ctx)} ...")
         problems = blocking(checks.tool_findings(ctx) + checks.identity_finding(ctx))
         if not problems:
-            problems = blocking(checks.secret_findings(ctx) + checks.chart_findings(ctx))
+            problems = blocking(checks.secret_findings(ctx) + checks.license_findings(ctx) + checks.chart_findings(ctx))
+        if not problems and options.with_infra:
+            for module in modules:
+                if module.slot in ("network", "endpoints", "identity"):
+                    findings = module.check(ctx)
+                    for finding in findings:
+                        if finding.level == WARN:
+                            say(render(finding))
+                    problems.extend(blocking(findings))
         if not problems and "images" in ctx.release:
             registry = next(module for module in modules if module.slot == "registry")
             problems = blocking(registry.check(ctx))
@@ -569,6 +583,7 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
                 "Run: ./dial-install upgrade --with-infra",
             )
         if options.with_infra:
+            say("Applying infrastructure now. The subsequent confirmation covers the platform upgrade only.")
             infra.deploy(ctx, modules, say)
         else:
             infra.load_outputs(ctx, modules)
@@ -650,8 +665,8 @@ def cmd_status(options: Options, runner: Runner, say: Say) -> int:
             status = infra.stack_status(ctx, ctx.stack_name(module.slot)) or "NOT DEPLOYED"
             say(f"  {ctx.stack_name(module.slot):<28} {status}")
     ctx.cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", ctx.cloud.kube_context, write=True)
-    rows = licenses.consumed(ctx.cloud)
-    say("\nLicense (units consumed in this account): " + (licenses.describe(rows) if rows else "none"))
+    for finding in checks.license_findings(ctx):
+        say("\n" + render(finding))
     current = deploy.installed(ctx)
     say("\nPlatform:")
     if current is None:

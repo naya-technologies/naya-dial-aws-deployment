@@ -1,6 +1,7 @@
 """compute/eks - the Kubernetes cluster."""
 
-from dial_install import cilium
+from dial_install import cilium, infra
+from dial_install.errors import InstallerError
 from dial_install.findings import fail, ok, warn
 
 
@@ -57,24 +58,37 @@ def parameters(ctx):
     return params
 
 
-def _deployed_phase(ctx):
-    """'bootstrap' or 'final' for an existing compute stack of a Cilium installation, None when there is none."""
-    data = ctx.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name", ctx.stack_name("compute"), check=False)
-    if not data or not data.get("Stacks"):
-        return None
-    for parameter in data["Stacks"][0].get("Parameters", []):
-        if parameter["ParameterKey"] == "Phase":
-            return parameter["ParameterValue"]
-    return "final"
-
-
 def deploy_phases(ctx):
-    """One phase normally. With Cilium: control plane, then Cilium, then nodes. A cluster whose nodes already
-    exist is never sent back to the bootstrap phase (that would delete them)."""
-    if ctx.cfg["kubernetes"]["cni"] != "cilium":
-        return [{"parameters": {"Phase": "final"}}]
+    """Finish the control plane, endpoint ingress and any Cilium install before starting workers."""
+    use_cilium = ctx.cfg["kubernetes"]["cni"] == "cilium"
+    managed = ctx.cfg["network"]["create_vpc_endpoints"]
     final = {"parameters": {"Phase": "final"}}
-    if _deployed_phase(ctx) == "final":
+    if not (use_cilium or managed):
         return [final]
-    return [{"parameters": {"Phase": "bootstrap"}, "after": cilium.install}, final]
+
+    compute = infra.settled_stack(ctx, "compute")
+    if managed:
+        links = infra.settled_stack(ctx, "links")
+        previous = {p["ParameterKey"]: p["ParameterValue"] for p in (links or {}).get("Parameters", [])}
+        group = ctx.outputs["network"]["VPCESecurityGroupId"]
+        if previous.get("VPCESecurityGroupId"):
+            # Existing installations keep the same rule in links, with no revoke/recreate window.
+            outputs = {o["OutputKey"]: o["OutputValue"] for o in (compute or {}).get("Outputs", [])}
+            if (previous["VPCESecurityGroupId"] != group or not outputs.get("ClusterSecurityGroupId")
+                    or previous.get("ClusterSecurityGroupId") != outputs["ClusterSecurityGroupId"]):
+                raise InstallerError(f"Endpoint ingress in {ctx.stack_name('links')} does not match the network and cluster.")
+        else:
+            final["parameters"]["VPCESecurityGroupId"] = group
+
+    # Reverting a final stack to bootstrap would delete its node groups. Older stacks without Phase are final.
+    if compute:
+        phase = next((p.get("ParameterValue") for p in compute.get("Parameters", []) if p["ParameterKey"] == "Phase"), "final")
+        if phase == "final":
+            return [final]
+        if phase != "bootstrap":
+            raise InstallerError(f"Unknown deployment phase for stack {ctx.stack_name('compute')}.")
+    bootstrap = {"parameters": {**final["parameters"], "Phase": "bootstrap"}}
+    if use_cilium:
+        bootstrap["after"] = cilium.install
+    return [bootstrap, final]
 

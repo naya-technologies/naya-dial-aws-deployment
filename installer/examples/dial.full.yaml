@@ -4,7 +4,7 @@
 
 apiVersion: dial/v1
 name: corp
-release: 2026.10.2     # pin a release for reproducible installs
+release: 2026.12.1
 
 aws:
   region: il-central-1
@@ -41,6 +41,10 @@ identity:
   saml:
     provider_name: CorpIdP
     metadata_url: https://idp.example.org/metadata.xml
+    group_mapping:                 # exact GroupName values sent by this IdP
+      user: DIAL-Users
+      developer: DIAL-Studio
+      admin: DIAL-Admins
     idp_signout: true
 
 database:

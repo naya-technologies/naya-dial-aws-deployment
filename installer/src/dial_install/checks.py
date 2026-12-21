@@ -8,7 +8,7 @@ import shutil
 from . import secrets as secrets_mod
 from . import tools
 from .context import Context
-from .errors import InstallerError
+from .errors import InstallerError, SessionExpired
 from .findings import Finding, fail, ok, warn
 
 
@@ -93,13 +93,19 @@ def certificate_findings(ctx: Context) -> list[Finding]:
 
 
 def license_findings(ctx: Context) -> list[Finding]:
-    """Report account-wide entitlement usage without modifying checkouts."""
+    """Check the same product and Region as Core before provisioning."""
     from . import licenses
     if ctx.cloud.runner.dry_run:
         return []
-    rows = licenses.consumed(ctx.cloud)
+    try:
+        rows = licenses.consumed(ctx.cloud)
+    except SessionExpired:
+        raise
+    except InstallerError as error:
+        return [fail("license", error.message, error.hint)]
     used = licenses.describe(rows) if rows else "none"
-    return [ok("license", f"units consumed in this account: {used}. Activate tiers in DIAL Admin after installation.")]
+    return [ok("license", f"ACTIVE DIAL X license in {ctx.region}, units consumed in this account: {used}. "
+                          "Manage tiers in DIAL Admin after installation.")]
 
 
 def chart_findings(ctx: Context) -> list[Finding]:

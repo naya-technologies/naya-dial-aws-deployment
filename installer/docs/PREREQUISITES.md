@@ -9,6 +9,11 @@ Collect these before you start. `./dial-install check` verifies every item it ca
   The simplest way is an administrator-level IAM user or role for the duration of the installation.
 - An **active AWS Marketplace subscription** to the DIAL product in this account. The platform chart is
   pulled from the Marketplace container registry.
+- The installer role must be able to call `license-manager:ListReceivedLicenses` and
+  `license-manager:GetLicenseUsage` in the installation Region. The installer looks for the first active
+  DIAL X grant there, as Core does. A zero consumed count is valid. If the license is missing, check
+  visibility in License Manager and confirm that the license is available in that Region before installing.
+  The installer never checks out seats. Check the workload role separately after installation.
 - Service quotas: at least one free VPC and one free Elastic IP in the region (when the installer creates the network).
 - **Amazon Bedrock model access** for the models you want to offer (enable them in the Bedrock console).
 
@@ -67,6 +72,10 @@ For the Bedrock Guardrail interceptor (`bedrock-guardrail`): a published Amazon 
 The installer creates the Cognito groups and the first administrator: `cognito-idp:CreateGroup`, `ListGroups`, `ListUsersInGroup`,
 `AdminGetUser`, `AdminCreateUser`, `AdminAddUserToGroup` (covered by `AdministratorAccess`).
 
+For SAML, use a pool with the Essentials or Plus tier and a trusted HTTPS metadata URL that Cognito can fetch.
+The installer needs `cognito-idp:DescribeUserPool` for an existing pool and permission to deploy the pre-token
+Lambda, its execution role, invoke permission and log group. See [SAML groups](CONFIGURATION.md#saml-groups).
+
 ## Sleep / wake
 
 Created with every installation: your user needs to create Lambda functions, Step Functions state machines, a DynamoDB table, S3 buckets,
@@ -107,10 +116,24 @@ Only if you choose `existing-vpc` or `shared-vpc`:
 
 - DNS support and DNS hostnames enabled on the VPC.
 - Two private subnets in two different Availability Zones, each with at least 64 free IP addresses.
-- Private subnets need a route to the internet (NAT or similar) **or** you let the installer create VPC endpoints
-  (`network.create_vpc_endpoints: true`).
+- Identify both route tables, including an implicit association with the main table. The installer attaches
+  S3 and DynamoDB gateway endpoints to each distinct table when it manages endpoints.
+- For `network.create_vpc_endpoints: true`, check service availability in both zones and remove any conflicting
+  ownership assumptions. The installer cannot take over someone else's endpoint, gateway route or private DNS
+  zone. It needs read access to VPC attributes, subnets, route tables, prefix lists, endpoint services, endpoints,
+  security groups, CloudFormation resources and Route 53 private zone associations.
+- When the network team supplies connectivity, leave endpoint creation off. Each subnet needs a working egress
+  path or working service endpoints. Check the actual endpoint policies, DNS, security groups and routes, including
+  EKS Auth for Pod Identity, regional STS for workload roles, License Manager and the paths for ECR and S3.
+  If a participant cannot inspect shared endpoints, resolve visibility and connectivity with the owner first.
 - For an internet-facing load balancer: two public subnets with an internet gateway route.
 - For a shared VPC: the AWS RAM share must be accepted in this account.
+
+For both VPC modes, allow controlled HTTPS to `cognito-idp.<region>.amazonaws.com` and
+`<prefix>.auth.<region>.amazoncognito.com` from the components that use them. Browsers also need access to
+the sign-in domain and, for SAML, the IdP. Test the regional API, JWKS discovery, sign-in and the server-side
+OAuth exchange separately. A route entry alone cannot confirm an end-to-end connection. See
+[Cognito interface endpoint limitations](https://docs.aws.amazon.com/cognito/latest/developerguide/vpc-interface-endpoints.html).
 
 ## Tools
 

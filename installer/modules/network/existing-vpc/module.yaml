@@ -8,7 +8,7 @@ provides:
   - PublicSubnet2Id
   - PrivateSubnet1Id
   - PrivateSubnet2Id
-  - PrivateRouteTableId
+  - PrivateRouteTableIds
   - ALBSecurityGroupId
   - EKSSecurityGroupId
   - RDSSecurityGroupId

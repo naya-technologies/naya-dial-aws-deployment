@@ -86,11 +86,41 @@ def make_ctx(cfg=None, responses=None, dry_run=False, with_outputs=True, release
     }
     if with_outputs:
         ctx.outputs = copy.deepcopy(FAKE_OUTPUTS)
+        net = ctx.outputs["network"]
+        net["PrivateRouteTableIds"] = net.pop("PrivateRouteTableId")
     return ctx
 
 
 def ok_json(payload):
     return Result(0, json.dumps(payload))
+
+
+def created_vpc_responses():
+    """EC2 answers for the network/create stack shown in FAKE_OUTPUTS."""
+    from dial_install.endpoints import GATEWAYS, INTERFACES
+    network = FAKE_OUTPUTS["network"]
+    owner = {"VpcId": network["VPCId"], "OwnerId": "123456789012"}
+    zones = ["us-east-1a", "us-east-1b"]
+    subnets = [{**owner, "SubnetId": network[f"PrivateSubnet{i}Id"], "AvailabilityZone": zone,
+                "CidrBlock": f"10.0.{i}.0/24", "AvailableIpAddressCount": 200, "State": "available"}
+               for i, zone in enumerate(zones, 1)]
+    table = {**owner, "RouteTableId": network["PrivateRouteTableId"], "Associations": [{"Main": True}],
+             "Routes": [{"DestinationCidrBlock": "0.0.0.0/0", "State": "active", "NatGatewayId": "nat-1"}]}
+    services = [{"ServiceName": f"com.amazonaws.us-east-1.{s}", "AvailabilityZones": zones,
+                 "ServiceType": [{"ServiceType": "Interface" if s in INTERFACES else "Gateway"}],
+                 "PrivateDnsName": f"{s}.us-east-1.amazonaws.com" if s in INTERFACES else ""}
+                for s in INTERFACES + GATEWAYS]
+    return {
+        ("aws", "ec2", "describe-vpcs"): ok_json({"Vpcs": [owner]}),
+        ("aws", "ec2", "describe-vpc-attribute"): ok_json({"EnableDnsSupport": {"Value": True}, "EnableDnsHostnames": {"Value": True}}),
+        ("aws", "ec2", "describe-subnets"): ok_json({"Subnets": subnets}),
+        ("aws", "ec2", "describe-route-tables"): ok_json({"RouteTables": [table]}),
+        ("aws", "ec2", "describe-vpc-endpoint-services"): ok_json({"ServiceDetails": services}),
+        ("aws", "ec2", "describe-vpc-endpoints"): ok_json({"VpcEndpoints": []}),
+        ("aws", "route53", "list-hosted-zones-by-vpc"): ok_json({"HostedZoneSummaries": []}),
+        ("aws", "cloudformation", "describe-stacks"): Result(254, "", "ValidationError: Stack does not exist"),
+        ("aws", "cloudformation", "describe-stack-resources"): ok_json({"StackResources": []}),
+    }
 
 
 class FakeClock:

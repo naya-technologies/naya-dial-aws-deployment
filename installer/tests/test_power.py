@@ -11,7 +11,7 @@ from unittest import mock
 
 import yaml
 
-from helpers import Base, ROOT, make_ctx, ok_json, resolved
+from helpers import Base, ROOT, created_vpc_responses, make_ctx, ok_json, resolved
 from test_modules import _CfnLoader
 from dial_install import power, uninstall
 from dial_install.errors import InstallerError
@@ -164,7 +164,7 @@ class NetworkModeTests(Base):
         return power.network_mode(ctx), power.findings(ctx), ctx
 
     def existing(self, **network):
-        return {"provider": "existing-vpc", "vpc_id": "vpc-1", "subnets": {"private": ["subnet-a", "subnet-b"], "public": []},
+        return {"provider": "existing-vpc", "vpc_id": "vpc-0a1", "subnets": {"private": ["subnet-prv1", "subnet-prv2"], "public": []},
                 "exposure": "internal", **network}
 
     def test_a_network_created_by_the_installer_runs_it_in_the_vpc(self):
@@ -177,24 +177,35 @@ class NetworkModeTests(Base):
         self.assertEqual(mode, "vpc")
 
     def test_an_existing_vpc_with_a_default_route_runs_it_in_the_vpc(self):
-        routes = {("aws", "ec2", "describe-route-tables"): ok_json({"RouteTables": [{"Routes": [{"DestinationCidrBlock": "0.0.0.0/0", "State": "active"}]}]})}
-        mode, _, _ = self.mode(routes, network=self.existing())
+        mode, _, _ = self.mode(created_vpc_responses(), network=self.existing())
         self.assertEqual(mode, "vpc")
 
     def test_an_existing_vpc_with_its_own_endpoints_for_every_service_runs_it_in_the_vpc(self):
-        endpoints = {("aws", "ec2", "describe-vpc-endpoints"): ok_json({"VpcEndpoints": [
-            {"ServiceName": f"com.amazonaws.us-east-1.{s}"} for s in power.NEEDED_SERVICES]})}
-        mode, _, _ = self.mode(endpoints, network=self.existing())
+        from test_network import owner_endpoints
+        mode, _, _ = self.mode(owner_endpoints(), network=self.existing())
         self.assertEqual(mode, "vpc")
 
+    def isolated(self):
+        responses = created_vpc_responses()
+        tables = json.loads(responses[("aws", "ec2", "describe-route-tables")].stdout)
+        tables["RouteTables"][0]["Routes"] = []
+        responses[("aws", "ec2", "describe-route-tables")] = ok_json(tables)
+        return responses
+
+    def test_unreadable_tables_never_switch_the_worker_to_public(self):
+        responses = created_vpc_responses()
+        responses[("aws", "ec2", "describe-route-tables")] = Result(254, "", "AccessDenied")
+        with self.assertRaisesRegex(InstallerError, "AccessDenied"):
+            self.mode(responses, network=self.existing())
+
     def test_no_way_to_aws_from_the_vpc_runs_it_outside_without_http_checks(self):
-        mode, found, ctx = self.mode(network=self.existing())
+        mode, found, ctx = self.mode(self.isolated(), network=self.existing())
         self.assertEqual(mode, "public")
         self.assertEqual(found[0].level, "warn")
         self.assertEqual(power.http_endpoints(ctx), [])
 
     def test_no_way_to_aws_and_a_private_cluster_api_cannot_work(self):
-        mode, found, _ = self.mode(network=self.existing(), kubernetes={"public_endpoint": False})
+        mode, found, _ = self.mode(self.isolated(), network=self.existing(), kubernetes={"public_endpoint": False})
         self.assertEqual(mode, "vpc")
         self.assertEqual(found[0].level, "fail")
         self.assertIn("create_vpc_endpoints", found[0].fix)

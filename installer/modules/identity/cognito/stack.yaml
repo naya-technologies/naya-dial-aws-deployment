@@ -49,6 +49,11 @@ Parameters:
     AllowedValues: ['true', 'false']
     Description: Whether Cognito should send SAML logout requests to the IdP.
 
+  SAMLGroupMappingJson:
+    Type: String
+    Default: '{}'
+    Description: Exact SAML GroupName values mapped to DIAL Cognito groups.
+
   InvitationSenderArn:
     Type: String
     Default: ''
@@ -78,6 +83,7 @@ Conditions:
   SAMLProviderEnabled: !And [!Condition HasSAMLProviderName, !Condition HasSAMLMetadataURL]
   HasChatAppClientName: !Not [!Equals [!Ref ChatAppClientName, '']]
   InvitationEmailEnabled: !Not [!Equals [!Ref InvitationSenderArn, '']]
+  HasTriggers: !Or [!Condition InvitationEmailEnabled, !Condition SAMLProviderEnabled]
   DesktopAppEnabled: !Equals [!Ref EnableDesktopApp, 'true']
 
 Resources:
@@ -100,8 +106,13 @@ Resources:
           From: !Ref InvitationSenderEmail
         - !Ref AWS::NoValue
       LambdaConfig: !If
-        - InvitationEmailEnabled
-        - CustomMessage: !GetAtt UserInvitationMessage.Arn
+        - HasTriggers
+        - CustomMessage: !If [InvitationEmailEnabled, !GetAtt UserInvitationMessage.Arn, !Ref AWS::NoValue]
+          PreTokenGenerationConfig: !If
+            - SAMLProviderEnabled
+            - LambdaArn: !GetAtt PreTokenGenerationFunction.Arn
+              LambdaVersion: V2_0
+            - !Ref AWS::NoValue
         - !Ref AWS::NoValue
       Schema:
         - Name: dial_user_id
@@ -140,6 +151,127 @@ Resources:
       UserPoolTags:
         Name: !Sub '${UserPoolName}-chat'
         Type: 'EndUsers'
+
+  PreTokenGenerationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: SAMLProviderEnabled
+    Properties:
+      RetentionInDays: 30
+
+  PreTokenGenerationRole:
+    Type: AWS::IAM::Role
+    Condition: SAMLProviderEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: TokenGenerationLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !GetAtt PreTokenGenerationLogGroup.Arn
+
+  PreTokenGenerationFunction:
+    Type: AWS::Lambda::Function
+    Condition: SAMLProviderEnabled
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt PreTokenGenerationRole.Arn
+      Timeout: 5
+      LoggingConfig:
+        LogGroup: !Ref PreTokenGenerationLogGroup
+      Environment:
+        Variables:
+          SAML_PROVIDER: !Ref SAMLProviderName
+          GROUP_MAPPING: !Ref SAMLGroupMappingJson
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import re
+          from urllib.parse import unquote_plus
+
+
+          PROVIDER = os.environ["SAML_PROVIDER"]
+          MAPPING = json.loads(os.environ["GROUP_MAPPING"])
+          SOURCE = "custom:groups"
+
+
+          def mapped_groups(raw):
+              if raw is None or raw == "" or raw == "[]":
+                  return []
+              if not isinstance(raw, str) or raw.startswith("[") != raw.endswith("]"):
+                  raise ValueError("Invalid SAML group attribute")
+              # Cognito form-encodes each item in a multivalued claim. A scalar is literal.
+              multiple = raw.startswith("[")
+              items = raw[1:-1].split(",") if multiple else [raw]
+              roles = []
+              for index, item in enumerate(items):
+                  if multiple:
+                      if index:
+                          item = item.removeprefix(" ")
+                      if re.search(r"%(?![0-9a-fA-F]{2})", item):
+                          raise ValueError("Invalid SAML group encoding")
+                      item = unquote_plus(item, errors="strict")
+                  if (not item or item != item.strip() or "[" in item or "]" in item
+                          or any(ord(char) < 32 or ord(char) == 127 for char in item)):
+                      raise ValueError("Invalid SAML group name")
+                  role = MAPPING.get(item)
+                  if role and role not in roles:
+                      roles.append(role)
+              return roles
+
+
+          def handler(event, context):
+              if event.get("version") != "2":
+                  raise ValueError("Expected Cognito pre-token event version 2")
+              request = event["request"]
+              attrs = request["userAttributes"]
+              external = attrs.get("cognito:user_status") == "EXTERNAL_PROVIDER"
+              if external or "identities" in attrs:
+                  # A linked profile can also sign in locally. Its last mapped groups
+                  # don't establish which identity authenticated the current session.
+                  identities = json.loads(attrs.get("identities", "[]"))
+                  if (not external or not isinstance(identities, list) or len(identities) != 1
+                          or not isinstance(identities[0], dict)
+                          or identities[0].get("primary") is not True
+                          or not isinstance(identities[0].get("userId"), str)
+                          or not identities[0]["userId"].strip()
+                          or identities[0].get("providerType") != "SAML"
+                          or identities[0].get("providerName") != PROVIDER
+                          or event["triggerSource"] not in ("TokenGeneration_HostedAuth", "TokenGeneration_RefreshTokens")):
+                      raise ValueError("Untrusted or linked Cognito identity")
+                  groups = {"groupsToOverride": mapped_groups(attrs.get(SOURCE)), "iamRolesToOverride": []}
+              else:
+                  # Ignore custom:groups for all native accounts, including the first admin.
+                  groups = request["groupConfiguration"]
+              event["response"] = {
+                  "claimsAndScopeOverrideDetails": {
+                      "idTokenGeneration": {"claimsToSuppress": [SOURCE]},
+                      # Mapping requires a writable attribute. SDK sign-in normally grants
+                      # profile writes even when this scope isn't in AllowedOAuthScopes.
+                      "accessTokenGeneration": {"scopesToSuppress": ["aws.cognito.signin.user.admin"]},
+                      "groupOverrideDetails": groups,
+                  },
+              }
+              return event
+
+  PreTokenGenerationInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: SAMLProviderEnabled
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt PreTokenGenerationFunction.Arn
+      Principal: cognito-idp.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt UserPool.Arn
 
   UserInvitationMessageRole:
     Type: AWS::IAM::Role
@@ -274,6 +406,7 @@ Resources:
       SupportedIdentityProviders:
         - COGNITO
         - !If [SAMLProviderEnabled, !Ref SAMLIdentityProvider, !Ref AWS::NoValue]
+      WriteAttributes: !If [SAMLProviderEnabled, [email, name, 'custom:groups'], !Ref AWS::NoValue]
       PreventUserExistenceErrors: ENABLED
       EnableTokenRevocation: true
       RefreshTokenValidity: 5
@@ -311,6 +444,7 @@ Resources:
       SupportedIdentityProviders:
         - COGNITO
         - !If [SAMLProviderEnabled, !Ref SAMLIdentityProvider, !Ref AWS::NoValue]
+      WriteAttributes: !If [SAMLProviderEnabled, [email, name, 'custom:groups'], !Ref AWS::NoValue]
       PreventUserExistenceErrors: ENABLED
       EnableTokenRevocation: true
       RefreshTokenValidity: 30

@@ -33,9 +33,10 @@ from typing import Callable
 
 import yaml
 
-from . import ROOT, __version__
+from . import ROOT, __version__, endpoints
 from .context import Context
 from .errors import CommandError, InstallerError
+from .network import inspect_vpc
 
 ASSETS = ROOT / "assets" / "power"
 Say = Callable[[str], None]
@@ -75,7 +76,7 @@ def state_machine_arn(ctx: Context, action: str) -> str:
 
 
 # ---- where the worker runs -----------------------------------------------------------------------------------------------
-NEEDED_SERVICES = ("dynamodb", "rds", "autoscaling", "eks", "s3")       # what the worker calls, besides the Kubernetes API
+NEEDED_SERVICES = ("dynamodb", "rds", "autoscaling", "eks", "s3", "sts")  # worker calls besides the Kubernetes API
 
 
 def vpc_reaches_aws(ctx: Context) -> tuple[bool, str]:
@@ -87,23 +88,10 @@ def vpc_reaches_aws(ctx: Context) -> tuple[bool, str]:
                       else "the installer creates VPC endpoints for every service the worker calls")
     if network.get("create_vpc_endpoints"):
         return True, "the installer creates VPC endpoints for every service the worker calls"
-    subnets = network.get("subnets", {}).get("private", [])
-    tables = (ctx.cloud.aws_json("ec2", "describe-route-tables", "--filters", f"Name=association.subnet-id,Values={','.join(subnets)}",
-                                 check=False) or {}).get("RouteTables", [])
-    if not tables and network.get("vpc_id"):                      # subnets without their own table use the VPC's main table
-        tables = (ctx.cloud.aws_json("ec2", "describe-route-tables", "--filters", f"Name=vpc-id,Values={network['vpc_id']}",
-                                     "Name=association.main,Values=true", check=False) or {}).get("RouteTables", [])
-    for table in tables:
-        for route in table.get("Routes", []):
-            if route.get("DestinationCidrBlock") == "0.0.0.0/0" and route.get("State", "active") == "active":
-                return True, "the private subnets have a default route"
-    endpoints = (ctx.cloud.aws_json("ec2", "describe-vpc-endpoints", "--filters", f"Name=vpc-id,Values={network.get('vpc_id', '')}",
-                                    check=False) or {}).get("VpcEndpoints", [])
-    present = {endpoint["ServiceName"].rsplit(".", 1)[-1] for endpoint in endpoints}
-    missing = [service for service in NEEDED_SERVICES if service not in present]
-    if not missing:
-        return True, "the VPC has endpoints for every service the worker calls"
-    return False, "the private subnets have no default route and no VPC endpoint for: " + ", ".join(missing)
+    problems = endpoints.external_problems(inspect_vpc(ctx), NEEDED_SERVICES)
+    if problems:
+        return False, ", ".join(problems.values())
+    return True, "both private subnets have routes or endpoints for the worker services"
 
 
 def network_mode(ctx: Context) -> str:
@@ -126,7 +114,7 @@ def findings(ctx: Context) -> list:
     if not enabled(ctx):
         return []
     choice = ctx.cfg.get("power", {}).get("lambda_network", "auto")
-    reaches, why = vpc_reaches_aws(ctx)
+    reaches, why = vpc_reaches_aws(ctx) if choice != "public" else (False, "chosen")
     public_api = ctx.cfg["kubernetes"]["public_endpoint"]
     mode = network_mode(ctx)
     if mode == "vpc" and not reaches:
@@ -139,7 +127,7 @@ def findings(ctx: Context) -> list:
     if mode == "public":
         note = "it cannot reach an internal load balancer, so waking does not check the public addresses" if not _public_http(ctx) else \
                "it checks the public addresses through the internet-facing load balancer"
-        return [warn("sleep-wake", f"the sleep / wake worker runs outside the VPC ({'chosen' if choice == 'public' else why}); {note}")]
+        return [warn("sleep-wake", f"the sleep / wake worker runs outside the VPC ({why}); {note}")]
     return [ok("sleep-wake", f"the sleep / wake worker runs in the VPC ({why})")]
 
 

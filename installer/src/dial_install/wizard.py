@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import releases, secrets as secrets_mod
-from .config import SERVICES
+from .config import SERVICES, load_schema
 from .errors import InstallerError
 
 Ask = Callable[[str], str]
@@ -280,12 +280,32 @@ class Wizard:
         kind = self.choice("How do users sign in?", ["Amazon Cognito users", "SAML (your identity provider, through Cognito)"])
         if kind == 1:
             return {}
+        provider = self.text("Name for the identity provider", "CorporateIdP", r"(?i)(?!cognito$)[A-Za-z0-9_.-]{1,32}",
+                             "Use 1-32 letters, digits, periods, underscores or dashes. COGNITO is reserved.")
+        url = self.text("SAML metadata URL", pattern=r"https://.+", hint="It must start with https://")
+        signout = self.yes_no("Sign users out of the identity provider too?", False)
+        self.say("Enter the exact SAML GroupName for each DIAL level you want to grant. Leave unused levels blank.")
+        pattern = load_schema()["$defs"]["samlGroup"]["pattern"]
+        mapping = {}
+        while not mapping:
+            for level in ("user", "developer", "admin"):
+                while group := self.optional(f"IdP group for DIAL {level}"):
+                    if not re.fullmatch(pattern, group):
+                        self.say("  Use up to 256 characters without brackets or control characters.")
+                    elif group.casefold() in {name.casefold() for name in mapping.values()}:
+                        self.say("  That group already has a permission level.")
+                    else:
+                        mapping[level] = group
+                        break
+            if not mapping:
+                self.say("  Map at least one IdP group.")
         return {
             "provider": "cognito-saml",
             "saml": {
-                "provider_name": self.text("Name for the identity provider", "CorporateIdP", r"[A-Za-z0-9_.-]+"),
-                "metadata_url": self.text("SAML metadata URL", pattern=r"https://.+", hint="It must start with https://"),
-                "idp_signout": self.yes_no("Sign users out of the identity provider too?", False),
+                "provider_name": provider,
+                "metadata_url": url,
+                "idp_signout": signout,
+                "group_mapping": mapping,
             },
         }
 
@@ -349,10 +369,12 @@ def render_config(answers: dict) -> str:
         lines += [
             "  provider: cognito-saml",
             "  saml:",
-            f"    provider_name: {saml['provider_name']}",
-            f"    metadata_url: {saml['metadata_url']}",
+            f"    provider_name: {json.dumps(saml['provider_name'])}",
+            f"    metadata_url: {json.dumps(saml['metadata_url'])}",
             f"    idp_signout: {str(saml['idp_signout']).lower()}",
+            "    group_mapping:                # DIAL level to exact SAML GroupName",
         ]
+        lines += [f"      {level}: {json.dumps(name, ensure_ascii=False)}" for level, name in saml["group_mapping"].items()]
     if group_names:
         lines += ["  groups:                         # Cognito groups of the permission levels; users inherit their permissions"]
         lines += [f"    {level}: {_yaml_scalar(name)}" for level, name in group_names.items()]
