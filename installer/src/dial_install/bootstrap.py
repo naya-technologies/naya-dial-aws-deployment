@@ -33,11 +33,7 @@ class Bootstrap:
     # ---- entry point ------------------------------------------------------
     def run(self) -> None:
         self.images = mirror.cluster_images(self.ctx)
-        # The creator of the cluster is admin automatically. Whoever runs a later `apply` may be someone else
-        # (another user, or an IAM Identity Center session in CloudShell), so that identity is granted too.
-        from . import handoff
-        if handoff.reaches(self.ctx, handoff.OUTSIDE):  # IAM (to name the caller) has no VPC endpoint; the outside part granted it
-            self.grant_caller()
+        # Access is granted by the confirmed outside step, never by a new VPC shell.
         self.connect()
         self.pin_coredns()
         self.cluster_autoscaler()
@@ -58,19 +54,30 @@ class Bootstrap:
         if self.cloud.runner.dry_run:
             return
         self.cloud.kubectl("wait", "--for=condition=Ready", "node", "--all", "--timeout=600s")
+        if self.ctx.cfg["kubernetes"]["cni"] == "cilium" and not self.ctx.cfg.get("adopt"):
+            for resource in ("daemonset/cilium", "deployment/cilium-operator"):
+                self.cloud.kubectl("-n", "kube-system", "rollout", "status", resource, "--timeout=300s")
 
     def grant_access(self, principals: list[str]) -> None:
         """Give IAM users/roles cluster-admin through EKS access entries (idempotent)."""
+        granted = []
         for arn in principals:
             self.say(f"  Granting cluster-admin to {arn}")
             created = self.cloud.aws("eks", "create-access-entry", "--cluster-name", self.ctx.cluster_name,
                                      "--principal-arn", arn, write=True, check=False)
+            previous = "\nAlready granted cluster-admin in this run: " + ", ".join(granted) if granted else ""
             if created.returncode != 0 and "ResourceInUseException" not in created.stderr:
-                raise InstallerError(f"Could not create an access entry for {arn}", created.stderr.strip())
-            self.cloud.aws("eks", "associate-access-policy", "--cluster-name", self.ctx.cluster_name,
-                           "--principal-arn", arn,
-                           "--policy-arn", "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy",
-                           "--access-scope", "type=cluster", write=True)
+                raise InstallerError(f"Could not create an access entry for {arn}", created.stderr.strip() + previous)
+            result = self.cloud.aws("eks", "associate-access-policy", "--cluster-name", self.ctx.cluster_name,
+                                    "--principal-arn", arn,
+                                    "--policy-arn", "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy",
+                                    "--access-scope", "type=cluster", write=True, check=False)
+            if result.returncode != 0:
+                raise InstallerError(f"EKS access entry exists for {arn}, but cluster-admin association failed.",
+                                     result.stderr.strip() + previous)
+            if not self.cloud.runner.dry_run:
+                granted.append(arn)
+                self.say(f"  Granted cluster-admin to {arn}")
 
     def pin_coredns(self) -> None:
         self.say("  Placing CoreDNS on the system node group")

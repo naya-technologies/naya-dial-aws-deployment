@@ -1,11 +1,9 @@
 """network/existing-vpc - bring your own VPC (including RAM-shared VPCs)."""
 
-from dial_install import endpoints
+from dial_install import endpoints, infra
 from dial_install.errors import InstallerError, SessionExpired
-from dial_install.findings import fail, ok, warn
-from dial_install.network import default_route, inspect_vpc, private_egress
-
-MIN_FREE_IPS = 64
+from dial_install.findings import blocking, fail, ok
+from dial_install.network import default_route, inspect_vpc, pod_ip_warnings, private_egress
 
 
 def check(ctx):
@@ -34,9 +32,8 @@ def _check(ctx, vpc):
         free = subnet["AvailableIpAddressCount"]
         if not free:
             findings.append(fail("network", f"Private subnet {sid} has no free IP addresses."))
-        elif free < MIN_FREE_IPS:
-            findings.append(warn("network", f"private subnet {sid} has only {free} free IP addresses",
-                                 f"Pods use VPC IPs. Aim for at least {MIN_FREE_IPS} free per subnet."))
+        else:
+            findings.extend(pod_ip_warnings(ctx, sid, free))
         if default_route(vpc.tables[sid]) and not private_egress(vpc.tables[sid]):
             findings.append(fail("network", f"Private subnet {sid} has an inactive or unusable default route."))
     if network["exposure"] == "public":
@@ -50,6 +47,23 @@ def _check(ctx, vpc):
     findings += endpoints.managed(vpc) if network["create_vpc_endpoints"] else endpoints.external(vpc)
     findings.append(endpoints.cognito_egress(ctx))
     return findings
+
+
+def deploy_phases(ctx):
+    # A previous run may still be changing endpoints. Resolve deferred checks
+    # before updating even the network security groups in a customer's VPC.
+    if ctx.cache.pop("endpoints_changing", False):
+        infra.settled_stack(ctx, "endpoints")
+        before = inspect_vpc(ctx)
+        current = inspect_vpc(ctx, refresh=True)
+        if current.route_table_ids != before.route_table_ids:
+            raise InstallerError("Private route tables changed while waiting for endpoints. Run the command again.")
+        problems = blocking(_check(ctx, current))
+        if problems:
+            raise InstallerError(problems[0].message, problems[0].fix)
+        if ctx.cache.get("endpoints_changing"):
+            raise InstallerError("Another endpoint update started. Check CloudFormation before retrying.")
+    return [{}]
 
 
 def parameters(ctx):

@@ -18,7 +18,7 @@ import yaml
 
 from .cloud import Cloud
 from .context import Context
-from .errors import InstallerError
+from .errors import CommandError, InstallerError
 from . import values as values_pkg
 
 # Paths whose values are never printed: credentials, keys, and URIs that embed credentials.
@@ -49,21 +49,32 @@ def prepare(ctx: Context, *, first_install: bool = False) -> None:
     pool = identity["UserPoolId"]
 
     def client_secret(client_id: str) -> str:
-        data = ctx.cloud.aws_json("cognito-idp", "describe-user-pool-client",
-                                  "--user-pool-id", pool, "--client-id", client_id, check=False)
+        try:
+            data = ctx.cloud.aws_json("cognito-idp", "describe-user-pool-client",
+                                      "--user-pool-id", pool, "--client-id", client_id)
+        except CommandError as error:
+            if ctx.cloud.runner.dry_run:
+                return "<cognito-client-secret>"
+            if "AccessDenied" in error.stderr or "NotAuthorized" in error.stderr:
+                hint = "Grant the installer cognito-idp:DescribeUserPoolClient for this pool, then retry."
+            else:
+                hint = (f"Check HTTPS and DNS from this shell to cognito-idp.{ctx.region}.amazonaws.com "
+                        "and confirm the pool and app client exist. The saved chart does not replace this API call.")
+            raise InstallerError("Cannot read Cognito client settings.", hint) from error
         if ctx.cloud.runner.dry_run and not data:
             return "<cognito-client-secret>"
-        if not data:
-            raise InstallerError(f"Cannot read Cognito client {client_id}",
-                                 "Your AWS user needs cognito-idp:DescribeUserPoolClient.")
-        return data["UserPoolClient"]["ClientSecret"]
+        secret = (data or {}).get("UserPoolClient", {}).get("ClientSecret")
+        if not secret:
+            raise InstallerError("Cannot read Cognito client secret.", "Check the app client configuration and permissions.")
+        return secret
 
     issuer = f"https://cognito-idp.{ctx.region}.amazonaws.com/{pool}"
+    shared = client_secret(identity["ClientId"])
     ctx.cache["cognito"] = {
         "issuer": issuer,
         "jwks_url": issuer + "/.well-known/jwks.json",
-        "client_secret": client_secret(identity["ClientId"]),
-        "admin_client_secret": client_secret(identity["AdminClientId"]),
+        "client_secret": shared,
+        "admin_client_secret": shared if identity["AdminClientId"] == identity["ClientId"] else client_secret(identity["AdminClientId"]),
     }
 
 
@@ -190,16 +201,21 @@ def installed(ctx: Context) -> dict | None:
     """Helm's view of the release: {'chart': ..., 'revision': ..., 'status': ...} or None."""
     release = ctx.release["helm_release"]
     result = ctx.cloud.helm("list", "--namespace", release["namespace"], "--filter", f"^{release['name']}$",
-                            "--output", "json", check=False)
-    if result.returncode != 0 or not result.stdout.strip():
-        return None
-    rows = json.loads(result.stdout)
-    if not rows:
-        return None
-    row = rows[0]
-    chart = row["chart"]                                # e.g. naya-helm-deployment-2026.10.1
-    return {"chart": chart, "revision": int(row["revision"]), "status": row["status"],
-            "chart_version": chart.split("-", 3)[-1] if chart.count("-") >= 3 else chart}
+                            "--output", "json")
+    try:
+        rows = json.loads(result.stdout)
+        if rows == []:
+            return None
+        if not isinstance(rows, list) or len(rows) != 1:
+            raise ValueError
+        row = rows[0]
+        chart = row["chart"]                                # e.g. naya-helm-deployment-2026.10.1
+        if not isinstance(chart, str) or not isinstance(row["status"], str):
+            raise ValueError
+        return {"chart": chart, "revision": int(row["revision"]), "status": row["status"],
+                "chart_version": chart.split("-", 3)[-1] if chart.count("-") >= 3 else chart}
+    except (KeyError, TypeError, ValueError) as error:
+        raise InstallerError("Cannot determine the installed release from the Helm list response.") from error
 
 
 def live_values(ctx: Context) -> dict:
@@ -239,8 +255,14 @@ def wait_until_ready(ctx: Context, say: Callable[[str], None], timeout_minutes: 
     namespace = ctx.release["helm_release"]["namespace"]
     pending: list[str] = []
     deadline = time.monotonic() + timeout_minutes * 60
-    listings = {kind: ctx.cloud.kubectl_json("-n", namespace, "get", kind, check=False) or {"items": []}
-                for kind in ("deployment", "statefulset")}
+    try:
+        listings = {kind: ctx.cloud.kubectl_json("-n", namespace, "get", kind) for kind in ("deployment", "statefulset")}
+    except ValueError as error:
+        raise InstallerError(f"Cannot read the workload list in namespace {namespace}.") from error
+    if (any(not isinstance(data, dict) or not isinstance(data.get("items"), list) for data in listings.values())
+            or not listings["deployment"]["items"]):
+        raise InstallerError(f"Cannot verify DIAL workloads in namespace {namespace}.",
+                             "Check the cluster connection, deployment and statefulset permissions, then retry.")
     total, ready = sum(len(found["items"]) for found in listings.values()), 0
     for kind, listing in listings.items():
         for item in listing["items"]:

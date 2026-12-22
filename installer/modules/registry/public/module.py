@@ -1,6 +1,7 @@
 """Pods pull Marketplace images directly. BuildKit authenticates to the customer's ECR."""
 
 from dial_install import deploy, mirror
+from dial_install.errors import InstallerError, SessionExpired
 from dial_install.findings import fail, ok
 
 
@@ -9,7 +10,13 @@ def check(ctx):
         return []
     chart = deploy.chart_defaults(ctx)
     images = mirror.discover(ctx, chart)
-    missing = mirror.missing(ctx, images, tuple(chart["installer"].get("preloadedImages", [])))
+    try:
+        missing = mirror.missing(ctx, images, tuple(chart["installer"].get("preloadedImages", [])),
+                                 copying=_proxy_sources(ctx))
+    except SessionExpired:
+        raise
+    except InstallerError as error:
+        return [fail("registry", error.message, error.hint)]
     if missing:
         return [fail("registry", "Missing images or unexpected digests", "\n".join(missing))]
     return [ok("registry", f"Verified {len(images)} Marketplace image references")]

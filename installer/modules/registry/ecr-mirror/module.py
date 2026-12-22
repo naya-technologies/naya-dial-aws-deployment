@@ -1,6 +1,7 @@
 """registry/ecr-mirror - the cluster pulls product images from the customer's own ECR."""
 
 from dial_install import deploy, mirror, tools
+from dial_install.errors import InstallerError, SessionExpired
 from dial_install.findings import fail, ok, warn
 
 
@@ -27,7 +28,12 @@ def check(ctx):
     except Exception as error:  # noqa: BLE001 - reported as a finding, not a crash
         return findings + [fail("registry", f"could not list the images of this release ({error})")]
     preloaded = tuple(chart_values.get("installer", {}).get("preloadedImages", ()))
-    absent = mirror.missing(ctx, images, preloaded)
+    try:
+        absent = mirror.missing(ctx, images, preloaded, copying=images)
+    except SessionExpired:
+        raise
+    except InstallerError as error:
+        return findings + [fail("registry", error.message, error.hint)]
     if absent:
         findings.append(fail("registry", f"{len(absent)} of {len(images)} images are not available in their required registry",
                              "Missing, not entitled, or unexpected digest:\n" + "\n".join(f"  {image}" for image in absent) +

@@ -145,7 +145,7 @@
         },
         "cidr": {
           "type": "string",
-          "description": "VPC CIDR. Only for provider `create`. A /22 or larger (a /24 or larger with Cilium). Default 10.0.0.0/16 when omitted."
+          "description": "IPv4 VPC CIDR for provider `create`. Use /16 through /22, or through /24 with Cilium. Default 10.0.0.0/16. Avoid the Kubernetes service range 172.20.0.0/16 and the Cilium pod range."
         },
         "public_subnets": {
           "type": "boolean",
@@ -155,7 +155,7 @@
         "subnet_cidrs": {
           "type": "object",
           "additionalProperties": false,
-          "description": "Only for provider `create`. Optional: by default two public and two private subnets are cut from `cidr` automatically.",
+          "description": "Only for provider `create`. IPv4 subnets between /16 and /28, with space for the cluster, workers and any managed endpoints. The installer derives the ranges from `cidr` when omitted.",
           "properties": {
             "public": {
               "type": "array",
@@ -215,7 +215,7 @@
         },
         "create_vpc_endpoints": {
           "type": "boolean",
-          "description": "Create the VPC endpoints EKS needs. Default: true for `create`, false for existing/shared VPCs."
+          "description": "Create missing AWS service endpoints in a VPC you own. Keep compatible customer endpoints unchanged. Defaults to true for create and false for existing or shared VPCs."
         },
         "allowed_cidrs": {
           "type": "array",
@@ -224,7 +224,7 @@
           },
           "minItems": 1,
           "maxItems": 5,
-          "description": "Source networks allowed to reach the load balancer on HTTPS (up to 5). Default: 0.0.0.0/0."
+          "description": "IPv4 CIDRs allowed to reach the load balancer on HTTPS (up to 5). Default 0.0.0.0/0."
         }
       },
       "allOf": [
@@ -374,13 +374,17 @@
         },
         "min_capacity": {
           "type": "number",
+          "minimum": 0,
+          "maximum": 256,
           "default": 1,
-          "description": "Aurora Serverless v2 minimum ACU."
+          "description": "Aurora Serverless v2 minimum in steps of 0.5 ACU. Zero requires an engine that supports auto-pause."
         },
         "max_capacity": {
           "type": "number",
+          "minimum": 1,
+          "maximum": 256,
           "default": 4,
-          "description": "Aurora Serverless v2 maximum ACU."
+          "description": "Aurora Serverless v2 maximum in steps of 0.5 ACU. The supported upper limit depends on the engine and platform version."
         },
         "backup_retention_days": {
           "type": "integer",
@@ -427,7 +431,7 @@
         "version": {
           "type": "string",
           "pattern": "^1\\.[0-9]+$",
-          "description": "EKS version. Default comes from release.yaml."
+          "description": "EKS version. It must match the release's Cluster Autoscaler on installer-managed clusters."
         },
         "cni": {
           "enum": [
@@ -439,7 +443,7 @@
         },
         "pod_cidr": {
           "type": "string",
-          "description": "Only with cni `cilium`: the overlay range for pods. Default 100.96.0.0/18. It must not overlap the VPC or any network you connect to it."
+          "description": "Only with cni `cilium`. IPv4 overlay range of /20 or larger with a block per node. Default 100.96.0.0/18. Avoid overlap with Kubernetes services, the VPC and any connected networks."
         },
         "public_endpoint": {
           "type": "boolean",
@@ -462,7 +466,7 @@
       "properties": {
         "node_groups": {
           "type": "object",
-          "description": "Optional per node group overrides. Defaults come from release.yaml.",
+          "description": "Per-group overrides retain the other defaults. With Cilium the system group defaults to two nodes. Core and system need at least one desired node. With sleep/wake enabled this also applies to dynamic.",
           "additionalProperties": false,
           "properties": {
             "core": {

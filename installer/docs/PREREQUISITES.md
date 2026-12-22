@@ -115,13 +115,22 @@ installed**; stored data would become unreadable.
 Only if you choose `existing-vpc` or `shared-vpc`:
 
 - DNS support and DNS hostnames enabled on the VPC.
-- Two private subnets in two different Availability Zones, each with at least 64 free IP addresses.
-- Identify both route tables, including an implicit association with the main table. The installer attaches
-  S3 and DynamoDB gateway endpoints to each distinct table when it manages endpoints.
-- For `network.create_vpc_endpoints: true`, check service availability in both zones and remove any conflicting
-  ownership assumptions. The installer cannot take over someone else's endpoint, gateway route or private DNS
-  zone. It needs read access to VPC attributes, subnets, route tables, prefix lists, endpoint services, endpoints,
-  security groups, CloudFormation resources and Route 53 private zone associations.
+- Two private subnets in two different Availability Zones. Aim for at least 64 free IP addresses per subnet.
+  After allocating addresses for new interface endpoints, each cluster subnet still needs at least
+  [six free addresses for a new EKS cluster](https://docs.aws.amazon.com/eks/latest/userguide/network-reqs.html).
+  Reserve additional space for workers and pods.
+- Identify both route tables, including an implicit association with the main table. With
+  `network.create_vpc_endpoints: true`, the installer checks the S3 and DynamoDB routes independently
+  for each distinct table. A customer gateway covering only the first table stays unchanged. The
+  installer manages a gateway for the uncovered table only.
+- For an existing VPC in your account, a customer interface with private DNS must be available in
+  both selected zones and allow HTTPS from both private subnets or the cluster security group.
+  The installer leaves interfaces without private DNS alone and provisions the missing private DNS path.
+  A conflicting private zone, an inaccessible endpoint or an inconsistent route blocks installation.
+  When all required endpoints are supplied, no endpoint stack is created. Uninstall removes only
+  installer-managed endpoints. The VPC checks require read access to VPC attributes, subnets, route
+  tables, prefix lists, endpoint services, endpoints, security groups, CloudFormation resources
+  and Route 53 private zone associations. Verify actual TLS connectivity and endpoint policies separately.
 - When the network team supplies connectivity, leave endpoint creation off. Each subnet needs a working egress
   path or working service endpoints. Check the actual endpoint policies, DNS, security groups and routes, including
   EKS Auth for Pod Identity, regional STS for workload roles, License Manager and the paths for ECR and S3.

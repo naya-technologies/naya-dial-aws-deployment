@@ -163,5 +163,8 @@ def summary(ctx: Context, records: dict[str, str], account: dict | None, first_i
     lines += [f"    {groups_line}", f"    User pool: {_pool(ctx)}"]
     if first_install:
         lines += ["", "  License", "    Activate the tiers you need in DIAL Admin -> License Management before onboarding users or API keys."]
+        lines += ["", "  Optional adapter label",
+                  "    As FULL_ADMIN, open DIAL Admin -> Adapters and select the Bedrock endpoint.",
+                  "    Set Display name to AWS Private Bedrock and save. Model calls also work with the generated name."]
     lines.append("=" * 78)
     return "\n".join(lines)

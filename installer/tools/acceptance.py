@@ -51,7 +51,6 @@ class Env:
         self.hosts = {s: raw["domain"].get("hosts", {}).get(s) or f"{s}.{base}" for s in config.SERVICES}
         self.base = base
         self.context = f"dial-{self.name}"
-        self.secret_arn = raw["secrets"]["arn"]
 
     def aws(self, *a):
         return run(["aws", *a, "--profile", self.profile, "--region", self.region, "--output", "json"])
@@ -125,8 +124,8 @@ def get_token(env: Env) -> str | None:
     return out["AuthenticationResult"]["IdToken"] if out else None
 
 
-def exec_in_cluster(env: Env, script: str, *argv: str) -> str:
-    done = env.kubectl("exec", "deploy/dial-quickapps", "--", "python", "-c", script, *argv)
+def exec_in_cluster(env: Env, script: str, *argv: str, headers: dict | None = None) -> str:
+    done = env.kubectl("exec", "-i", "deploy/dial-quickapps", "--", "python", "-c", script, *argv, input=json.dumps(headers or {}))
     return done.stdout.strip() if done.returncode == 0 else f"ERROR {done.stderr.strip()[-200:]}"
 
 
@@ -191,29 +190,26 @@ def main() -> int:
     check(http(env, ip, flows_core, "/")[0] in (403, 404, 503), "Flow Builder backend root / is NOT reachable from outside")
 
     # 5. inside the cluster: the Flow Builder runner and the catalog the chat server reads
-    probe = ("import sys,urllib.request,json\nu,h=sys.argv[1],json.loads(sys.argv[2])\n"
+    probe = ("import sys,urllib.request,json\nu,h=sys.argv[1],json.load(sys.stdin)\n"
              "r=urllib.request.Request(u,headers=h)\n"
              "try:\n  x=urllib.request.build_opener().open(r,timeout=30); print(x.status)\n"
              "except Exception as e:\n  print(getattr(e,'code',e))\n")
     base = "http://dial-flows-core.dial.svc.cluster.local"
-    check(exec_in_cluster(env, probe, base + "/v1/configuration-support/application-schema", "{}") == "200", "Flow Builder schema endpoint answers inside the cluster")
-    check(exec_in_cluster(env, probe, base + "/api/flows?source=published", json.dumps(auth)) == "200", "published-flow catalog answers with a user token")
+    check(exec_in_cluster(env, probe, base + "/v1/configuration-support/application-schema") == "200", "Flow Builder schema endpoint answers inside the cluster")
+    check(exec_in_cluster(env, probe, base + "/api/flows?source=published", headers=auth) == "200", "published-flow catalog answers with a user token")
 
-    # 6. DIAL Admin: sync, adapter name and license capacity
-    key_json = env.aws_json("secretsmanager", "get-secret-value", "--secret-id", env.secret_arn)
-    admin_key = json.loads(key_json["SecretString"])["core_admin_api_key"] if key_json else ""
-    admin_probe = ("import sys,json,urllib.request as u\nb='http://dial-admin-backend.dial.svc.cluster.local'\nk=sys.argv[1]\n"
-                   "def c(p,h=None):\n  r=u.Request(b+p,headers={'Api-Key':k,**(h or {})}); x=u.build_opener().open(r,timeout=30); return x.headers,json.loads(x.read() or 'null')\n"
+    # 6. Admin uses the signed-in administrator's Cognito ID token. Adapter labels are optional.
+    admin_probe = ("import sys,json,urllib.request as u\nb='http://dial-admin-backend.dial.svc.cluster.local'\nauth=json.load(sys.stdin)\n"
+                   "def c(p,h=None):\n  r=u.Request(b+p,headers={**auth,**(h or {})}); x=u.build_opener().open(r,timeout=30); return x.headers,json.loads(x.read() or 'null')\n"
                    "h,_=c('/api/v1/models/default.model',{'If-None-Match':'0'})\n"
                    "print(json.dumps({'sync':c('/api/v1/models/default.model/sync-state',{'If-Match':h['ETag']})[1].get('status'),"
-                   "'adapters':[a['displayName'] for a in c('/api/v1/adapters')[1]],'maxUsers':c('/api/v1/licenses')[1].get('maxUsers')}))\n")
-    out = exec_in_cluster(env, admin_probe, admin_key)
+                   "'maxUsers':c('/api/v1/licenses')[1].get('maxUsers')}))\n")
+    out = exec_in_cluster(env, admin_probe, headers=auth)
     try:
         info = json.loads(out)
     except Exception:  # noqa: BLE001
         info = {}
     check(info.get("sync") == "fully_synced", "Admin: default.model is fully_synced", out[:80] if not info else "")
-    check("AWS Private Bedrock" in info.get("adapters", []), "Admin: the adapter is named AWS Private Bedrock")
 
     capacity = info.get("maxUsers")
     check(isinstance(capacity, int) and (capacity > 0 or capacity == -1), "Admin: user license capacity is active")

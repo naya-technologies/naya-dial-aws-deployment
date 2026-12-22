@@ -166,6 +166,45 @@ def check_artifacts(ctx: Context, *, cilium: bool = False) -> None:
     verify_sources(ctx, artifact_digests(ctx, cilium=cilium))
 
 
+def check_artifact_destinations(ctx: Context) -> None:
+    """Check the infrastructure tags selected for copying. Older Cilium tags have no catalog pin."""
+    if ctx.cloud.runner.dry_run:
+        return
+    use_cilium = ctx.cfg["kubernetes"]["cni"] == "cilium"
+    if "images" in ctx.release:
+        pairs = artifact_pairs(ctx)
+        if use_cilium:
+            pairs.update(artifact_pairs(ctx, cilium=True))
+    elif use_cilium:
+        from . import cilium
+        pairs = cilium.image_pairs(ctx)
+    else:
+        return
+    if not pairs:
+        return
+    target = target_host(ctx)
+    directory = _docker_config(ctx, [target])
+    try:
+        crane = crane_path(ctx)
+        env = {"DOCKER_CONFIG": str(directory)}
+        legacy_pins = {}
+        for name, (source, path) in pairs.items():
+            if "images" in ctx.release:
+                expected = ctx.release["images"]["artifacts"]["images"][name]["digest"]
+            else:
+                read = ctx.cloud.runner.run([crane, "digest", source], check=False)
+                if read.returncode or not read.stdout.strip():
+                    raise InstallerError(f"Cannot read the Cilium {name} image {source}.",
+                                         "Allow access to its source registry or configure a Cilium mirror.")
+                expected = read.stdout.strip()
+                legacy_pins[source] = expected
+            _already_present(ctx, crane, env, f"{target}/{path}", expected)
+        if legacy_pins:
+            ctx.cache["cilium_digests"] = legacy_pins
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
 def cluster_images(ctx: Context) -> dict:
     """Resolve the image addresses used by the cluster, including in a closed VPC."""
     from . import deploy, values
@@ -214,22 +253,29 @@ def _marketplace_pin(ctx: Context, image: str) -> str | None:
     return expected
 
 
-def missing(ctx: Context, images: list[str], preloaded: tuple[str, ...] = ()) -> list[str]:
-    """Images missing from their source, or from the destination for declared local builds."""
+def missing(ctx: Context, images: list[str], preloaded: tuple[str, ...] = (), *,
+            copying: list[str] | None = None) -> list[str]:
+    """Verify source images and local builds, checking customer tags only for actual copies."""
     source = source_host(ctx)
-    target = target_host(ctx) if preloaded else source
+    copies = set(copying or ())
+    target = target_host(ctx) if copies or any(_preloaded(image, preloaded) for image in images) else source
     config_dir = _docker_config(ctx, sorted({source, target}))
 
     try:
         crane = crane_path(ctx)
+        env = {"DOCKER_CONFIG": str(config_dir)}
         absent = []
-        for image in images:
+        for image in sorted(set(images) | copies):
             local = _preloaded(image, preloaded)
-            location = f"{target}/{image.removeprefix(source + '/')}" if local else image
-            result = ctx.cloud.runner.run([crane, "digest", location], check=False, env={"DOCKER_CONFIG": str(config_dir)})
+            destination = f"{target}/{image.removeprefix(source + '/')}"
+            location = destination if local else image
+            result = ctx.cloud.runner.run([crane, "digest", location], check=False, env=env)
             expected = None if local else _marketplace_pin(ctx, image)
-            if result.returncode or (expected and not ctx.cloud.runner.dry_run and result.stdout.strip() != expected):
+            digest = result.stdout.strip()
+            if result.returncode or (not ctx.cloud.runner.dry_run and (not digest or (expected and digest != expected))):
                 absent.append(location)
+            elif image in copies and location != destination:
+                _already_present(ctx, crane, env, destination, digest)
         return absent
     finally:
         shutil.rmtree(config_dir, ignore_errors=True)
@@ -334,6 +380,15 @@ def _destination_digest(ctx: Context, crane: str, env: dict, destination: str) -
     raise InstallerError(f"Cannot verify the existing tag {destination}.", "Check ECR read access and connectivity.")
 
 
+def _already_present(ctx: Context, crane: str, env: dict, destination: str, expected: str) -> bool:
+    """An unreadable or conflicting tag must stop both preflight and the final check before copying."""
+    present = _destination_digest(ctx, crane, env, destination)
+    if present and present != expected:
+        raise InstallerError(f"Refusing to overwrite {destination} with a different digest.",
+                             f"Expected {expected}, found {present}. Check the repository and release tag.")
+    return bool(present)
+
+
 def crane_path(ctx: Context) -> str:
     path = tools.which("crane")
     if path:
@@ -373,12 +428,9 @@ def copy_images(ctx: Context, images: list[str], say: Callable[[str], None],
         read = runner.run([crane, "digest", image], check=False, env=env)
         wanted = read.stdout.strip() if not read.returncode else ""
         reference = _copy_reference(image, expected, wanted) if expected and not runner.dry_run else image
-        present = _destination_digest(ctx, crane, env, destination)
-        if wanted and wanted == present:
+        if _already_present(ctx, crane, env, destination, wanted):
             board.event(image, "present", f"  [{index}/{total}] {path}:{tag} already in your registry")
             return False
-        if expected and present and not runner.dry_run:
-            raise InstallerError(f"Refusing to overwrite {destination} with a different digest.")
         board.event(f"{path}:{tag}", "copying", f"  [{index}/{total}] copying {path}:{tag}")
         _ensure_repository(ctx, path)
         try:
@@ -463,12 +515,14 @@ def copy_pairs(ctx: Context, pairs: list[tuple[str, str]], say: Callable[[str], 
         for source, destination in pairs:
             path, _, _ = destination.rpartition(":")
             wanted = (expected_digests or {}).get(source) or runner.run([crane, "digest", source], check=False, env=env).stdout.strip()
-            present = _destination_digest(ctx, crane, env, f"{target}/{destination}")
-            if wanted and wanted == present:
+            if source in verified:
+                present = _already_present(ctx, crane, env, f"{target}/{destination}", wanted)
+            else:
+                current = _destination_digest(ctx, crane, env, f"{target}/{destination}")
+                present = bool(wanted and current == wanted)
+            if present:
                 skipped += 1
                 continue
-            if present and source in verified:
-                raise InstallerError(f"Refusing to overwrite {target}/{destination} with a different digest.")
             say(f"    copying {source}")
             _ensure_repository(ctx, path)
             try:

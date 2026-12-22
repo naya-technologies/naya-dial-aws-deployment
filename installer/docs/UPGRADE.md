@@ -5,6 +5,10 @@ You choose the release; the installer takes the chart, image, add-on, Kubernetes
 
 ## For customers
 
+After a private-cluster handoff, declining the platform upgrade closes the saved attempt.
+Any infrastructure changes already made with `--with-infra` remain in place. A connectivity
+or permission failure keeps progress for retry with the same settings.
+
 Keep your existing `dial.yaml`. If it omits `kubernetes.public_endpoint`, an infrastructure upgrade
 keeps the previous EKS API access setting. Before changing it to `false`, verify that the operator
 can reach the private API from the VPC or a connected network.
@@ -20,7 +24,8 @@ can reach the private API from the VPC or a connected network.
 
 ### Release 2026.12.1
 
-Use installer 2.2.0 with the matching image list. An upgrade from infrastructure revision 5 or earlier
+Use installer 2.2.1 with the matching image list. Finish any interrupted 2.2.0 command using the
+original 2.2.0 package, configuration and arguments first. An upgrade from infrastructure revision 5 or earlier
 requires `--with-infra`. Check both selected subnets, endpoint ownership and the Cognito sign-in path before
 starting the upgrade. A previous installer-owned Cognito interface endpoint is retained with private DNS
 disabled. Review the effect on other users of that VPC first. Existing endpoint ingress rules managed by the

@@ -2,7 +2,7 @@
 
 from helpers import Base, example, make_ctx, ok_json, resolved
 from test_modules import template
-from dial_install import cilium, infra
+from dial_install import endpoints, infra
 from dial_install.errors import InstallerError
 from dial_install.runner import Result
 
@@ -11,8 +11,10 @@ DESCRIBE = ("aws", "cloudformation", "describe-stacks", "--stack-name")
 MISSING = Result(254, "", "ValidationError: Stack does not exist")
 
 
-def stack(status="CREATE_COMPLETE", cluster="sg-cluster", **parameters):
+def stack(status="CREATE_COMPLETE", cluster="sg-cluster", slot="compute", **parameters):
     return ok_json({"Stacks": [{
+        "StackName": f"corp-{slot}", "StackId": f"arn:aws:cloudformation:il-central-1:123456789012:stack/corp-{slot}/1234",
+        "Tags": [{"Key": "dial-install:installation", "Value": "corp"}, {"Key": infra.REVISION_TAG, "Value": "6"}],
         "StackStatus": status,
         "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in parameters.items()],
         "Outputs": [{"OutputKey": "ClusterSecurityGroupId", "OutputValue": cluster}],
@@ -66,13 +68,13 @@ class EndpointIngressTests(Base):
                 ctx, compute, _ = installation(stack(Phase="bootstrap"), cni=cni)
                 phases = compute.deploy_phases(ctx)
                 self.assertEqual([p["parameters"]["Phase"] for p in phases], ["bootstrap", "final"])
-                self.assertEqual(phases[0].get("after"), cilium.install if cni == "cilium" else None)
+                self.assertNotIn("after", phases[0])  # Cilium runs in its own resumable step before final.
                 self.assertTrue(all(p["parameters"]["VPCESecurityGroupId"] == "sg-vpce" for p in phases))
-                ctx, compute, _ = installation(stack(Phase="final"), stack(VPCESecurityGroupId=""), cni=cni)
+                ctx, compute, _ = installation(stack(Phase="final"), stack(slot="links", VPCESecurityGroupId=""), cni=cni)
                 self.assertEqual(compute.deploy_phases(ctx), [phases[-1]])
 
     def test_legacy_links_keeps_rule_and_alb_without_duplication(self):
-        old = stack(VPCESecurityGroupId="sg-vpce", ClusterSecurityGroupId="sg-cluster")
+        old = stack(slot="links", VPCESecurityGroupId="sg-vpce", ClusterSecurityGroupId="sg-cluster")
         for existing in (stack(), stack(Phase="final")):
             ctx, compute, links = installation(existing, old)
             self.assertEqual(compute.deploy_phases(ctx), [{"parameters": {"Phase": "final"}}])
@@ -90,13 +92,20 @@ class EndpointIngressTests(Base):
         self.assertNotIn("VPCESecurityGroupId", compute.parameters(ctx))
         self.assertEqual(ctx.cloud.runner.calls, [])
 
+    def test_gateway_only_deployment_needs_no_managed_interface_ingress(self):
+        ctx, compute, _ = installation()
+        reused = {s: f"vpce-{s}" for s in endpoints.INTERFACES}
+        ctx.cache["endpoint_plan"] = endpoints.EndpointPlan({}, reused, {s: {"rtb-1": None} for s in endpoints.GATEWAYS})
+        self.assertEqual(compute.deploy_phases(ctx), [{"parameters": {"Phase": "final"}}])
+        self.assertFalse(ctx.cloud.runner.calls)
+
     def test_ambiguous_ownership_or_unreadable_stack_stops_deploy(self):
         denied = Result(254, "", "AccessDenied")
         for current, links in ((denied, MISSING), (MISSING, denied), (ok_json({"Stacks": []}), MISSING),
                                (Result(0, ""), MISSING), (stack(Phase="invalid"), MISSING),
                                (Result(254, "", "Profile does not exist"), MISSING),
-                               (stack(), stack(VPCESecurityGroupId="sg-vpce", ClusterSecurityGroupId="sg-other")),
-                               (stack(), stack(VPCESecurityGroupId="sg-other", ClusterSecurityGroupId="sg-cluster"))):
+                               (stack(), stack(slot="links", VPCESecurityGroupId="sg-vpce", ClusterSecurityGroupId="sg-other")),
+                               (stack(), stack(slot="links", VPCESecurityGroupId="sg-other", ClusterSecurityGroupId="sg-cluster"))):
             ctx, compute, _ = installation(current, links)
             with self.assertRaises(InstallerError):
                 compute.deploy_phases(ctx)

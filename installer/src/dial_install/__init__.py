@@ -11,4 +11,4 @@ if _VENDOR.is_dir() and str(_VENDOR) not in sys.path:
 # Root of the installer package (the directory that holds installer.yaml, releases, modules/, assets/ ...).
 ROOT = Path(__file__).resolve().parents[2]
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"

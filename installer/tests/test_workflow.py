@@ -1,7 +1,6 @@
 """End-to-end command tests with a scripted fake AWS / Kubernetes / Helm."""
 
 import json
-import sys
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -10,7 +9,7 @@ from unittest import mock
 import yaml
 
 from helpers import (Base, CHART_VALUES_TEXT, FAKE_OUTPUTS, PLATFORM_CHART, RELEASE, ROOT, SECRET_ARN,
-                     created_vpc_responses, make_ctx, ok_json, resolved)
+                     created_vpc_responses, empty_s3, example, make_ctx, ok_json, owned_stack, resolved)
 from dial_install import checks, deploy, licenses, secrets, tools, workflow
 from dial_install.runner import FakeRunner, Result
 
@@ -29,8 +28,10 @@ def stack_outputs(argv):
     raw = FAKE_OUTPUTS.get(slot)
     tags = [{"Key": "dial-install:infra-revision", "Value": str(INFRA_REVISION["value"])},
             {"Key": "dial-install:installation", "Value": "acme"}]
+    if slot in ("sleep-wake", "sleep-wake-artifacts"):
+        tags[0] = {"Key": "dial-install:component", "Value": "sleep-wake"}
     outputs = [{"OutputKey": k, "OutputValue": v} for k, v in (raw or {}).items()]
-    return Result(0, json.dumps({"Stacks": [{"StackStatus": "CREATE_COMPLETE", "Outputs": outputs, "Tags": tags}]}))
+    return ok_json({"Stacks": [owned_stack(slot, Outputs=outputs, Tags=tags)]})
 
 
 NODE_GROUPS = ("acme-cluster-core", "acme-cluster-dynamic", "acme-cluster-system")
@@ -44,8 +45,18 @@ def describe_nodegroup(argv):
 
 
 def aws_fakes(secret_doc=None, deployed=True):
+    def role(argv):
+        name = argv[argv.index("--role-name") + 1]
+        if name == "AWSServiceRoleForAWSLicenseManagerRole":
+            return ok_json({"Role": {"Arn": f"arn:aws:iam::123456789012:role/aws-service-role/license-manager.amazonaws.com/{name}"}})
+        return Result(254, "", "NoSuchEntity")
+
     answers = {
         **created_vpc_responses(),
+        ("aws", "s3", "cp"): empty_s3,
+        ("aws", "s3api", "head-bucket"): Result(254, "", "An error occurred (404) when calling the HeadBucket operation"),
+        ("aws", "iam", "get-role"): role,
+        ("aws", "eks", "describe-cluster"): Result(254, "", "ResourceNotFoundException"),
         ("aws", "license-manager", "list-received-licenses"): ok_json({"Licenses": [ACTIVE_LICENSE]}),
         ("aws", "license-manager", "get-license-usage"): ok_json({"LicenseUsage": {"EntitlementUsages": [
             {"Name": "small", "ConsumedValue": "0", "MaxCount": "100", "Unit": "Count"}]}}),
@@ -64,7 +75,17 @@ def aws_fakes(secret_doc=None, deployed=True):
         ("aws", "route53", "create-hosted-zone"): ok_json({"HostedZone": {"Id": "/hostedzone/Z1"}}),
     }
     answers[("aws", "cloudformation", "describe-stacks")] = stack_outputs if deployed else NO_STACK
+    if deployed:
+        from test_network import deployed_endpoint_responses
+        answers.update(deployed_endpoint_responses())
+        answers[("aws", "eks", "describe-cluster")] = deployed_cluster()
     return answers
+
+
+def deployed_cluster(public=False):
+    compute = FAKE_OUTPUTS["compute"]
+    return ok_json({"cluster": {"name": compute["ClusterName"], "arn": compute["ClusterArn"],
+                                "endpoint": compute["ClusterEndpoint"], "resourcesVpcConfig": {"endpointPublicAccess": public}}})
 
 
 def real_helm_template(argv):
@@ -118,7 +139,16 @@ def registry_fakes():
 
 
 def cluster_fakes(chart="naya-helm-deployment-2026.10.1"):
+    def cilium_deployment(name, key):
+        ref = ARTIFACTS["images"][f"cilium/{key}"]["image"]
+        image = "123456789012.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam/" + ref
+        return ok_json({"spec": {"template": {"spec": {"containers": [{"name": name, "image": image}]}}}})
+
     return {
+        ("kubectl", "--context", "dial-acme", "-n", "kube-system", "get", "daemonset/cilium"):
+            cilium_deployment("cilium-agent", "agent"),
+        ("kubectl", "--context", "dial-acme", "-n", "kube-system", "get", "deployment/cilium-operator"):
+            cilium_deployment("cilium-operator", "operator"),
         ("kubectl", "--context", "dial-acme", "auth", "can-i"): Result(1, "no\n"),
         ("kubectl", "--context", "dial-acme", "-n", "istio-system", "get", "svc"): ok_json(
             {"status": {"loadBalancer": {"ingress": [{"hostname": "istio.elb.amazonaws.com"}]}}}),
@@ -276,6 +306,18 @@ class CheckTests(Base):
 
 
 class PlanTests(Base):
+    def test_private_only_network_plan_has_no_phantom_public_subnets_or_nat(self):
+        settings = {**example(), "network": {"public_subnets": False}}
+        runner = FakeRunner({**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()})
+        say = Capture()
+        with patched_tools(), mock.patch.object(workflow.config, "load", return_value=settings):
+            self.assertEqual(workflow.cmd_plan(options(), runner, say), 0, say.text)
+        self.assertIn("Two private subnets only", say.text)
+        self.assertNotIn("two public and two private", say.text)
+        self.assertIn("min/desired/max", say.text)
+        self.assertIn("private only", say.text)
+        self.assertFalse(runner.writes)
+
     def test_plan_lists_every_stack_and_changes_nothing(self):
         runner = FakeRunner({**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()})
         say = Capture()
@@ -292,7 +334,7 @@ class PlanTests(Base):
 def run_full_apply(config_path=None, capture_platform=None):
     """A non-dry-run `apply` against the scripted fake: stacks appear once `cloudformation deploy` ran."""
     MIRRORED.clear()
-    runner = FakeRunner({**aws_fakes(), **cluster_fakes(), **registry_fakes()})
+    runner = FakeRunner({**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()})
     deployed = set()
 
     def describe(argv):
@@ -303,6 +345,11 @@ def run_full_apply(config_path=None, capture_platform=None):
     def run(argv, **kw):
         if argv[:3] == ["aws", "cloudformation", "deploy"]:
             deployed.add(argv[argv.index("--stack-name") + 1])
+            if "acme-endpoints" in argv:
+                from test_network import deployed_endpoint_responses
+                runner.responses.update(deployed_endpoint_responses())
+            if "acme-compute" in argv:
+                runner.responses[("aws", "eks", "describe-cluster")] = deployed_cluster()
         if capture_platform is not None and argv[:4] == ["helm", "upgrade", "--install", "dial"]:
             capture_platform(yaml.safe_load(Path(argv[argv.index("--values") + 1]).read_text()))
         return original(argv, **kw)
@@ -370,6 +417,9 @@ class ApplyTests(Base):
         platform = next(i for i, argv in enumerate(runner.writes) if argv[:2] == ["helm", "upgrade"] and "dial" in argv[3:4])
         self.assertLess(administrator, platform)
         self.assertIn("DIAL is installed: acme", say.text)
+        self.assertIn("Admin -> Adapters", say.text)
+        self.assertIn("AWS Private Bedrock", say.text)
+        self.assertFalse(any("dial-adapter-names" in " ".join(a) for a in runner.calls))
         self.assertIn("chat.dial.acme.example", say.text)
         self.assertIn("alb-1.elb.amazonaws.com", say.text)
         self.assertFalse(any("lic-ins" in " ".join(argv) or "dial-license-init" in argv for argv in runner.writes))
@@ -453,6 +503,8 @@ class UpgradeTests(Base):
         self.assertIn("naya-helm-deployment-2026.8.1-old", say.text)
         self.assertIn(RELEASE["chart"]["version"], say.text)
         self.assertIn("helm rollback dial 3 --namespace dial --kube-context dial-acme", say.text)
+        self.assertNotIn("AWS Private Bedrock", say.text)
+        self.assertFalse(any("dial-adapter-names" in " ".join(a) for a in runner.calls))
         self.assertTrue(any(a[:2] == ["helm", "upgrade"] for a in runner.writes))
         infrastructure = [a for a in runner.writes if "cloudformation" in a and "dial-install:component=sleep-wake" not in a]
         self.assertFalse(infrastructure, "upgrade must not touch infrastructure by default (only the sleep / wake control is refreshed)")
@@ -472,8 +524,9 @@ class UpgradeTests(Base):
         self.assertEqual(runner.writes, [])
 
     def test_resumed_upgrade_restores_identity_and_installed_admission_mode(self):
-        state = {"command": "upgrade", "argv": sys.argv[1:], "done": ["prepare"],
-                 "facts": {"confirmed": True}, "outputs": FAKE_OUTPUTS, "account": "123456789012"}
+        ctx, _ = workflow.build_context(options(), FakeRunner(aws_fakes()))
+        state = workflow.handoff.Progress(ctx, "upgrade").state
+        state.update(done=["prepare"], facts={"confirmed": True}, outputs=FAKE_OUTPUTS)
         documents = []
 
         def platform(argv):
@@ -734,52 +787,6 @@ class LicenseReportTests(Base):
         self.assertIn("units consumed in this account: none", checks.license_findings(ctx)[0].message)
 
 
-class AdapterNamesTests(Base):
-    """DIAL Admin names its adapters with a UUID; the installer gives them the display name from installer.yaml."""
-
-    def run_step(self, wait_fails=False):
-        from helpers import make_ctx
-        ctx = make_ctx(responses={("helm", "show", "values"): Result(0, CHART_VALUES_TEXT)})
-        if wait_fails:
-            ctx.cloud.runner.responses[("kubectl", "--context", ctx.cloud.kube_context, "-n", "dial", "wait")] = Result(1, "", "timed out")
-        messages = []
-        from dial_install import adapters
-        adapters.name_adapters(ctx, messages.append, deploy.chart_defaults(ctx))
-        return ctx.cloud.runner, messages
-
-    def test_the_bedrock_adapter_gets_its_display_name(self):
-        runner, _ = self.run_step()
-        run = next(w for w in runner.writes if "run" in w and "dial-adapter-names" in w)
-        overrides = json.loads(run[run.index("--overrides") + 1])
-        env = {e["name"]: e["value"] for e in overrides["spec"]["containers"][0]["env"]}
-        self.assertEqual(json.loads(env["WANT"]),
-                         {"http://dial-bedrock.dial.svc.cluster.local/openai/deployments/": "AWS Private Bedrock"})
-        self.assertEqual(env["ADMIN_URL"], "http://dial-admin-backend.dial.svc.cluster.local")
-        self.assertNotIn("--rm", run)                                   # never attach to a pod that exits at once
-        self.assertTrue(any("wait" in w and "pod/dial-adapter-names" in w for w in runner.writes))
-
-    def test_no_secret_is_passed_on_the_command_line(self):
-        runner, _ = self.run_step()
-        run = " ".join(next(w for w in runner.writes if "run" in w and "dial-adapter-names" in w))
-        self.assertIn("/mnt/core/aidial.config.json", run)              # the key is read from Core's own Secret
-        self.assertNotIn("Api-Key:", run.replace('"Api-Key": key', ""))
-
-    def test_the_script_follows_the_admin_api_contract(self):
-        from dial_install import adapters
-        self.assertIn("If-Match", adapters._SCRIPT)             # PUT needs the current ETag
-        self.assertIn("If-None-Match", adapters._SCRIPT)        # GET of one adapter needs this header
-        self.assertIn("/api/v1/adapters", adapters._SCRIPT)
-
-    def test_a_failure_is_only_a_warning(self):
-        _, messages = self.run_step(wait_fails=True)
-        self.assertTrue(any("warning" in m and "adapter" in m for m in messages), messages)
-
-    def test_it_runs_after_the_workloads_are_ready(self):
-        text = Path(workflow.__file__).read_text(encoding="utf-8")
-        body = text[text.index("def _cluster_report"):]
-        self.assertLess(body.index("wait_until_ready"), body.index("name_adapters"))
-
-
 class MirrorCommandTests(Base):
     """`mirror` copies only the images, so it can run in CloudShell while the infrastructure is being built."""
 
@@ -867,7 +874,7 @@ class UninstallTests(Base):
         self.assertIn("Nothing was changed", say.text)
 
     def test_load_balancers_go_before_the_application(self):
-        _, _, runner = self.run_uninstall(assume_yes=True)
+        _, _, runner = self.run_uninstall(extra={("aws", "eks", "describe-cluster"): deployed_cluster()}, assume_yes=True)
         writes = self.writes(runner)
         ingress = next(i for i, w in enumerate(writes) if "delete ingress" in w)
         helm = next(i for i, w in enumerate(writes) if "uninstall dial" in w)

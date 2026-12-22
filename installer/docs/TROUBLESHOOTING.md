@@ -12,7 +12,10 @@ Always start with `./dial-install check`. It reports most problems in plain lang
 | `certificate ... does not cover` | The ACM certificate lacks one of the host names. Request a new one that includes it. |
 | `certificate status is PENDING_VALIDATION` | Finish the DNS or email validation in ACM. |
 | `cannot pull chart` | The account has no active Marketplace subscription, or lacks `ecr:GetAuthorizationToken`. |
-| `stack ... is in state ROLLBACK_COMPLETE` | A previous creation failed. Read the failed events in CloudFormation, delete the stack, run `apply` again. |
+| `stack ... is in state ROLLBACK_COMPLETE` | Review the failed events, confirm ownership and check retained resources with the stack owner before recovery. The installer does not delete failed stacks. |
+| Cannot confirm ownership or read a stack | Verify the account, region, stack name, installation and infrastructure revision tags, and CloudFormation permissions. Resolve the conflict with the stack owner before retrying. |
+| Cannot read saved progress or settings do not match | Restore S3 read access or the last valid record. Use the original configuration and release. Keep the existing progress file until the cause is understood. |
+| Stacks exist, no saved progress and cluster API unreachable | Check Helm from a connected shell. Follow [the recovery steps](INSTALL.md#running-apply-again) if image copy or cluster access setup was interrupted. |
 | `stack ... failed` during apply | The message includes a command that lists the failed events. Fix the cause, run `apply` again. |
 | `cannot get a login for the Marketplace registry` | No active Marketplace subscription in this account, or no `ecr:GetAuthorizationToken`. |
 | `aws: [ERROR]: Error when retrieving credentials from container-role ... 500` (CloudShell) | CloudShell itself has no credentials (a console session problem, not your permissions). Restart CloudShell from Actions, open it in a new tab, or sign out and in. If it stays broken, run the installer from another machine with `--profile`. |
@@ -26,6 +29,10 @@ Always start with `./dial-install check`. It reports most problems in plain lang
 | `License check failed` | Confirm the Marketplace subscription is active for this account, then run `upgrade` again. |
 | `kubectl: You must be logged in to the server` | You are not the cluster creator. Ask an administrator to run `./dial-install grant-access <your arn>` (see [UPGRADE.md](UPGRADE.md)). |
 | `kubectl` times out | The cluster API is private (`kubernetes.public_endpoint: false`). Run from inside the VPC or a connected network. |
+| Cilium was staged but the worker groups are missing | Run the command from the printed handoff inside the VPC. Once the agent and operator manifests are verified, return to the ordinary shell to create the workers. |
+| Cannot read Cognito client settings | Check the regional Cognito API from the shell running the platform step. Verify DNS, outbound HTTPS and permission to call `cognito-idp:DescribeUserPoolClient`. |
+| A principal was granted only part of its EKS access | Review which grants succeeded. Correct the missing IAM permissions, then resume with the same configuration and identity. |
+| A destination tag conflicts with the release | Verify the target account and the expected digest. Resolve the collision with the repository owner. Do not overwrite the tag as a recovery step. |
 | `Could not find the latest version of <add-on>` / `Could not copy ... naya-dial-ai-...` | This machine cannot reach Naya's registry (or, for a private one, your AWS account may not read it: ask Naya), or the version does not exist. Name an existing version with `--version <tag>`. See [ADDONS.md](ADDONS.md). |
 | `<add-on> did not become ready` | `kubectl --context dial-<name> -n dial describe pod -l app.kubernetes.io/instance=dial-addon-<id>`. `ImagePullBackOff`: the image is not in your ECR; run the command again. A pod that stays `Pending` for an add-on with its own node group: the node group is not ready or your account has no EC2 quota for the instance type (`--instance-type`). |
 | `CloudFormation stack <name>-addon-<id> failed` | The node group could not be created (quota, instance type). Read the failed events with the command in the message; if the stack is `ROLLBACK_COMPLETE`, delete it, then run the command again. |

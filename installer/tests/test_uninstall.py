@@ -51,6 +51,8 @@ class UninstallOwnershipTests(Base):
 
         responses = {
             ("aws", "cloudformation", "describe-stacks", "--stack-name", "acme-network"): ok_json({"Stacks": [stack]}),
+            ("aws", "cloudformation", "describe-stacks", "--stack-name", "acme-endpoints"):
+                Result(254, "", "ValidationError: Stack does not exist"),
             ("aws", "eks", "describe-cluster"): Result(1, "", "ResourceNotFoundException"),
             ("aws", "route53", "list-hosted-zones-by-name"): ok_json({"HostedZones": [self.zone]}),
             ("aws", "route53", "get-hosted-zone"): ok_json({"HostedZone": self.zone, "VPCs": self.vpcs}),
@@ -63,6 +65,16 @@ class UninstallOwnershipTests(Base):
         ctx = make_ctx(cfg=resolved(network=network), responses=responses, with_outputs=False)
         self.runner = ctx.cloud.runner
         return Uninstaller(ctx, self.messages.append)
+
+    def test_disabled_managed_endpoints_stop_uninstall_before_any_cleanup(self):
+        owned = {"StackStatus": "CREATE_COMPLETE", "Tags": tags({"dial-install:infra-revision": "6",
+                                                                "dial-install:installation": "acme"})}
+        worker = self.worker(extra={("aws", "cloudformation", "describe-stacks", "--stack-name", "acme-endpoints"):
+                                    ok_json({"Stacks": [owned]})})
+        with self.assertRaisesRegex(InstallerError, "acme-endpoints") as error:
+            worker.run()
+        self.assertIn("create_vpc_endpoints: true", error.exception.hint)
+        self.assertFalse(self.runner.writes)
 
     def test_zone_is_removed_before_its_istio_balancer_for_each_network_provider(self):
         for provider in ("existing-vpc", "shared-vpc", "create"):
@@ -195,8 +207,14 @@ class UninstallOwnershipTests(Base):
             self.worker().run()
         self.assertEqual(self.runner.writes, [])
 
+    def test_forbidden_eks_inventory_cannot_skip_workload_checks_and_continue_removing_stacks(self):
+        worker = self.worker(extra={("aws", "eks", "describe-cluster"): Result(254, "", "AccessDenied")})
+        with self.assertRaisesRegex(InstallerError, "DescribeCluster"):
+            worker.cluster_workloads()
+        self.assertFalse(self.runner.writes)
+
     def test_refused_kubeconfig_update_cannot_delete_workloads_in_an_old_context(self):
-        worker = self.worker(extra={("aws", "eks", "describe-cluster"): ok_json({}),
+        worker = self.worker(extra={("aws", "eks", "describe-cluster"): ok_json({"cluster": {"name": "acme-cluster"}}),
                                     ("aws", "eks", "update-kubeconfig"): Result(1, "", "AccessDenied")})
         with self.assertRaisesRegex(InstallerError, "AccessDenied"):
             worker.cluster_workloads()
@@ -204,7 +222,8 @@ class UninstallOwnershipTests(Base):
         self.assertFalse(self.runner.called("helm"))
 
     def test_ownership_read_errors_are_not_treated_as_absence(self):
-        for command in (("cloudformation", "describe-stacks", "--stack-name", "acme-network"),
+        for command in (("cloudformation", "describe-stacks", "--stack-name", "acme-endpoints"),
+                        ("cloudformation", "describe-stacks", "--stack-name", "acme-network"),
                         ("route53", "get-hosted-zone"), ("route53", "list-resource-record-sets"), ("elbv2", "describe-tags")):
             with self.subTest(command=command), self.assertRaisesRegex(InstallerError, "AccessDenied"):
                 self.worker(extra={("aws", *command): Result(1, "", "AccessDenied")}).run()

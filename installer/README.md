@@ -39,7 +39,7 @@ Every command that reads `dial.yaml` accepts the same options:
 | `check` | Verifies tools, credentials, secret, certificate, chart, quotas, images. | No | common |
 | `plan` | Lists the stacks and platform changes `apply` will make. | No | common |
 | `mirror` | Copies the selected images to your ECR. Matching digests are skipped. | ECR only | common, `--allow-missing-images N` for older releases without digest pins |
-| `apply` | Creates or updates the infrastructure, copies images, installs DIAL. Safe to repeat; it resumes. | Yes | `-y/--yes` skip the question, `--dry-run` print the commands, `--continue` carry on an interrupted installation (no questions), `--allow-missing-images N` continue when up to N images cannot be copied (those components stay down) |
+| `apply` | Creates infrastructure, copies images and installs DIAL. [Resume after interruption](docs/INSTALL.md#running-apply-again). | Yes | `-y/--yes` skip confirmation, `--dry-run` print commands, `--continue` allow repeating preparation if the private API is unreachable and progress is missing, `--allow-missing-images N` allow up to N missing images (affected components stay down) |
 | `status` | Shows the stacks, the installed chart version and the DNS records to create. With `features.desktop_app` it also checks and recreates the DIAL X Desktop connection file. | No | common |
 | `upgrade` | Moves an installed DIAL to the release in this package. | Yes | `-y/--yes`, `--dry-run`, `--with-infra` also update the CloudFormation stacks |
 | `grant-access <arn>` | Gives an IAM user or role cluster-admin through an EKS access entry. | EKS only | common |
@@ -77,7 +77,7 @@ No `pip install`, no repository clone: unpack the package and run it. The `-offl
 | Layer | Created by | Notes |
 |---|---|---|
 | Network | `network/create` or `network/existing-vpc` | New VPC, or your own (including RAM-shared) |
-| VPC endpoints | `endpoints/create` or `endpoints/none` | For subnets without internet access |
+| VPC endpoints | `endpoints/create` or `endpoints/none` | Reuse compatible customer endpoints and create missing ones, or leave connectivity to the VPC owner |
 | Storage, cache, database | `storage`, `cache`, `database` | S3 + ECR, ElastiCache Serverless, Aurora PostgreSQL Serverless v2 |
 | Cluster | `compute/eks` | EKS, core, dynamic and system node groups, IAM roles for service accounts |
 | Sign-in | `identity/cognito` | Cognito users, or SAML federated through Cognito |
@@ -101,7 +101,11 @@ Every layer is a small module. See [docs/DEVELOPING.md](docs/DEVELOPING.md).
 - `apply` and `upgrade` never delete anything. Only `uninstall` deletes, only what this installation created
   (stacks carrying the installer's tag, repositories tagged with the installation name), and only after you type the name.
 
-## Release 2026.12.1 (installer 2.2.0)
+## Release 2026.12.1 (installer 2.2.1)
+
+Installer 2.2.1 can complete a partial set of endpoints in an existing VPC. It also checks the saved
+configuration and stack identities when resuming. Finish an interrupted 2.2.0 installation with its
+original package and arguments before switching packages. See [recovery](docs/INSTALL.md#running-apply-again).
 
 The installer checks for an active DIAL X license and readable usage in the installation Region before creating
 infrastructure. For a private network, verify both subnet routes and the Cognito sign-in path described in the

@@ -66,7 +66,7 @@ def _parser() -> argparse.ArgumentParser:
     apply.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     apply.add_argument("--dry-run", action="store_true", help="print the commands instead of running them")
     apply.add_argument("--continue", dest="continue_run", action="store_true",
-                       help="carry on an installation that was interrupted (for example when CloudShell logged you out); no questions")
+                       help="resume an interrupted installation. Without matching saved progress, preparation requires confirmation")
     apply.add_argument("--allow-missing-images", type=int, default=0, metavar="N",
                        help="allow up to N failed copies for older releases without digest pins")
 
@@ -199,17 +199,26 @@ def main(argv: list[str] | None = None) -> int:
         return 130
 
 
-def _release_problem(region: str, release: str, profile: str | None) -> str | None:
-    """Is this release in the AWS Marketplace listing, and can this account pull it? None when it can."""
+def _init(profile: str | None) -> None:
     from . import deploy, releases
     from .cloud import Cloud
-    cloud = Cloud(Runner(), region, profile, kube_context="")
-    repository = releases.chart_repository(releases.load_defaults(), None)[1]
-    try:
-        releases.fetch_from_chart(cloud, repository, release, lambda: deploy.registry_login(cloud, repository))
-    except InstallerError as error:
-        return error.message.splitlines()[0] + ("\n" + error.hint if error.hint else "")
-    return None
+    manifest = None
+
+    def check_release(region: str, release: str) -> str | None:
+        """Keep the requested chart's manifest for validation when it is newer than this package."""
+        nonlocal manifest
+        cloud = Cloud(Runner(), region, profile, kube_context="")
+        repository = releases.chart_repository(releases.load_defaults(), None)[1]
+        try:
+            manifest = releases.fetch_from_chart(cloud, repository, release, lambda: deploy.registry_login(cloud, repository))
+        except InstallerError as error:
+            return error.message.splitlines()[0] + ("\n" + error.hint if error.hint else "")
+        return None
+
+    answers = wizard.Wizard(check_release=check_release,
+                            inspect_vpc=lambda region, vpc: wizard.inspect_vpc_in_aws(region, vpc, profile)).run()
+    wizard.write_outputs(answers, Path.cwd(), print, lambda name, region, values: wizard.create_secret_in_aws(
+        name, region, values, profile), manifest=manifest)
 
 
 def _restore_config_if_missing(args: argparse.Namespace) -> None:
@@ -226,10 +235,7 @@ def _restore_config_if_missing(args: argparse.Namespace) -> None:
 
 def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "init":
-        answers = wizard.Wizard(check_release=lambda region, release: _release_problem(region, release, getattr(args, "profile", None)),
-                                inspect_vpc=lambda region, vpc: wizard.inspect_vpc_in_aws(region, vpc, getattr(args, "profile", None))).run()
-        wizard.write_outputs(answers, Path.cwd(), print, lambda name, region, values: wizard.create_secret_in_aws(
-            name, region, values, getattr(args, "profile", None)))
+        _init(getattr(args, "profile", None))
         return 0
     if args.command == "releases":
         return workflow.cmd_releases(None, None, print)

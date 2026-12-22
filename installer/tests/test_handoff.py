@@ -11,6 +11,7 @@ from unittest import mock
 
 from helpers import Base, ROOT, make_ctx, ok_json
 from dial_install import deploy, handoff
+from dial_install.errors import InstallerError
 from dial_install.runner import FakeRunner, Result
 
 BUCKET = "dial-storage-123456789012-us-east-1"
@@ -81,6 +82,26 @@ class ProgressTests(Base):
         progress.run([("slow", handoff.OUTSIDE, lambda: time.sleep(0.1))], said.append)
         self.assertTrue(any("still working on: slow (0 of 1 steps done" in line for line in said))
 
+    def test_addon_upgrade_can_hand_off_before_its_first_cluster_step(self):
+        s3 = S3()
+        argv = ["add-ons", "upgrade", "ai-brain"]
+        outside = handoff.Progress(place(s3, cluster=False), "add-ons ai-brain", argv)
+        steps = [("read", handoff.CLUSTER, lambda: None)]
+        self.assertFalse(outside.run(steps, lambda _m: None))
+        inside = handoff.Progress(place(s3, outside=False), "add-ons ai-brain", argv)
+        self.assertTrue(inside.run(steps, lambda _m: None))
+        self.assertIsNone(s3.get("progress.json"))
+
+    def test_upgrade_requires_the_same_infrastructure_option_but_allows_a_different_shell(self):
+        s3 = S3()
+        progress = handoff.Progress(place(s3), "upgrade", ["upgrade", "--with-infra", "--profile", "outside"], with_infra=True)
+        progress.mark("prepare")
+        progress.save()
+        with self.assertRaisesRegex(InstallerError, "does not match"):
+            handoff.Progress(place(s3), "upgrade", ["upgrade"])
+        resumed = handoff.Progress(place(s3), "upgrade", ["upgrade", "--with-infra"], with_infra=True)
+        self.assertTrue(resumed.done("prepare"))
+
     def test_a_private_cluster_moves_to_the_vpc_and_back_and_each_part_runs_once(self):
         s3, log = S3(), []
         outside = place(s3, cluster=False)
@@ -117,11 +138,12 @@ class ProgressTests(Base):
         handoff.Progress(place(s3), "apply", ["apply"]).run(steps, lambda _m: None)
         self.assertEqual(log, ["one", "two"])
 
-    def test_another_command_starts_from_the_beginning(self):
+    def test_another_command_cannot_overwrite_progress(self):
         s3 = S3({f"s3://{BUCKET}/dial-install/acme/progress.json": json.dumps({"command": "upgrade", "argv": ["upgrade"], "done": ["one"],
                                                                                  "facts": {}, "outputs": {}}).encode()})
-        progress = handoff.Progress(place(s3), "apply", ["apply"])
-        self.assertEqual(progress.state["done"], [])
+        with self.assertRaisesRegex(InstallerError, "Another installer command"):
+            handoff.Progress(place(s3), "apply", ["apply"])
+        self.assertEqual(json.loads(s3.get("progress.json"))["command"], "upgrade")
 
     def test_the_probes_do_not_retry_and_have_short_timeouts(self):
         ctx = place(S3())
@@ -232,12 +254,17 @@ class HandMadeValuesTests(Base):
 class ApplyInTwoPlacesTests(Base):
     """A full `apply` of an installation whose cluster API is private: outside, then inside the VPC, then outside again."""
 
-    def runner(self, s3, outside, cluster, deployed):
+    def runner(self, s3, outside, cluster, deployed, customer=()):
         import test_workflow as w
-        runner = FakeRunner({**w.aws_fakes(), **w.cluster_fakes(), **w.registry_fakes(), **s3.responses(),
+        from test_network import deployed_endpoint_responses
+        runner = FakeRunner({**w.aws_fakes(deployed=False), **w.cluster_fakes(), **w.registry_fakes(), **s3.responses(),
                              ("aws", "cloudformation", "list-stacks"): Result(0 if outside else 255, "{}", "timeout"),
                              ("kubectl", "--context", "dial-acme", "--request-timeout=15s"): Result(0 if cluster else 1, "", "i/o timeout"),
                              ("helm", "pull"): self.pull})
+        if "acme-endpoints" in deployed:
+            runner.responses.update(deployed_endpoint_responses(customer))
+        if "acme-compute" in deployed:
+            runner.responses[("aws", "eks", "describe-cluster")] = w.deployed_cluster()
         runner.responses[("aws", "cloudformation", "describe-stacks")] = (
             lambda argv: w.stack_outputs(argv) if argv[argv.index("--stack-name") + 1] in deployed else w.NO_STACK)
         original = runner.run
@@ -245,6 +272,10 @@ class ApplyInTwoPlacesTests(Base):
         def run(argv, **kw):
             if argv[:3] == ["aws", "cloudformation", "deploy"]:
                 deployed.add(argv[argv.index("--stack-name") + 1])
+                if "acme-endpoints" in argv:
+                    runner.responses.update(deployed_endpoint_responses(customer))
+                if "acme-compute" in argv:
+                    runner.responses[("aws", "eks", "describe-cluster")] = w.deployed_cluster()
             probe = "--cli-connect-timeout" in argv
             if not outside and not probe and argv[0] == "aws" and argv[1] in ("cloudformation", "route53", "lambda", "acm", "license-manager"):
                 raise AssertionError(f"called outside work from inside the VPC: {argv[:3]}")
@@ -339,6 +370,7 @@ class ReleaseFromTheKeptChartTests(Base):
                 archive.addfile(info, io.BytesIO(body))
         s3.objects[f"s3://dial-storage-123456789012-us-east-1/dial-install/acme/chart.tgz"] = buffer.getvalue()
         runner = FakeRunner({**s3.responses(), ("aws", "sts", "get-caller-identity"): ok_json({"Account": "123456789012"}),
+                             ("aws", "eks", "describe-cluster"): Result(254, "", "ResourceNotFoundException"),
                              ("helm", "pull"): Result(1, "", "i/o timeout"), ("aws", "ecr", "get-login-password"): Result(1, "", "timeout")})
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "dial.yaml"

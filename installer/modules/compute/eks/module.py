@@ -1,15 +1,24 @@
 """compute/eks - the Kubernetes cluster."""
 
-from dial_install import cilium, infra
-from dial_install.errors import InstallerError
+from dial_install import config, infra
+from dial_install.errors import InstallerError, SessionExpired
 from dial_install.findings import fail, ok, warn
 
 
 def check(ctx):
     findings = []
-    stack = ctx.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name",
-                               ctx.stack_name("compute"), check=False)
-    cluster = ctx.existing_cluster()
+    try:
+        stack = infra.deployed_stack(ctx, "compute")
+        cluster = ctx.existing_cluster()
+        if not stack and not cluster:
+            roles = ["cluster-role", "node-role", "ebs-csi-driver-role", "cluster-autoscaler-role"]
+            if ctx.cfg["features"]["container_logs"]:
+                roles.append("cloudwatch-logs-role")
+            ctx.require_free_roles([f"{ctx.cluster_name}-{suffix}" for suffix in roles])
+    except SessionExpired:
+        raise
+    except InstallerError as error:
+        return [fail("compute", error.message, error.hint)]
     if cluster and not stack:
         findings.append(fail("compute", f"an EKS cluster named {ctx.cluster_name} already exists outside this installer",
                              "Choose another `name` in dial.yaml."))
@@ -19,11 +28,37 @@ def check(ctx):
     if not ctx.cfg["kubernetes"]["public_endpoint"]:
         hint = "Run kubectl from the VPC or a connected network. Follow the installer instructions to continue there."
         if ctx.cfg["kubernetes"]["cni"] == "cilium":
-            hint = ("Cilium needs the private API before workers start. Run apply from a connected network with "
-                    "access to AWS and the image registries. The later CloudShell handoff is too late for Cilium.")
+            hint = ("Cilium needs the private API before workers start. After the control plane is ready, follow "
+                    "the instructions to install Cilium from the VPC, then resume outside to create workers.")
         findings.append(warn("compute", "the cluster API will be private", hint))
 
-    types = sorted({g["instance_type"] for g in ctx.cfg["sizing"]["node_groups"].values()})
+    kube = ctx.cfg["kubernetes"]
+    groups = ctx.cfg["sizing"]["node_groups"]
+    current_cni = next((p.get("ParameterValue") for p in (stack or {}).get("Parameters", [])
+                        if p["ParameterKey"] == "Cni"), None)
+    if current_cni and current_cni != kube["cni"]:
+        findings.append(fail("compute", f"the existing compute stack uses {current_cni}. Changing its CNI is unsupported.",
+                             f"Keep kubernetes.cni set to {current_cni}."))
+    version = ctx.release["addons"]["cluster_autoscaler"]["kubernetes"]
+    if kube["version"] != version:
+        findings.append(fail("compute", f"Cluster Autoscaler requires Kubernetes {version} for this release. "
+                             f"kubernetes.version is {kube['version']}.",
+                             f"Set kubernetes.version to {version} or choose a matching release."))
+    if kube["cni"] == "cilium":
+        if ctx.cfg["features"]["container_logs"]:
+            findings.append(warn("compute", "features.container_logs enables a Container Insights webhook with Cilium.",
+                                 "Verify that the control plane can reach the webhook or disable container_logs."))
+        if groups["system"]["desired"] < 2:
+            findings.append(warn("compute", "Cilium uses two Knative webhooks that need separate hosts.",
+                                 "Keep two system nodes or verify the webhooks can run on different eligible nodes."))
+        capacity = config.cilium_node_capacity(kube)
+        maximum = sum(g["max"] for g in groups.values())
+        if maximum > capacity:
+            findings.append(warn("compute", f"kubernetes.pod_cidr can serve {capacity} nodes. "
+                                 f"Combined node group limits permit {maximum}.",
+                                 "Allow a larger pod range before installation if you expect to reach those limits."))
+
+    types = sorted({g["instance_type"] for g in groups.values()})
     offered = ctx.cloud.aws_json("ec2", "describe-instance-type-offerings", "--location-type", "region",
                                  "--filters", f"Name=instance-type,Values={','.join(types)}", check=False)
     if offered is None:
@@ -67,6 +102,9 @@ def deploy_phases(ctx):
     """Finish the control plane, endpoint ingress and any Cilium install before starting workers."""
     use_cilium = ctx.cfg["kubernetes"]["cni"] == "cilium"
     managed = ctx.cfg["network"]["create_vpc_endpoints"]
+    plan = ctx.cache.get("endpoint_plan")
+    if plan and not plan.managed_interfaces and "cognito-idp" not in plan.owned:
+        managed = False  # No interface uses the installation's endpoint security group.
     final = {"parameters": {"Phase": "final"}}
     if not (use_cilium or managed):
         return [final]
@@ -93,7 +131,5 @@ def deploy_phases(ctx):
         if phase != "bootstrap":
             raise InstallerError(f"Unknown deployment phase for stack {ctx.stack_name('compute')}.")
     bootstrap = {"parameters": {**final["parameters"], "Phase": "bootstrap"}}
-    if use_cilium:
-        bootstrap["after"] = cilium.install
     return [bootstrap, final]
 

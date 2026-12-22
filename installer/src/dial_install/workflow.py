@@ -8,11 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, adapters, addons, adopt, checks, desktop, handoff, screen, power, users, cilium as cilium_mod, config, deploy, infra, mirror, modules as modules_mod, releases, uninstall as uninstall_mod
+from . import __version__, addons, adopt, checks, config, deploy, desktop, endpoints, handoff, infra, mirror, power, releases, screen, users
+from . import cilium as cilium_mod, modules as modules_mod, uninstall as uninstall_mod
 from .bootstrap import Bootstrap
 from .cloud import Cloud
 from .context import Context
-from .errors import InstallerError
+from .errors import InstallerError, SessionExpired
 from .findings import FAIL, WARN, Finding, blocking, fail, ok, render
 from .modules import Module
 from .runner import Runner
@@ -40,7 +41,7 @@ class Options:
 Say = Callable[[str], None]
 
 
-def build_context(options: Options, runner: Runner) -> tuple[Context, list[Module]]:
+def build_context(options: Options, runner: Runner, *, inspect_cluster: bool = True) -> tuple[Context, list[Module]]:
     raw = config.load(options.config_path)
     cloud = Cloud(runner, raw["aws"]["region"], options.profile, kube_context=f"dial-{raw['name']}")
     source = raw.get("registry", {}).get("source")
@@ -67,10 +68,14 @@ def build_context(options: Options, runner: Runner) -> tuple[Context, list[Modul
     ctx.cache["preserve_public_endpoint"] = "public_endpoint" not in raw.get("kubernetes", {})
     # Old wizard files omitted this setting. Power validation and resumed operations need
     # the current API mode even when the compute module's preflight is not run.
-    if ctx.cache["preserve_public_endpoint"] and not runner.dry_run:
+    if inspect_cluster and ctx.cache["preserve_public_endpoint"] and not runner.dry_run:
         cluster = ctx.existing_cluster()
         if cluster:
-            resolved["kubernetes"]["public_endpoint"] = cluster["resourcesVpcConfig"]["endpointPublicAccess"]
+            vpc = cluster.get("resourcesVpcConfig")
+            public = vpc.get("endpointPublicAccess") if isinstance(vpc, dict) else None
+            if not isinstance(public, bool):
+                raise InstallerError(f"Cannot determine the current API access mode for {ctx.cluster_name}.")
+            resolved["kubernetes"]["public_endpoint"] = public
     problems = config.semantic_errors(resolved)
     if problems:
         raise InstallerError(
@@ -106,6 +111,20 @@ def cmd_releases(options: Options, runner: Runner, say: Say) -> int:
 
 
 # ---- check ------------------------------------------------------------------
+def _artifact_findings(ctx: Context, *, include_cilium: bool = False) -> list[Finding]:
+    try:
+        if "images" in ctx.release:
+            mirror.check_artifacts(ctx)
+            if include_cilium and ctx.cfg["kubernetes"]["cni"] == "cilium":
+                mirror.check_artifacts(ctx, cilium=True)
+        mirror.check_artifact_destinations(ctx)
+    except SessionExpired:
+        raise
+    except InstallerError as error:
+        return [fail("registry", error.message, error.hint)]
+    return []
+
+
 def collect_findings(ctx: Context, modules: list[Module], *, with_chart: bool = True) -> list[Finding]:
     findings: list[Finding] = [ok("config", "dial.yaml is valid")]
     findings += checks.tool_findings(ctx)
@@ -124,11 +143,8 @@ def collect_findings(ctx: Context, modules: list[Module], *, with_chart: bool = 
         findings += module.check(ctx)
     if not any(f.subject in ("network", "endpoints") for f in blocking(findings)):
         findings += power.findings(ctx)
-    if "images" in ctx.release and with_chart and not blocking(findings):
-        try:
-            mirror.check_artifacts(ctx)
-        except InstallerError as error:
-            findings.append(fail("registry", error.message, error.hint))
+    if with_chart and not blocking(findings):
+        findings += _artifact_findings(ctx)
     findings += infra.template_size_findings(modules)
     findings += infra.state_findings(ctx, modules)
     return findings
@@ -188,13 +204,16 @@ def cmd_mirror(options: Options, runner: Runner, say: Say) -> int:
     """Copy the product images into the account's private ECR and nothing else. `apply` does the same step
     and skips images that are already there, so this can run anywhere with fast access to both registries,
     for example AWS CloudShell, before or while the infrastructure is being created."""
-    ctx, modules = build_context(options, runner)
+    ctx, modules = build_context(options, runner, inspect_cluster=False)
     module = next((m for m in modules if m.slot == "registry" and m.has_hook("before_platform")), None)
     if "images" not in ctx.release and ctx.cfg["registry"]["provider"] == "public":
         say("registry.provider is `public`: there is nothing to copy.")
         return 0
-    chart_findings = checks.chart_findings(ctx)
-    problems = blocking(chart_findings) or (blocking(module.check(ctx)) if module else [])
+    problems = blocking(checks.identity_finding(ctx)) or blocking(checks.chart_findings(ctx))
+    if not problems and module:
+        problems = blocking(module.check(ctx))
+    if not problems:
+        problems = _artifact_findings(ctx, include_cilium=True)
     if problems:
         for finding in problems:
             say(render(finding))
@@ -223,13 +242,26 @@ def cmd_plan(options: Options, runner: Runner, say: Say) -> int:
 
     say(f"Plan for '{ctx.name}' in {ctx.region} (dial-install {__version__}, release {_release_label(ctx)})\n")
     for finding in findings:
-        if finding.level == WARN or finding.subject == "license":
+        if finding.level == WARN or finding.subject in ("license", "endpoints"):
             say(render(finding))
     say("Infrastructure (CloudFormation stacks):")
     for module in modules:
         action_name = infra.planned_action(ctx, module).upper()
         name = ctx.stack_name(module.slot) if module.stack_file else "(no stack)"
-        say(f"  {action_name:<7} {name:<28} {module.label}: {module.description}")
+        description = module.description
+        if module.label == "network/create":
+            public = ctx.cfg["network"]["public_subnets"]
+            description = ("Two private and two public subnets, internet gateway and NAT." if public else
+                           "Two private subnets only. No public subnets, internet gateway or NAT.")
+        elif module.slot == "endpoints" and action_name == "SKIP":
+            description = ("All required endpoints are provided by the customer." if module.stack_file else
+                           "The network owner provides connectivity.")
+        say(f"  {action_name:<7} {name:<28} {module.label}: {description}")
+    say(f"  Load balancer: {ctx.cfg['network']['exposure']}. EKS API: "
+        f"{'public and private' if ctx.cfg['kubernetes']['public_endpoint'] else 'private only'}.")
+    if not ctx.cfg.get("adopt"):
+        for group, sizing in ctx.cfg["sizing"]["node_groups"].items():
+            say(f"  {group}: {sizing['instance_type']}, min/desired/max {sizing['min']}/{sizing['desired']}/{sizing['max']}")
     repository, version = deploy.chart_ref(ctx)
     say(f"\nPlatform: release {ctx.release['release']}, chart {version}")
     say(f"  Kubernetes {ctx.cfg['kubernetes']['version']}, Aurora PostgreSQL {ctx.cfg['database']['engine_version']}")
@@ -277,61 +309,130 @@ def _outputs(ctx: Context, modules: list[Module]) -> None:
 def _cluster_ready(ctx: Context, modules: list[Module], *, chart_saved: bool = False) -> None:
     """Before cluster work: outputs, a kubeconfig, and in a closed VPC the chart the outside part kept."""
     _outputs(ctx, modules)
-    if ctx.secret is None:                          # a new run (the other place) has not read the secret yet
+    ctx.verify_cluster()
+    fresh_shell = ctx.secret is None
+    if fresh_shell:
         from . import secrets as secrets_mod
         ctx.secret = secrets_mod.fetch(ctx.cloud, ctx.secret_arn)
     if not ctx.cloud.runner.dry_run:
         ctx.cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", ctx.cloud.kube_context, write=True)
     # A new VPC shell can reach CloudFormation over NAT without having a Helm registry login.
-    if (chart_saved or not handoff.reaches(ctx, handoff.OUTSIDE)) and not handoff.use_saved_chart(ctx):
-        raise InstallerError("The platform chart was not prepared for this CloudShell.",
-                             "Run the same command in an ordinary CloudShell first; it prepares everything for this one.")
+    if chart_saved or not handoff.reaches(ctx, handoff.OUTSIDE):
+        if not handoff.use_saved_chart(ctx):
+            raise InstallerError("The platform chart was not prepared for this CloudShell.",
+                                 "Resume in the original shell to prepare the VPC package.")
+    elif fresh_shell and not ctx.cache.get("local_chart"):
+        deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
 
 
-def _keep_for_the_vpc(ctx: Context, options: Options, say: Say, facts: dict) -> None:
-    """When the cluster API is private, prepare what a CloudShell inside the VPC needs (it may have no internet), and give the
-    person running this access to the cluster (IAM, which names them, cannot be reached from inside the VPC)."""
-    handoff.save_config(ctx, options.config_path)
-    if not handoff.reaches(ctx, handoff.CLUSTER):
-        Bootstrap(ctx, say).grant_caller()
-        handoff.save_chart(ctx, say)
-        handoff.save_package(ctx, options.config_path)
-        facts["chart_saved"] = True
+def _run(progress: handoff.Progress, steps: list, say: Say, *, options: Options | None = None) -> int:
+    def stage_for_vpc(step: str):
+        # A first handoff can also happen after a connected run failed in the cluster.
+        ctx, facts = progress.ctx, progress.facts
+        need_chart = step != "cilium" or ctx.release["release"] not in releases.bundled_ids()
+        if facts.get("package_saved") and (not need_chart or facts.get("chart_saved")):
+            return
+        if not handoff.reaches(ctx, handoff.OUTSIDE):
+            raise InstallerError("The VPC package has not been prepared.",
+                                 "Resume from an ordinary CloudShell with access to AWS and the image registries.")
+        if need_chart and not facts.get("chart_saved"):
+            handoff.save_chart(ctx, say)
+            facts["chart_saved"] = True
+        if not facts.get("package_saved"):
+            handoff.save_package(ctx, options.config_path)
+            facts["package_saved"] = True
+        progress.save()
 
-
-def _run(progress: handoff.Progress, steps: list, say: Say) -> int:
     try:
-        progress.run(steps, say)
+        progress.run(steps, say, before_cluster_handoff=stage_for_vpc if options else None)
     except _Stop as stop:
+        if (stop.code == 0 and progress.command == "upgrade" and progress.done("prepare")
+                and not progress.done("platform") and not progress.facts.get("confirmed")):
+            if handoff.load_state(progress.ctx) != progress.state:
+                raise InstallerError("Upgrade cancelled, but the saved progress changed. Its current record was kept.")
+            progress.finish()  # An explicit decline ends this attempt. Errors retain the checkpoint.
         return stop.code
     return 0
 
 
-NEW, PARTIAL, FINISHED = "new", "partial", "finished"
+NEW, PARTIAL, FINISHED, UNKNOWN = "new", "partial", "finished", "unknown"
+
+
+def _compute_index(modules: list[Module]) -> int:
+    return next(i for i, module in enumerate(modules) if module.slot == "compute")
+
+
+def _needs_cilium_bootstrap(ctx: Context, progress: handoff.Progress) -> bool:
+    """Never send an existing cluster with workers back to its empty control-plane phase."""
+    if ctx.cfg.get("adopt") or ctx.cfg["kubernetes"]["cni"] != "cilium":
+        return False
+    if progress.state["done"]:
+        return progress.done("control-plane")
+    if progress.facts.get("stacks_ready") or progress.facts.get("check_release"):
+        return False
+    stack = infra.settled_stack(ctx, "compute")
+    if not stack:
+        return True
+    return any(p["ParameterKey"] == "Phase" and p.get("ParameterValue") == "bootstrap"
+               for p in stack.get("Parameters", []))
 
 
 def installation_state(ctx: Context, modules: list[Module], progress: handoff.Progress) -> str:
-    """Is this a new installation, one stopped in the middle, or one that is finished? Read from AWS, never from this machine."""
-    if not handoff.reaches(ctx, handoff.OUTSIDE):          # inside a closed VPC the stacks cannot be read: the kept progress says
-        return PARTIAL if progress.stored else NEW
-    statuses = [infra.stack_status(ctx, ctx.stack_name(m.slot)) for m in modules if m.stack_file]
-    if not any(statuses):
-        return NEW
-    if progress.stored or not all(s and s.endswith("_COMPLETE") and "ROLLBACK" not in s for s in statuses):
-        return PARTIAL
-    if handoff.reaches(ctx, handoff.CLUSTER):
-        try:
-            _outputs(ctx, modules)
-            ctx.cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", ctx.cloud.kube_context, write=True)
+    """A complete set of stacks cannot tell us whether the platform or final setup ran."""
+    outside = handoff.reaches(ctx, handoff.OUTSIDE)
+    stacks_ready = progress.facts.get("stacks_ready") is True
+    if outside:
+        statuses = [infra.module_status(ctx, m) for m in modules if m.stack_file]
+        complete = all(s in ("CREATE_COMPLETE", "UPDATE_COMPLETE", "IMPORT_COMPLETE", "EXTERNAL_COMPLETE") for s in statuses)
+        if not progress.stored:
+            if all(s in (None, "EXTERNAL_COMPLETE") for s in statuses):
+                return NEW
+            if not complete:
+                return PARTIAL
+            if not handoff.reaches(ctx, handoff.CLUSTER):
+                return UNKNOWN
             release = deploy.installed(ctx)
-        except (InstallerError, OSError):
-            return PARTIAL
-        return FINISHED if release and release["status"] == "deployed" else PARTIAL
-    return FINISHED                                    # no progress was kept, the stacks are complete: the closed part finished too
+            return FINISHED if release and release["status"] == "deployed" else PARTIAL
+        if (stacks_ready or progress.done("infrastructure")) and not complete:
+            raise InstallerError("The saved installation progress no longer matches the infrastructure stacks.",
+                                 "Check CloudFormation before resuming. The saved progress was left unchanged.")
+    if not progress.stored:
+        raise InstallerError("CloudFormation is unreachable and there is no saved progress to resume.",
+                             "Start in an ordinary CloudShell with CloudFormation access.")
+    if progress.done("finish"):
+        return PARTIAL
+    if progress.facts.get("confirmed") is not True:
+        raise InstallerError("The saved progress has no installation confirmation. Check progress.json before resuming.")
+    if progress.done("platform") and not progress.facts.get("noop"):
+        if not {"account", "records", "power", "istio_hostname"}.issubset(progress.facts):
+            raise InstallerError("The saved progress is missing platform results needed to finish the installation.")
+    if progress.done("infrastructure") and not stacks_ready:
+        raise InstallerError("The saved progress is missing the completed infrastructure checkpoint.")
+    if stacks_ready or progress.done("control-plane"):
+        ready_modules = modules if stacks_ready else modules[:_compute_index(modules) + 1]
+        saved = progress.state["outputs"]
+        if (any(not isinstance(saved.get(m.slot), dict) or not set(m.provides).issubset(saved[m.slot]) for m in ready_modules)
+                or saved["storage"]["S3BucketName"] != handoff.bucket(ctx)
+                or saved["compute"]["ClusterName"] != ctx.cluster_name):
+            raise InstallerError("The saved infrastructure outputs are incomplete or belong to another installation.")
+        if outside:
+            if progress.done("infrastructure"):   # otherwise collect_findings checks the network before preparation
+                problems = blocking([f for m in modules if m.slot in ("network", "endpoints") for f in m.check(ctx)])
+                if problems:
+                    raise InstallerError("Cannot verify the network for the interrupted installation.",
+                                         "\n".join(render(f) for f in problems))
+            infra.load_outputs(ctx, ready_modules)
+            if any(saved[m.slot] != ctx.outputs[m.slot] for m in ready_modules):
+                raise InstallerError("Stack outputs changed after the installation paused. Check the stacks before resuming.")
+            if progress.done("infrastructure"):
+                endpoints.verify_deployed(ctx)
+        else:
+            ctx.outputs.update({m.slot: saved[m.slot] for m in ready_modules})
+    return PARTIAL
 
 
 def _already_installed(ctx: Context, say: Say) -> None:
-    say(f"\nThe installation '{ctx.name}' is complete: DIAL is installed and running. Nothing to do.\n\n"
+    say(f"\nHelm reports the DIAL release for '{ctx.name}' as deployed. No platform changes will be made.\n\n"
         "What you can do next:\n"
         "  ./dial-install status                 show the installation, the DNS records and the sign-in file for DIAL X Desktop\n"
         "  ./dial-install upgrade                move to a newer DIAL version (update release in the existing dial.yaml)\n"
@@ -349,14 +450,23 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
     if state == FINISHED:
         _already_installed(ctx, say)
         return 0
-    if state == PARTIAL:
-        say("An earlier installation was found that is not finished. Carrying on from where it stopped.\n")
-        options.continue_run = True
+    if state == UNKNOWN:
+        if not options.continue_run:
+            raise InstallerError("The stacks exist, but there is no saved progress and the cluster API is unreachable.",
+                                 "Check the release from a network with cluster access. If installation stopped during preparation, "
+                                 "run `./dial-install apply --continue` with the original configuration to repeat preparation.")
+        facts["check_release"] = True
+    if progress.done("finish"):
+        say("Installation steps have finished. Retrying progress cleanup only.")
+    elif progress.stored:
+        say("Resuming the interrupted installation with its saved settings.\n")
+    elif state != NEW:
+        say("Existing infrastructure found without saved progress. Checking the installation before proceeding.\n")
 
     if getattr(say, "is_screen", False):
         say.plan([*[(m.slot, f"AWS: {m.slot}") for m in modules], ("images", "Copy product images"),
                   ("cluster", "Prepare the cluster"), ("mesh", "Install Knative and Istio"), ("databases", "Prepare the databases"),
-                  ("platform", "Install DIAL"), ("services", "Wait for DIAL services"), ("adapters", "Name the model adapters"),
+                  ("platform", "Install DIAL"), ("services", "Wait for DIAL services"),
                   ("signin", "Users and sign-in"), ("dns", "Private DNS"), ("power", "Sleep / wake control"), ("finish", "Finishing")])
 
     def show(done: list[str]) -> None:
@@ -366,32 +476,89 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
             ctx.cache["board"] = True
 
     infra_rows = [*[m.slot for m in modules], "images"]
+    split_cilium = _needs_cilium_bootstrap(ctx, progress)
+    compute = _compute_index(modules)
+    resumed_after_control_plane = progress.done("control-plane")
 
-    def infrastructure():
+    def storage_ready():
+        facts["confirmed"] = True
+        progress.save()
+        handoff.save_config(ctx, options.config_path)
+
+    def preflight():
         findings = collect_findings(ctx, modules)
         for finding in findings:
             say(render(finding))
         if blocking(findings):
             say("\nFix the problems above first, then run `./dial-install apply` again.")
             raise _Stop(1)
-        earlier = options.continue_run and any(infra.stack_status(ctx, ctx.stack_name(m.slot)) for m in modules if m.stack_file)
-        if not earlier and not _confirm(options, say, "\nCreate or update the resources listed by `plan`?", ask):
-            say("Cancelled. Nothing was changed.")
-            raise _Stop(0)
-        say("\nIf this window is closed or CloudShell logs you out, nothing is lost: open CloudShell again and run\n"
-            "  ./dial-install apply\nIt checks what is done, says what it carries on with, and waits until everything is finished.")
+        question = ("Repeat image and cluster access preparation using the existing stacks?" if facts.get("check_release")
+                    else "Create or update the resources listed by `plan`?")
+        principal = None if runner.dry_run else ctx.caller_principal()
+        if not facts.get("confirmed"):
+            if not _confirm(options, say, "\n" + question, ask):
+                say("Cancelled. Nothing was changed.")
+                raise _Stop(0)
+        elif principal and principal != facts.get("grant_principal") and principal not in ctx.cfg["kubernetes"]["admin_arns"]:
+            # A saved confirmation, including an earlier --yes, never grants a new principal cluster-admin.
+            if ask(f"Resume as a different identity and grant cluster-admin to {principal}? [y/N]: ").strip().lower() not in ("y", "yes"):
+                raise InstallerError("The new cluster administrator was not approved.",
+                                     "Resume with the original IAM identity. The saved progress was left unchanged.")
+        facts["grant_principal"] = principal
+        say("\nIf the session ends, resume with the same account, configuration and release.\n"
+            "  ./dial-install apply\nThe installer checks the last recorded stage and prints any required handoff.")
         power.require_awake(ctx)                    # an installation put to sleep has no nodes: wake it first
         say("\n[1/3] Infrastructure")
+
+    def control_plane():
+        preflight()
         show([])
-        infra.deploy(ctx, modules, say)
+        infra.deploy(ctx, modules[:compute + 1], say, on_storage_ready=storage_ready, compute_phase="bootstrap")
+        ctx.verify_cluster()
+        cilium_mod.prepare(ctx, say)
+
+    def install_cilium():
+        show(infra_rows[:compute])
+        screen.step(say, "compute", "Installing Cilium before workers")
+        cilium_mod.install(ctx, say)
+
+    def infrastructure():
+        if not split_cilium or resumed_after_control_plane:
+            preflight()
+        if facts.get("stacks_ready") is True:
+            endpoints.verify_deployed(ctx)
+            show(infra_rows[:-1])
+            say("CloudFormation stacks and outputs verified. Repeating image and access preparation.")
+        else:
+            show([])
+            if facts.get("check_release"):
+                infra.load_outputs(ctx, modules)
+                storage_ready()
+            elif split_cilium:
+                endpoints.verify_deployed(ctx)
+                infra.deploy(ctx, modules[compute:], say, compute_phase="final")
+            else:
+                infra.deploy(ctx, modules, say, on_storage_ready=storage_ready)
+            facts["stacks_ready"] = True
+            progress.save()
         deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
         if "images" in ctx.release:
             mirror.copy_artifacts(ctx, say)
         _before_platform(ctx, say)
-        _keep_for_the_vpc(ctx, options, say, facts)
+        ctx.verify_cluster()
+        Bootstrap(ctx, say).grant_caller()
 
     def platform():
         _cluster_ready(ctx, modules, chart_saved=facts.get("chart_saved", False))
+        if facts.get("check_release"):
+            current = deploy.installed(ctx)
+            if current and current["status"] == "deployed":
+                facts["noop"] = True
+                _already_installed(ctx, say)
+                return
+            # From now on, a deployed chart can be ours even if readiness or the final setup still fails.
+            del facts["check_release"]
+            progress.save()
         say("\n[2/3] Platform")
         show(infra_rows)
         screen.step(say, "cluster")
@@ -406,17 +573,23 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
         _cluster_report(ctx, say, facts)
 
     def finish():
+        if facts.get("noop"):
+            return
         _outputs(ctx, modules)
         if ctx.secret is None:
             from . import secrets as secrets_mod
             ctx.secret = secrets_mod.fetch(ctx.cloud, ctx.secret_arn)
         say("\n[3/3] Finishing")
-        show([*infra_rows, "cluster", "mesh", "databases", "platform", "services", "adapters", "signin"])
+        show([*infra_rows, "cluster", "mesh", "databases", "platform", "services", "signin"])
         _finish(ctx, say, facts, options, first_install=True)
         handoff.save_log(ctx, options.log_path, "apply")
 
-    return _run(progress, [("infrastructure", handoff.OUTSIDE, infrastructure), ("platform", handoff.CLUSTER, platform),
-                           ("finish", handoff.OUTSIDE, finish)], say)
+    steps = []
+    if split_cilium:
+        steps.extend([("control-plane", handoff.OUTSIDE, control_plane), ("cilium", handoff.CLUSTER, install_cilium)])
+    steps.extend([("infrastructure", handoff.OUTSIDE, infrastructure), ("platform", handoff.CLUSTER, platform),
+                  ("finish", handoff.OUTSIDE, finish)])
+    return _run(progress, steps, say, options=options)
 
 
 def _prepare_admin(ctx: Context, say: Say, progress: handoff.Progress, *, create: bool = True) -> None:
@@ -430,9 +603,6 @@ def _prepare_admin(ctx: Context, say: Say, progress: handoff.Progress, *, create
 def _cluster_report(ctx: Context, say: Say, facts: dict) -> None:
     """The cluster part of the end of an installation or upgrade; what the outside part needs goes into `facts`."""
     pending = deploy.wait_until_ready(ctx, say)
-    if not pending:
-        screen.step(say, "adapters")
-    adapters.name_adapters(ctx, say, deploy.chart_defaults(ctx))
     # The Istio gateway's load balancer is created by the AWS Load Balancer Controller, which is part of the chart.
     facts["istio_hostname"] = Bootstrap(ctx, say).knative_domain()
     if pending:
@@ -562,8 +732,19 @@ def _upgrade_review(ctx: Context, options: Options, say: Say, ask: Callable[[str
 
 def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str], str] = input) -> int:
     ctx, modules = build_context(options, runner)
-    progress = handoff.Progress(ctx, "upgrade")
+    progress = handoff.Progress(ctx, "upgrade", with_infra=options.with_infra)
     facts = progress.facts
+    if progress.done("prepare") and not progress.done("finish") and not facts.get("noop"):
+        # Carry the original cluster identity through the VPC hop even when CloudFormation is reachable again.
+        saved = progress.state["outputs"]
+        if not saved.get("compute") or not saved.get("network"):
+            raise InstallerError("Saved upgrade progress has no cluster or network outputs.")
+        if handoff.reaches(ctx, handoff.OUTSIDE):
+            infra.load_outputs(ctx, modules)
+            if saved["compute"] != ctx.outputs["compute"]:
+                raise InstallerError("The compute stack changed after upgrade preparation.")
+        else:
+            ctx.outputs.update(saved)
 
     def prepare():
         say(f"Upgrading '{ctx.name}' to release {_release_label(ctx)} ...")
@@ -572,13 +753,15 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
             problems = blocking(checks.secret_findings(ctx) + checks.license_findings(ctx) + checks.chart_findings(ctx))
         if not problems and options.with_infra:
             for module in modules:
-                if module.slot in ("network", "endpoints", "identity"):
+                if module.slot in ("network", "endpoints", "storage", "compute", "identity", "iam"):
                     findings = module.check(ctx)
                     for finding in findings:
-                        if finding.level == WARN:
+                        if finding.level == WARN or finding.subject == "endpoints":
                             say(render(finding))
                     problems.extend(blocking(findings))
-        if not problems and "images" in ctx.release:
+        if not problems and not options.with_infra:
+            endpoints.require_no_managed_stack(ctx)
+        if not problems:
             registry = next(module for module in modules if module.slot == "registry")
             problems = blocking(registry.check(ctx))
         if problems:
@@ -593,6 +776,8 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
                 "Run: ./dial-install upgrade --with-infra",
             )
         if options.with_infra:
+            if _needs_cilium_bootstrap(ctx, progress):
+                raise InstallerError("Finish the Cilium installation with `./dial-install apply` before upgrading.")
             say("Applying infrastructure now. The subsequent confirmation covers the platform upgrade only.")
             infra.deploy(ctx, modules, say)
         else:
@@ -605,7 +790,10 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
                 return
         deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
         _before_platform(ctx, say)                  # copies the images of the new release
-        _keep_for_the_vpc(ctx, options, say, facts)
+        handoff.save_config(ctx, options.config_path)
+        if not handoff.reaches(ctx, handoff.CLUSTER):
+            ctx.verify_cluster()
+            Bootstrap(ctx, say).grant_caller()
 
     def platform():
         if facts.get("noop"):
@@ -635,13 +823,13 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
         handoff.save_log(ctx, options.log_path, "upgrade")
 
     return _run(progress, [("prepare", handoff.OUTSIDE, prepare), ("platform", handoff.CLUSTER, platform),
-                           ("finish", handoff.OUTSIDE, finish)], say)
+                           ("finish", handoff.OUTSIDE, finish)], say, options=options)
 
 
 # ---- verify-release -----------------------------------------------------------
 def cmd_verify_release(options: Options, runner: Runner, say: Say) -> int:
     """Vendor check: every image a release needs exists in the Marketplace registry."""
-    ctx, _ = build_context(options, runner)
+    ctx, _ = build_context(options, runner, inspect_cluster=False)
     if not options.chart_path:
         deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
     images = mirror.discover(ctx, deploy.chart_defaults(ctx))
@@ -672,7 +860,9 @@ def cmd_status(options: Options, runner: Runner, say: Say) -> int:
     say("Infrastructure:")
     for module in modules:
         if module.stack_file:
-            status = infra.stack_status(ctx, ctx.stack_name(module.slot)) or "NOT DEPLOYED"
+            status = infra.module_status(ctx, module) or "NOT DEPLOYED"
+            if status == "EXTERNAL_COMPLETE":
+                status = "customer endpoints cover all services (no stack required)"
             say(f"  {ctx.stack_name(module.slot):<28} {status}")
     ctx.cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", ctx.cloud.kube_context, write=True)
     for finding in checks.license_findings(ctx):

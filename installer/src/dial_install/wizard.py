@@ -7,12 +7,15 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Callable
 
-from . import releases, secrets as secrets_mod
-from .config import SERVICES, load_schema
+import yaml
+
+from . import config, releases, secrets as secrets_mod
 from .errors import InstallerError
+from .network import associated_table, default_route, private_egress
 
 Ask = Callable[[str], str]
 Say = Callable[[str], None]
@@ -23,7 +26,7 @@ _PLACEHOLDER_ARN = "TODO: paste the ARN printed by the create-secret command"
 
 # The Flow Builder backend is not asked about: the customer never opens it. The editor calls it from the browser, so it still
 # has a host name (and a DNS record), derived from the editor's.
-ASKED_SERVICES = tuple(service for service in SERVICES if service != "flows-core")
+ASKED_SERVICES = tuple(service for service in config.SERVICES if service != "flows-core")
 
 
 def _flows_backend_host(flows: str) -> str:
@@ -70,17 +73,13 @@ class Wizard:
 
     def yes_no(self, question: str, default: bool) -> bool:
         hint = "Y/n" if default else "y/N"
-        answer = self._ask(f"? {question} [{hint}]: ").strip().lower()
-        return default if not answer else answer in ("y", "yes")
-
-    def id_list(self, question: str, prefix: str, minimum: int) -> list[str]:
-        pattern = re.compile(rf"^{prefix}-[0-9a-f]+$")
         while True:
-            raw = self._ask(f"? {question} (comma separated): ").strip()
-            ids = [part.strip() for part in raw.split(",") if part.strip()]
-            if len(ids) >= minimum and all(pattern.match(i) for i in ids):
-                return ids
-            self.say(f"  Enter at least {minimum} ids like {prefix}-0123456789abcdef0.")
+            answer = self._ask(f"? {question} [{hint}]: ").strip().lower()
+            if not answer:
+                return default
+            if answer in ("y", "yes", "n", "no"):
+                return answer in ("y", "yes")
+            self.say("  Enter yes or no, or press Enter for the default.")
 
     # ---- the questionnaire --------------------------------------------------
     def run(self) -> dict:
@@ -158,20 +157,14 @@ class Wizard:
             if not has_public:
                 network["public_subnets"] = False
             if not self.yes_no("Split the range into subnets automatically (recommended)?", True):
-                cidrs = {"public": [self.text("Public subnet 1 CIDR"), self.text("Public subnet 2 CIDR")]} if has_public else {}
-                network["subnet_cidrs"] = {**cidrs, "private": [self.text("Private subnet 1 CIDR"), self.text("Private subnet 2 CIDR")]}
+                kinds = ("public", "private") if has_public else ("private",)
+                network["subnet_cidrs"] = {
+                    kind: [self._subnet_range(f"{kind.title()} subnet {n} CIDR") for n in (1, 2)] for kind in kinds
+                }
         else:
             network["vpc_id"] = self.text("VPC id", pattern=r"vpc-[0-9a-f]+", hint="Example: vpc-0123456789abcdef0")
             found = self._inspect_vpc(self.region, network["vpc_id"]) if self._inspect_vpc else None
-            if found:
-                has_public = self._pick_subnets(network, found)
-            else:
-                subnets = {"private": self.id_list("Private subnet ids (two Availability Zones)", "subnet", 2)}
-                public = self.optional("Public subnet ids, needed only for an internet-facing load balancer")
-                if public:
-                    subnets["public"] = [p.strip() for p in public.split(",") if p.strip()]
-                network["subnets"] = subnets
-                has_public = bool(public)
+            has_public = self._pick_subnets(network, found)
         if kind == 1 and not has_public:
             network["create_vpc_endpoints"] = True
             self.say("  This VPC has no internet gateway and no NAT, so the installer will create VPC endpoints for AWS services. "
@@ -181,8 +174,9 @@ class Wizard:
             self.say("  Only the VPC owner can manage endpoints in a shared VPC. Ask them to provide access to AWS services.")
         else:
             if kind == 2:
-                self.say("  Choose No if your network team already manages VPC endpoints. "
-                         "The private subnets then need existing endpoints or outbound access to AWS services.")
+                self.say("  Choose Yes to reuse working customer endpoints and create only the missing ones. "
+                         "Choose No if your network team provides all required endpoints or outbound access. "
+                         "Customer endpoints stay under your control. Review the decisions in plan.")
             network["create_vpc_endpoints"] = self.yes_no("Create VPC endpoints for private access to AWS services?", default=kind == 1)
         if has_public:
             exposure = self.choice("Load balancer", ["Internal (private)", "Internet-facing (public)"])
@@ -192,12 +186,12 @@ class Wizard:
             network["exposure"] = "internal"
         while True:
             raw = self.text("Networks allowed to reach the application on HTTPS (CIDRs, comma separated, up to 5)", "0.0.0.0/0")
-            cidrs = [part.strip() for part in raw.split(",") if part.strip()]
+            cidrs = [part.strip() for part in raw.split(",")]
             try:
                 for cidr in cidrs:
-                    ipaddress.ip_network(cidr)
+                    config.ipv4_cidr(cidr)
             except ValueError:
-                self.say("  Enter CIDRs such as 10.0.0.0/8.")
+                self.say("  Enter IPv4 CIDRs such as 10.0.0.0/8.")
                 continue
             if 1 <= len(cidrs) <= 5:
                 break
@@ -206,52 +200,81 @@ class Wizard:
             network["allowed_cidrs"] = cidrs
         return network
 
-    def _pick_subnets(self, network: dict, found: list[dict]) -> bool:
-        """Show what the VPC has, propose two private subnets in two Availability Zones (and two public ones when there are
-        any). Returns whether the VPC has public subnets that can hold an internet-facing load balancer."""
-        self.say("\n  Subnets of this VPC:")
-        for subnet in sorted(found, key=lambda s: (s["public"], s["zone"], s["id"])):
-            self.say(f"    {subnet['id']:<26} {'public ' if subnet['public'] else 'private'}  {subnet['zone']:<12} "
-                     f"{subnet['cidr']:<18} {subnet['free']} free  {subnet['name']}".rstrip())
+    def _pick_subnets(self, network: dict, found: list[dict] | None) -> bool:
+        """Use the same ID checks for manual entry and overrides of the proposed subnets."""
+        if found is not None:
+            self.say("\n  Available IPv4 subnets with usable routes:")
+            for subnet in sorted(found, key=lambda s: (s["public"], s["zone"], s["id"])):
+                self.say(f"    {subnet['id']:<26} {'public ' if subnet['public'] else 'private'}  {subnet['zone']:<12} "
+                         f"{subnet['cidr']:<18} {subnet['free']} free  {subnet['name']}".rstrip())
 
-        def proposal(public: bool) -> str:
-            chosen: dict[str, str] = {}
-            for subnet in sorted(found, key=lambda s: -s["free"]):
-                if subnet["public"] == public:
-                    chosen.setdefault(subnet["zone"], subnet["id"])
-            return ",".join(list(chosen.values())[:2]) if len(chosen) >= 2 else ""
-
-        def ask_two(question: str, default: str) -> list[str]:
+        def choose(public: bool, exclude: list[str] | None = None) -> list[str]:
+            question = ("Public subnet ids, needed only for an internet-facing load balancer" if public else
+                        "Private subnet ids (two Availability Zones)") + " (comma separated)"
+            zones = {}
+            proposal = {}
+            if found is not None:
+                for subnet in sorted(found, key=lambda s: -s["free"]):
+                    if subnet["public"] == public:
+                        zones[subnet["id"]] = subnet["zone"]
+                        proposal.setdefault(subnet["zone"], subnet["id"])
+                if len(proposal) < 2:
+                    if public:
+                        return []
+                    raise InstallerError("This VPC needs available private IPv4 subnets in two Availability Zones.")
+            default = ",".join(list(proposal.values())[:2])
             while True:
-                answer = self.text(question, default)
-                ids = [part.strip() for part in answer.split(",") if part.strip()]
-                if len(ids) >= 2 and all(i.startswith("subnet-") for i in ids):
+                answer = self.optional(question) if public and found is None else self.text(question, default)
+                if not answer:
+                    return []
+                ids = [part.strip() for part in answer.split(",")]
+                if len(ids) < 2 or len(set(ids)) != len(ids) or not all(re.fullmatch(r"subnet-[0-9a-f]+", i) for i in ids):
+                    self.say("  Enter at least two distinct subnet ids like subnet-0123456789abcdef0, separated by commas.")
+                elif exclude and set(ids).intersection(exclude):
+                    self.say("  Public and private subnets must be different.")
+                elif zones and (not all(i in zones for i in ids) or len({zones[i] for i in ids}) < 2):
+                    self.say("  Choose listed subnets of the requested type in two different Availability Zones.")
+                else:
                     return ids
-                self.say("  Enter at least two subnet ids, separated by commas.")
 
-        network["subnets"] = {"private": ask_two("Private subnets for DIAL (two Availability Zones)", proposal(False))}
-        public = proposal(True)
-        if not public:
-            return False
-        network["subnets"]["public"] = ask_two("Public subnets (used only by an internet-facing load balancer)", public)
-        return True
+        private = choose(False)
+        public = choose(True, private)
+        network["subnets"] = {"private": private}
+        if public:
+            network["subnets"]["public"] = public
+        return bool(public)
+
+    def _subnet_range(self, question: str) -> str:
+        while True:
+            cidr = self.text(question)
+            try:
+                net = config.ipv4_cidr(cidr)
+            except ValueError:
+                self.say("  Enter an IPv4 subnet CIDR such as 10.20.0.0/24.")
+                continue
+            if config.MAX_PREFIX <= net.prefixlen <= config.MIN_SUBNET_PREFIX:
+                return cidr
+            self.say(f"  An AWS subnet must be between /{config.MAX_PREFIX} and /{config.MIN_SUBNET_PREFIX}.")
 
     def _vpc_range(self) -> str:
         """The range of the new VPC: /24 or larger with Cilium, /22 or larger without. No default: it must not overlap the
         customer's own networks, and only the customer knows them."""
-        smallest = 24 if self.cni == "cilium" else 22
+        smallest = config.MIN_PREFIX[self.cni]
         while True:
-            cidr = self.text(f"VPC range (CIDR) for the new network, /{smallest} or larger (for example 10.20.0.0/22); it must not "
+            cidr = self.text(f"VPC range (IPv4 CIDR) for the new network, /{config.MAX_PREFIX} to /{smallest} (for example 10.20.0.0/22); it must not "
                              "overlap your corporate network, VPN or any network that connects to DIAL",
                              pattern=r"\d+\.\d+\.\d+\.\d+/\d+", hint="It looks like 10.20.0.0/22")
             try:
-                net = ipaddress.ip_network(cidr)
+                net = config.ipv4_cidr(cidr)
             except ValueError:
                 try:
                     fixed = ipaddress.ip_network(cidr, strict=False)
                     self.say(f"  {cidr} is not the start of a range; the range that contains it starts at {fixed}. Try {fixed}.")
                 except ValueError:
                     self.say(f"  {cidr} is not a valid range.")
+                continue
+            if net.prefixlen < config.MAX_PREFIX:
+                self.say(f"  /{net.prefixlen} is too large. The largest AWS VPC range is /{config.MAX_PREFIX}.")
                 continue
             if net.prefixlen > smallest:
                 self.say(f"  /{net.prefixlen} is too small; use /{smallest} or larger"
@@ -300,7 +323,7 @@ class Wizard:
         self.say("DIAL receives every group name from this SAML provider. Names such as admin or FULL_ADMIN can grant "
                  "administrative access. Check the groups your provider sends.")
         self.say("Enter the exact GroupName for each additional DIAL role. Leave unused levels blank.")
-        pattern = load_schema()["$defs"]["samlGroup"]["pattern"]
+        pattern = config.load_schema()["$defs"]["samlGroup"]["pattern"]
         mapping = {}
         while not mapping:
             for level in ("user", "developer", "admin"):
@@ -326,6 +349,11 @@ class Wizard:
 
 
 # ---- file output --------------------------------------------------------------
+def _yaml_value(value: str | list[str]) -> str:
+    """Keep typed strings (including 'no', 'on' and numeric group names) on a single YAML line."""
+    return yaml.safe_dump(value, default_style='"', default_flow_style=True, allow_unicode=True, width=float("inf")).strip()
+
+
 def render_config(answers: dict) -> str:
     """dial.yaml text with comments (hand-written so every setting is explained)."""
     domain = answers["domain"]
@@ -335,25 +363,25 @@ def render_config(answers: dict) -> str:
         "# Check it with:  ./dial-install check",
         "",
         "apiVersion: dial/v1",
-        f"name: {answers['name']}                       # prefix of all AWS resource names",
+        f"name: {_yaml_value(answers['name'])}                       # prefix of all AWS resource names",
         "",
-        f"release: {answers['release']}              # every component version comes from this release",
+        f"release: {_yaml_value(answers['release'])}              # every component version comes from this release",
         "",
         "aws:",
-        f"  region: {answers['aws']['region']}",
+        f"  region: {_yaml_value(answers['aws']['region'])}",
         "",
         "domain:",
-        f"  base: {domain['base']}        # chat.<base>, admin.<base>, core.<base>, ...",
-        f"  certificate_arn: {domain['certificate_arn']}",
+        f"  base: {_yaml_value(domain['base'])}        # chat.<base>, admin.<base>, core.<base>, ...",
+        f"  certificate_arn: {_yaml_value(domain['certificate_arn'])}",
     ]
     if "hosts" in domain:
         lines.append("  hosts:                          # full host names; override any service")
-        lines += [f"    {service}: {host}" for service, host in domain["hosts"].items()]
+        lines += [f"    {service}: {_yaml_value(host)}" for service, host in domain["hosts"].items()]
     lines += [
         "",
         "secrets:",
         "  # Create it with the command printed by `init`, then paste the ARN it returns.",
-        f"  arn: {_yaml_scalar(answers['secrets']['arn'])}",
+        f"  arn: {_yaml_value(answers['secrets']['arn'])}",
         "",
         "network:",
         f"  provider: {network['provider']}               # create | existing-vpc | shared-vpc",
@@ -362,19 +390,16 @@ def render_config(answers: dict) -> str:
         lines.append("  public_subnets: false")
     for key in ("cidr", "vpc_id"):
         if key in network:
-            lines.append(f"  {key}: {network[key]}")
-    if "subnet_cidrs" in network:
-        lines.append("  subnet_cidrs:")
-        for kind, values in network["subnet_cidrs"].items():
-            lines.append(f"    {kind}: [{', '.join(values)}]")
-    if "subnets" in network:
-        lines.append("  subnets:")
-        for kind, values in network["subnets"].items():
-            lines.append(f"    {kind}: [{', '.join(values)}]")
-    lines.append(f"  create_vpc_endpoints: {str(network['create_vpc_endpoints']).lower()}      # let the installer manage AWS service endpoints")
+            lines.append(f"  {key}: {_yaml_value(network[key])}")
+    for key in ("subnet_cidrs", "subnets"):
+        if key in network:
+            lines.append(f"  {key}:")
+            for kind, values in network[key].items():
+                lines.append(f"    {kind}: {_yaml_value(values)}")
+    lines.append(f"  create_vpc_endpoints: {str(network['create_vpc_endpoints']).lower()}      # create missing endpoints and keep customer endpoints unchanged")
     lines.append(f"  exposure: {network['exposure']}                # internal | public")
     if "allowed_cidrs" in network:
-        lines.append(f"  allowed_cidrs: [{', '.join(network['allowed_cidrs'])}]")
+        lines.append(f"  allowed_cidrs: {_yaml_value(network['allowed_cidrs'])}")
 
     identity = answers["identity"]
     group_names = answers.get("groups")
@@ -385,15 +410,15 @@ def render_config(answers: dict) -> str:
         lines += [
             "  provider: cognito-saml",
             "  saml:",
-            f"    provider_name: {json.dumps(saml['provider_name'])}",
-            f"    metadata_url: {json.dumps(saml['metadata_url'])}",
+            f"    provider_name: {_yaml_value(saml['provider_name'])}",
+            f"    metadata_url: {_yaml_value(saml['metadata_url'])}",
             f"    idp_signout: {str(saml['idp_signout']).lower()}",
             "    group_mapping:                # DIAL level to exact SAML GroupName",
         ]
-        lines += [f"      {level}: {json.dumps(name, ensure_ascii=False)}" for level, name in saml["group_mapping"].items()]
+        lines += [f"      {level}: {_yaml_value(name)}" for level, name in saml["group_mapping"].items()]
     if group_names:
         lines += ["  groups:                         # Cognito groups of the permission levels; users inherit their permissions"]
-        lines += [f"    {level}: {_yaml_scalar(name)}" for level, name in group_names.items()]
+        lines += [f"    {level}: {_yaml_value(name)}" for level, name in group_names.items()]
     lines += ["", "kubernetes:", "  public_endpoint: false          # private EKS API, independent of the load balancer"]
     if answers.get("cni") == "cilium":
         lines.append("  cni: cilium                     # overlay network; pods do not use VPC addresses")
@@ -410,10 +435,7 @@ def render_config(answers: dict) -> str:
     if schedule:
         lines += ["", "power:                            # sleep / wake: the state machines <name>-sleep and <name>-wake always exist",
                   "  schedule:",
-                  f"    sleep: \"{schedule['sleep']}\"",
-                  f"    wake: \"{schedule['wake']}\"",
-                  f"    days: {schedule['days']}",
-                  f"    timezone: {schedule['timezone']}"]
+                  *(f"    {key}: {_yaml_value(schedule[key])}" for key in ("sleep", "wake", "days", "timezone"))]
     if answers.get("registry"):
         lines += ["", "registry:", "  provider: public                # pull images directly from the AWS Marketplace registry"]
     lines += [
@@ -422,10 +444,6 @@ def render_config(answers: dict) -> str:
         "",
     ]
     return "\n".join(lines)
-
-
-def _yaml_scalar(value: str) -> str:
-    return json.dumps(value) if value.startswith("TODO") else value
 
 
 def create_secret_in_aws(name: str, region: str, values: dict, profile: str | None = None) -> str | None:
@@ -455,54 +473,109 @@ def inspect_vpc_in_aws(region: str, vpc_id: str, profile: str | None = None) -> 
 
     flt = f"Name=vpc-id,Values={vpc_id}"
     subnets, tables = read("describe-subnets", "--filters", flt), read("describe-route-tables", "--filters", flt)
-    if not subnets or not tables:
+    if not subnets or not tables or not tables.get("RouteTables"):
         return None
-    return classify_subnets(subnets.get("Subnets", []), tables.get("RouteTables", []))
+    return classify_subnets(subnets.get("Subnets", []), tables["RouteTables"])
 
 
 def classify_subnets(subnets: list[dict], tables: list[dict]) -> list[dict]:
-    explicit = {a["SubnetId"]: t for t in tables for a in t.get("Associations", []) if a.get("SubnetId")}
-    main = next((t for t in tables if any(a.get("Main") for a in t.get("Associations", []))), {})
+    available = []
+    for subnet in subnets:
+        if subnet.get("State") != "available" or not subnet.get("CidrBlock") or not subnet.get("AvailableIpAddressCount"):
+            continue
+        table = associated_table(subnet, tables)
+        route = default_route(table)
+        public = route.get("State") == "active" and route.get("GatewayId", "").startswith("igw-")
+        if route and not public and not private_egress(table):
+            continue
+        available.append({"id": subnet["SubnetId"], "zone": subnet["AvailabilityZone"], "cidr": subnet["CidrBlock"],
+                          "free": subnet["AvailableIpAddressCount"], "public": public,
+                          "name": next((t["Value"] for t in subnet.get("Tags", []) if t["Key"] == "Name"), "")})
+    return available
 
-    def public(subnet_id: str) -> bool:                     # a subnet without its own table uses the VPC's main one
-        routes = explicit.get(subnet_id, main).get("Routes", [])
-        return any(str(route.get("GatewayId", "")).startswith("igw-") for route in routes)
 
-    return [{"id": s["SubnetId"], "zone": s["AvailabilityZone"], "cidr": s["CidrBlock"], "free": s["AvailableIpAddressCount"],
-             "name": next((t["Value"] for t in s.get("Tags", []) if t["Key"] == "Name"), ""), "public": public(s["SubnetId"])}
-            for s in subnets]
+def _validated_config(answers: dict, path: Path, release: dict) -> str:
+    text = render_config(answers)
+    raw = config.parse_yaml(text, path)
+    if answers["secrets"]["arn"] == _PLACEHOLDER_ARN and raw.get("secrets") == {"arn": _PLACEHOLDER_ARN}:
+        # Only the ARN is pending. Validate the rest of the actual rendered YAML
+        # against the intended secret location, then check the returned ARN too.
+        certificate = answers["domain"]["certificate_arn"].split(":")
+        if len(certificate) >= 5:
+            raw["secrets"]["arn"] = (f"arn:{certificate[1]}:secretsmanager:{answers['aws']['region']}:"
+                                     f"{certificate[4]}:secret:dial/{answers['name']}")
+    config.validate_raw(raw, path)
+    problems = config.semantic_errors(config.resolve(raw, release))
+    if problems:
+        raise InstallerError("Invalid installation settings:\n  - " + "\n  - ".join(problems),
+                             "Run init again and correct these answers.")
+    return text
 
 
-def write_outputs(answers: dict, directory: Path, say: Say, create_secret=None) -> None:
+def write_outputs(answers: dict, directory: Path, say: Say, create_secret=None, *, manifest: dict | None = None) -> None:
     config_path = directory / "dial.yaml"
-    if config_path.exists():
-        raise InstallerError(f"{config_path} already exists.", "Rename or delete it first; init never overwrites your config.")
-    values = None
-    if answers["secrets"]["arn"].startswith("TODO") and create_secret:
-        values = secrets_mod.generate()
-        arn = create_secret(answers["name"], answers["aws"]["region"], values)
-        if arn:
-            answers["secrets"]["arn"] = arn
-            say(f"\nCreated the secret dial/{answers['name']} in AWS Secrets Manager with random values (nothing is stored on disk).")
-        else:
-            say("\nCould not create the secret from here; the manual steps follow.")
-    config_path.write_text(render_config(answers), encoding="utf-8")
+    secret_path = directory / SECRETS_FILE
+    pending = answers["secrets"]["arn"] == _PLACEHOLDER_ARN
+    targets = (config_path, secret_path) if pending else (config_path,)
+    for path in targets:
+        if os.path.lexists(path):
+            raise InstallerError(f"{path} already exists.", "Keep the original files safe and run init in an empty directory.")
+
+    manifest = releases.load_bundled(answers["release"]) or manifest
+    if manifest is None:
+        # The user explicitly chose to continue without access to an unbundled release.
+        say("  Release manifest unavailable. Run check to verify version-specific settings before installing.")
+        manifest = {"release": answers["release"], "kubernetes": {"default_version": None}, "database": {"engine_version": None}}
+    release = releases.merge(releases.load_defaults(), manifest)
+    text = _validated_config(answers, config_path, release)
+    name, region = answers["name"], answers["aws"]["region"]
+    manual_instructions = None
+    try:
+        with tempfile.TemporaryDirectory(dir=directory, prefix=".dial-init-") as staging:
+            stage = Path(staging)
+            staged_config = stage / config_path.name
+            staged_config.write_text(text, encoding="utf-8")
+            if pending:
+                values = secrets_mod.generate()
+                arn = create_secret(name, region, values) if create_secret else None
+                if arn:
+                    say(f"\nCreated the secret dial/{name} in AWS Secrets Manager. If interrupted, use its ARN when rerunning init.")
+                    answers["secrets"]["arn"] = arn
+                    staged_config.write_text(_validated_config(answers, config_path, release), encoding="utf-8")
+                else:
+                    manual_instructions = write_secrets_file(stage, name, region, values)
+
+            # Link only complete files, never replacing a file another process created during init.
+            try:
+                if manual_instructions:
+                    os.link(stage / SECRETS_FILE, secret_path)
+                os.link(staged_config, config_path)
+            except (OSError, KeyboardInterrupt):
+                if (manual_instructions and secret_path.is_file() and secret_path.samefile(stage / SECRETS_FILE)
+                        and not (config_path.is_file() and config_path.samefile(staged_config))):
+                    secret_path.unlink()
+                raise
+    except OSError as error:
+        raise InstallerError(f"Cannot write installation files in {directory}: {error.strerror}",
+                             "Check directory permissions and existing files before running init again.") from error
     say(f"\nWrote {config_path}")
-    if answers["secrets"]["arn"].startswith("TODO"):
-        say(write_secrets_file(directory, answers["name"], answers["aws"]["region"], values))
+    if manual_instructions:
+        say("\nCould not create the secret from here. Follow these manual steps.")
+        say(manual_instructions)
     say("\nNext: ./dial-install check")
 
 
 def write_secrets_file(directory: Path, name: str, region: str, values: dict | None = None) -> str:
     path = directory / SECRETS_FILE
-    if path.exists():
-        raise InstallerError(f"{path} already exists.", "Delete it first if you want fresh random values.")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as error:
+        raise InstallerError(f"{path} already exists.", "Keep the original file safe and use an empty directory.") from error
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
         json.dump(values or secrets_mod.generate(), stream, indent=2)
         stream.write("\n")
     return (
-        f"\nWrote {path} (permissions 600) with random values for every secret DIAL needs.\n"
+        f"\nWrote {SECRETS_FILE} (permissions 600) with random values for every secret DIAL needs.\n"
         "Create the secret in your AWS account:\n\n"
         f"  {secrets_mod.create_command(name, region, SECRETS_FILE)}\n\n"
         f"Then DELETE {SECRETS_FILE} and paste the ARN from the command output into dial.yaml (secrets.arn).\n"

@@ -20,7 +20,7 @@ working examples are in [examples/](../examples/).
 | `network.vpc_id`, `network.subnets.private/public` | none | For existing/shared VPCs. Two subnets in two zones each. |
 | `network.exposure` | `internal` | Load balancer scheme: `internal` or `public`. |
 | `network.allowed_cidrs` | `[0.0.0.0/0]` | Up to 5 source networks allowed to reach the load balancer (HTTPS, and HTTP for the redirect). |
-| `network.create_vpc_endpoints` | `true` for `create`, otherwise `false` | The wizard asks whether to create AWS service endpoints in a VPC you own. A new VPC without public subnets requires them. In a shared VPC the owner manages them. See [network prerequisites](PREREQUISITES.md#your-own-vpc-optional). |
+| `network.create_vpc_endpoints` | `true` for `create`, otherwise `false` | In your existing VPC, `true` reuses compatible customer endpoints and creates only the missing ones. Choose `false` when the network owner provides all connectivity. A new VPC without public subnets requires endpoints. A shared VPC leaves them to its owner. See [network prerequisites](PREREQUISITES.md#your-own-vpc-optional). |
 | `identity.provider` | `cognito` | `cognito` or `cognito-saml`. |
 | `identity.saml.*` | none | SAML uses `provider_name`, `metadata_url` (HTTPS) and `group_mapping`. Set `idp_signout` only if your IdP supports single logout. |
 | `identity.saml.group_mapping` | none | Map one or more DIAL levels to distinct external group names. See [SAML groups](#saml-groups). |
@@ -110,7 +110,7 @@ installation has no SAML trigger. See the [upgrade procedure](UPGRADE.md#release
 
 ## Models
 
-DIAL registers one model, with the stable id **`default.model`** and the display name **System Default Model**, served by an adapter that DIAL Admin shows as **AWS Private Bedrock**. Every
+DIAL registers one model with the stable id **`default.model`** and the display name **System Default Model**. Every
 component refers to that id; which Bedrock model answers is decided only by its endpoint, so you can change the model
 in one place without touching anything else.
 
@@ -129,8 +129,11 @@ The endpoint DIAL calls is `.../openai/deployments/<inference_profile>.<bedrock_
 With the shipped defaults that is `global.anthropic.claude-sonnet-5-5`. Enable access to that model in the Amazon Bedrock
 console of your account and region; the adapter's IAM role already allows Bedrock.
 
-The adapter name is the `adapters:` section of `installer.yaml` (`bedrock.display_name`). DIAL Core has no such setting: the
-installer sets it in DIAL Admin after the workloads are ready (a warning, never an error, if that step fails).
+On first import DIAL Admin generates an adapter ID and uses it as the display name. To give it a friendly label,
+sign in as **FULL_ADMIN**, open **Adapters** and select the entry for the internal Bedrock endpoint
+(`http://dial-bedrock.dial.svc.cluster.local/openai/deployments/` with the default release and namespace).
+Set **Display name** to **AWS Private Bedrock** and save. This is optional. Keep the ID and endpoint unchanged.
+The installer leaves adapter names alone on both installation and upgrade.
 
 To use another model, change `bedrock_model_id` (and `inference_profile` if needed) and run `./dial-install upgrade`.
 
@@ -155,9 +158,30 @@ balancers at the nodes (NodePort services, `target-type: instance`), runs the we
 host networking, keeps two system nodes, and leaves Container Insights off.
 
 With Cilium selected, the installer copies the agent and operator from ECR Public to your ECR before starting workers.
-If you override `sizing.node_groups.system`, specify `min: 2, desired: 2, max: 2` along with the instance type
-so the two Knative webhooks can run on different nodes.
+Overriding the system instance type alone preserves the Cilium defaults. Keep two system nodes for
+the Knative webhooks. The pod pool must cover the total desired node count at one block per node.
+Allow extra blocks for scaling and replacements. Check the printed instructions for the
+[private cluster handoff](INSTALL.md#continuing-with-a-private-cluster-api).
 The installer package includes the Cilium chart. See [image prerequisites](PREREQUISITES.md).
+
+## Network and capacity validation
+
+- For a new VPC, use IPv4 and a prefix between /16 and /22 with VPC CNI or between /16 and /24 with Cilium.
+  Keep the VPC, the EKS service range `172.20.0.0/16` and the Cilium pod pool separate.
+  Check connectivity with any peered networks separately. Endpoint interfaces and initial workers
+  need spare IPs in addition to the EKS control plane. Keep headroom for replacements and scaling.
+- Use a Kubernetes version compatible with the release's Cluster Autoscaler. Keep the core and system
+  groups running. With sleep/wake enabled, all groups must start with a nonzero desired size.
+- Set Aurora minimum capacity no higher than maximum capacity, in half-unit increments. Check that
+  the selected engine version supports the requested range in the installation region.
+
+## Existing resources
+
+`check` and `plan` verify the installation's stack tags, fixed resource names and the tags of images
+that will be mirrored. A name collision outside an owned stack requires review. An existing matching
+image can be reused. A different digest under the same destination tag blocks copying.
+If the installer still owns the endpoints stack, keep `network.create_vpc_endpoints: true`.
+Changing this flag does not transfer those resources to another owner.
 
 ## DIAL Desktop application
 

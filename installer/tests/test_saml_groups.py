@@ -4,7 +4,7 @@ import json
 import os
 from unittest import mock
 
-from helpers import Base, example, make_ctx, ok_json, resolved
+from helpers import Base, example, make_ctx, ok_json, owned_stack, resolved
 from dial_install import config, schema
 from dial_install.findings import blocking
 from dial_install.runner import Result
@@ -65,11 +65,11 @@ class SamlConfigurationTests(Base):
     @mock.patch("urllib.request.urlopen")
     def test_saml_preflight_requires_a_compatible_pool_without_upgrading_it(self, fetch):
         fetch.return_value.__enter__.return_value.status = 200
-        stack = ok_json({"Stacks": [{"Outputs": [{"OutputKey": "UserPoolId", "OutputValue": "us-east-1_pool"}]}]})
+        stack = ok_json({"Stacks": [owned_stack("identity", Outputs=[{"OutputKey": "UserPoolId", "OutputValue": "us-east-1_pool"}])]})
         absent = Result(254, "", "ValidationError: Stack with id acme-identity does not exist")
         denied = Result(254, "", "AccessDenied")
         for existing, pool, should_block in (
-            (absent, None, False), (ok_json({"Stacks": [{"StackStatus": "CREATE_IN_PROGRESS"}]}), None, True), (stack, denied, True),
+            (absent, None, False), (ok_json({"Stacks": [owned_stack("identity", "CREATE_IN_PROGRESS")]}), None, True), (stack, denied, True),
             (stack, ok_json({"UserPool": {"UserPoolTier": "LITE"}}), True),
             (stack, ok_json({"UserPool": {"UserPoolTier": "ESSENTIALS"}}), False),
             (stack, ok_json({"UserPool": {"UserPoolTier": "PLUS"}}), False),
@@ -87,7 +87,7 @@ class SamlConfigurationTests(Base):
 
     def test_switching_a_saml_stack_to_native_does_not_silently_keep_the_idp(self):
         for key in ("SAMLProviderName", "SAMLMetadataURL"):
-            stack = {"StackStatus": "UPDATE_COMPLETE", "Parameters": [{"ParameterKey": key, "ParameterValue": "old"}]}
+            stack = owned_stack("identity", "UPDATE_COMPLETE", Parameters=[{"ParameterKey": key, "ParameterValue": "old"}])
             ctx = make_ctx(responses={("aws", "cloudformation", "describe-stacks"): ok_json({"Stacks": [stack]})})
             findings = blocking(identity_module(ctx).check(ctx))
             self.assertIn("still has a SAML provider", findings[0].message)

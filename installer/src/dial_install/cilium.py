@@ -2,7 +2,7 @@
 
 The cluster is created in two CloudFormation phases (see modules/compute/eks):
 
-  1. control plane only, with no AWS VPC CNI and no nodes      -> `install()` puts Cilium on the empty cluster
+  1. control plane only, with no AWS VPC CNI and no nodes      -> stage images, then install from a shell with API access
   2. node groups and add-ons                                  -> nodes become Ready as soon as their agent starts
 
 Cilium here is a VXLAN overlay with its own pod range. Two things follow from that, and both are handled here:
@@ -104,14 +104,7 @@ def findings(ctx: Context) -> list[Finding]:
         except InstallerError as error:
             result.append(fail("cni", error.message, error.hint))
         return result
-    crane = mirror.crane_path(ctx) if not ctx.cloud.runner.dry_run else None
-    if crane:
-        for name, (source, _) in image_pairs(ctx).items():
-            digest = ctx.cloud.runner.run([crane, "digest", source], check=False).stdout.strip()
-            if not digest:
-                result.append(fail("cni", f"cannot read the Cilium {name} image {source}",
-                                   "The installer copies it into your ECR. Allow access to the source registry, or set "
-                                   "installer.cilium.images.<name>.source to a mirror you control."))
+    # Unpinned sources are resolved together with the destination tag in mirror.check_artifact_destinations.
     sources = ", ".join(sorted({spec["source"].split("/")[0] for spec in cfg["images"].values()}))
     result.append(ok("cni", f"the Cilium images are copied from {sources} into your ECR (not part of the Marketplace listing); "
                             "this machine needs access to that registry"))
@@ -122,22 +115,25 @@ def findings(ctx: Context) -> list[Finding]:
 def copy_images(ctx: Context, say: Say) -> tuple[int, int]:
     if "images" in ctx.release:
         return mirror.copy_artifacts(ctx, say, cilium=True)
-    return mirror.copy_pairs(ctx, list(image_pairs(ctx).values()), say)
+    if not ctx.cloud.runner.dry_run and not ctx.cache.get("cilium_digests"):
+        mirror.check_artifact_destinations(ctx)
+    return mirror.copy_pairs(ctx, list(image_pairs(ctx).values()), say, expected_digests=ctx.cache.get("cilium_digests"))
 
 
-def install(ctx: Context, say: Say) -> None:
+def prepare(ctx: Context, say: Say) -> None:
+    """Grant access and mirror both images where IAM and the source registry are reachable."""
     from .bootstrap import Bootstrap          # imported here: bootstrap imports this module
 
-    cloud = ctx.cloud
-    say("  Installing Cilium on the empty cluster")
-    principals = list(ctx.cfg["kubernetes"]["admin_arns"])
-    caller = None if cloud.runner.dry_run else ctx.caller_principal()
-    Bootstrap(ctx, say).grant_access(list(dict.fromkeys([*principals, *([caller] if caller else [])])))
-    cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", cloud.kube_context, write=True)
-
+    Bootstrap(ctx, say).grant_caller()
     copied, skipped = copy_images(ctx, say)
     say(f"    Cilium images: {copied} copied, {skipped} already present")
 
+
+def install(ctx: Context, say: Say) -> None:
+    """The cluster step only uses the bundled chart, the staged image references and the private EKS API."""
+    cloud = ctx.cloud
+    ctx.verify_cluster()
+    say("  Installing Cilium on the empty cluster")
     handle, path = tempfile.mkstemp(prefix="dial-cilium-", suffix=".yaml")
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
@@ -146,6 +142,16 @@ def install(ctx: Context, say: Say) -> None:
                    "--values", path, "--timeout", "10m", write=True, stream=True)
     finally:
         os.unlink(path)
+    if not cloud.runner.dry_run:
+        # The objects must exist before the nodes do. Their pods cannot be Ready yet.
+        refs = image_refs(ctx)
+        for resource, container, image in (("daemonset/cilium", "cilium-agent", refs["agent"]),
+                                           ("deployment/cilium-operator", "cilium-operator", refs["operator"])):
+            current = cloud.kubectl_json("-n", NAMESPACE, "get", resource)
+            containers = (current or {}).get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+            if not any(c.get("name") == container and c.get("image") == image for c in containers):
+                raise InstallerError(f"Cannot confirm the expected image for {resource}.",
+                                     "Check the Cilium Helm release in kube-system before starting workers.")
 
 
 # ---- platform changes ---------------------------------------------------------------------------------

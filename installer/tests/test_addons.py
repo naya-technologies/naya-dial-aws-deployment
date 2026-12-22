@@ -495,6 +495,7 @@ class RemoveTests(Base):
     def test_uninstall_of_the_platform_removes_the_add_on_releases_first(self):
         cluster = Cluster(addons_installed={"ai-brain": addon_values()})
         ctx = new_ctx(cluster)
+        ctx.cloud.runner.responses[("aws", "eks", "describe-cluster")] = ok_json({"cluster": {"name": ctx.cluster_name}})
         uninstall.Uninstaller(ctx, lambda _m: None).cluster_workloads()
         self.assertEqual(cluster.events[0], "helm uninstall dial-addon-ai-brain")
         calls = [c for c in ctx.cloud.runner.calls if c[:2] == ["helm", "uninstall"]]

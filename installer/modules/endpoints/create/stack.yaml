@@ -8,9 +8,12 @@ Parameters:
     Type: String
   PrivateSubnet2Id:
     Type: String
-  PrivateRouteTableIds:
-    Type: CommaDelimitedList
-    Description: Unique route tables of both private subnets for the S3 and DynamoDB gateways
+  S3RouteTableIds:
+    Type: String
+    Description: Comma-separated route tables for the managed S3 gateway. Empty when all are covered externally.
+  DynamoDBRouteTableIds:
+    Type: String
+    Description: Comma-separated route tables for the managed DynamoDB gateway. Empty when all are covered externally.
   KeepCognitoEndpoint:
     Type: String
     AllowedValues: ['true', 'false']
@@ -20,12 +23,47 @@ Parameters:
     Type: String
     Description: Security group that allows HTTPS from the cluster to the interface endpoints
 
+  # Pass an explicit decision on every update so a newly missing service can be added.
+  ManageEC2: {Type: String, AllowedValues: ['true', 'false']}
+  ManageECRApi: {Type: String, AllowedValues: ['true', 'false']}
+  ManageECRDkr: {Type: String, AllowedValues: ['true', 'false']}
+  ManageRDS: {Type: String, AllowedValues: ['true', 'false']}
+  ManageAutoScaling: {Type: String, AllowedValues: ['true', 'false']}
+  ManageSTS: {Type: String, AllowedValues: ['true', 'false']}
+  ManageEKS: {Type: String, AllowedValues: ['true', 'false']}
+  ManageEKSAuth: {Type: String, AllowedValues: ['true', 'false']}
+  ManageELB: {Type: String, AllowedValues: ['true', 'false']}
+  ManageLogs: {Type: String, AllowedValues: ['true', 'false']}
+  ManageBedrock: {Type: String, AllowedValues: ['true', 'false']}
+  ManageBedrockRuntime: {Type: String, AllowedValues: ['true', 'false']}
+  ManageSecretsManager: {Type: String, AllowedValues: ['true', 'false']}
+  ManageKMS: {Type: String, AllowedValues: ['true', 'false']}
+  ManageLicenseManager: {Type: String, AllowedValues: ['true', 'false']}
+
 Conditions:
+  ManageEC2Endpoint: !Equals [!Ref ManageEC2, 'true']
+  ManageECRApiEndpoint: !Equals [!Ref ManageECRApi, 'true']
+  ManageECRDkrEndpoint: !Equals [!Ref ManageECRDkr, 'true']
+  ManageRDSEndpoint: !Equals [!Ref ManageRDS, 'true']
+  ManageAutoScalingEndpoint: !Equals [!Ref ManageAutoScaling, 'true']
+  ManageSTSEndpoint: !Equals [!Ref ManageSTS, 'true']
+  ManageEKSEndpoint: !Equals [!Ref ManageEKS, 'true']
+  ManageEKSAuthEndpoint: !Equals [!Ref ManageEKSAuth, 'true']
+  ManageELBEndpoint: !Equals [!Ref ManageELB, 'true']
+  ManageLogsEndpoint: !Equals [!Ref ManageLogs, 'true']
+  ManageBedrockEndpoint: !Equals [!Ref ManageBedrock, 'true']
+  ManageBedrockRuntimeEndpoint: !Equals [!Ref ManageBedrockRuntime, 'true']
+  ManageSecretsManagerEndpoint: !Equals [!Ref ManageSecretsManager, 'true']
+  ManageKMSEndpoint: !Equals [!Ref ManageKMS, 'true']
+  ManageLicenseManagerEndpoint: !Equals [!Ref ManageLicenseManager, 'true']
+  ManageS3Endpoint: !Not [!Equals [!Ref S3RouteTableIds, '']]
+  ManageDynamoDBEndpoint: !Not [!Equals [!Ref DynamoDBRouteTableIds, '']]
   HasCognitoEndpoint: !Equals [!Ref KeepCognitoEndpoint, 'true']
 
 Resources:
   # Needed by EKS nodes and the load balancer controller.
   EC2Endpoint:
+    Condition: ManageEC2Endpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -36,6 +74,7 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
   ECRApiEndpoint:
+    Condition: ManageECRApiEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -46,6 +85,7 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
   ECRDkrEndpoint:
+    Condition: ManageECRDkrEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -56,23 +96,26 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
   S3Endpoint:
+    Condition: ManageS3Endpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
       ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
       VpcEndpointType: Gateway
-      RouteTableIds: !Ref PrivateRouteTableIds
+      RouteTableIds: !Split [',', !Ref S3RouteTableIds]
 
   # Needed by the sleep / wake worker Lambda (it runs in the VPC): its lock table, the database and the node groups' scaling groups.
   DynamoDBEndpoint:
+    Condition: ManageDynamoDBEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
       ServiceName: !Sub 'com.amazonaws.${AWS::Region}.dynamodb'
       VpcEndpointType: Gateway
-      RouteTableIds: !Ref PrivateRouteTableIds
+      RouteTableIds: !Split [',', !Ref DynamoDBRouteTableIds]
 
   RDSEndpoint:
+    Condition: ManageRDSEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -83,6 +126,7 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
   AutoScalingEndpoint:
+    Condition: ManageAutoScalingEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -93,6 +137,7 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
   STSEndpoint:
+    Condition: ManageSTSEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -103,6 +148,7 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
   EKSEndpoint:
+    Condition: ManageEKSEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -113,6 +159,7 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
   EKSAuthEndpoint:
+    Condition: ManageEKSAuthEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -123,6 +170,7 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
   LicenseManagerEndpoint:
+    Condition: ManageLicenseManagerEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -133,6 +181,7 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
   ELBEndpoint:
+    Condition: ManageELBEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -156,6 +205,7 @@ Resources:
 
   # Needed by the DIAL workloads at runtime.
   LogsEndpoint:
+    Condition: ManageLogsEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -166,6 +216,7 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
   BedrockEndpoint:
+    Condition: ManageBedrockEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -176,6 +227,7 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
   BedrockRuntimeEndpoint:
+    Condition: ManageBedrockRuntimeEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -186,6 +238,7 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
   SecretsManagerEndpoint:
+    Condition: ManageSecretsManagerEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId
@@ -196,6 +249,7 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroupId]
 
   KMSEndpoint:
+    Condition: ManageKMSEndpoint
     Type: AWS::EC2::VPCEndpoint
     Properties:
       VpcId: !Ref VPCId

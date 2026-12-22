@@ -81,9 +81,3 @@ application_types:
     configuration_endpoint: false
     append_properties_header: true
     assistant_attachments: false
-
-# Names DIAL Admin shows for the adapters (one per component that serves models). Core has no such setting.
-adapters:
-  bedrock:
-    display_name: AWS Private Bedrock
-

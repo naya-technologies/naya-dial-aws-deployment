@@ -4,9 +4,10 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from helpers import Base, RELEASE
-from dial_install import config, secrets, wizard
+from dial_install import cli, config, releases, secrets, wizard
 from dial_install.errors import InstallerError
 
 
@@ -60,6 +61,10 @@ class WizardTests(Base):
     def run_wizard(self, answers):
         self.prompts, self.messages = [], []
         return wizard.Wizard(ask=scripted(answers, self.prompts), say=self.messages.append).run()
+
+    def init_answers(self, secret=""):
+        return self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
+                                "1", *NEW_VPC, "1", "1", "y", "n", "n", "y", "", secret])
 
     def test_simple_flow(self):
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
@@ -180,6 +185,30 @@ class WizardTests(Base):
         cfg = config.resolve(config.load(self.write(wizard.render_config(named))), RELEASE)
         self.assertEqual(cfg["identity"]["groups"], {"user": "dial-users", "developer": "dial-devs", "admin": "FULL_ADMIN"})
 
+    def test_yaml_words_and_numeric_groups_remain_strings_through_init(self):
+        group = 'מחלקה #1: "R&D" 📚'
+        answers = self.run_wizard(["no", "us-east-1", "2026.10.4", "dial.acme.example", "", CERT, "1", *NEW_VPC,
+                                   "2", "YES", "https://idp.example/metadata#part", "", group, "", "",
+                                   "1", "", "", "", "", "n", "on", "001", ""])
+        with tempfile.TemporaryDirectory() as directory:
+            create = mock.Mock(return_value=SECRET)
+            wizard.write_outputs(answers, Path(directory), self.messages.append, create)
+            raw = config.load(Path(directory) / "dial.yaml")
+            self.assertEqual(create.call_args.args[:2], ("no", "us-east-1"))
+            self.assertEqual(raw["name"], "no")
+            self.assertEqual(raw["identity"]["groups"], {"user": "on", "developer": "001"})
+            self.assertEqual(raw["identity"]["saml"]["provider_name"], "YES")
+            self.assertEqual(raw["identity"]["saml"]["group_mapping"], {"user": group})
+            self.assertEqual(raw["secrets"]["arn"], SECRET)
+
+    def test_custom_host_text_cannot_change_yaml_settings(self):
+        answers = self.init_answers()
+        host = 'chat.dial.acme.example # comment\nfeatures: {desktop_app: true}'
+        answers["domain"]["hosts"] = {"chat": host}
+        raw = config.load_yaml(self.write(wizard.render_config(answers)))
+        self.assertEqual(raw["domain"]["hosts"]["chat"], host)
+        self.assertNotIn("features", raw)
+
     def test_blank_secret_arn_leaves_a_todo_that_check_refuses(self):
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "y", "n", "n", "y", "", ""])
         path = self.write(wizard.render_config(answers))
@@ -240,11 +269,46 @@ class WizardTests(Base):
         cfg = config.resolve(config.load(self.write(wizard.render_config(answers))), RELEASE)
         self.assertEqual(config.semantic_errors(cfg), [])
 
-    def test_subnets_are_public_only_with_a_route_to_an_internet_gateway(self):
-        subnets = [{"SubnetId": s, "AvailabilityZone": "a", "CidrBlock": "c", "AvailableIpAddressCount": 1} for s in ("s1", "s2")]
+    def test_vpc_subnet_and_https_cidrs_are_reasked_before_accepting_ipv4_ranges(self):
+        queue = ["1", "::/0", "10.0.0.0/8", "10.0.0.0/16", "n", "n",
+                 "2001:db8::/64", "10.0.1.0/29", "10.0.1.0/24", "10.0.2.0/24",
+                 "::/0", "10.0.0.0/8,2001:db8::/64", "10.0.0.1", "10.0.0.0/8"]
+        network = wizard.Wizard(ask=scripted(queue), say=lambda _: None)._network()
+        self.assertEqual(network["cidr"], "10.0.0.0/16")
+        self.assertEqual(network["subnet_cidrs"], {"private": ["10.0.1.0/24", "10.0.2.0/24"]})
+        self.assertEqual(network["allowed_cidrs"], ["10.0.0.0/8"])
+
+    def test_manual_subnets_are_distinct_and_an_invalid_endpoint_answer_is_reasked(self):
+        queue = ["2", "vpc-0abc", "subnet-1,subnet-1", "subnet-1,subnet-2",
+                 "subnet-3", "subnet-1,subnet-3", "subnet-3,subnet-xx", "subnet-3,subnet-4", "ye", "Yes", "1", ""]
+        network = wizard.Wizard(ask=scripted(queue), say=lambda _: None)._network()
+        self.assertEqual(network["subnets"], {"private": ["subnet-1", "subnet-2"], "public": ["subnet-3", "subnet-4"]})
+        self.assertTrue(network["create_vpc_endpoints"])
+        self.assertEqual(network["exposure"], "internal")
+
+    def test_only_active_default_igw_routes_are_proposed_for_public_subnets(self):
+        subnets = [{"SubnetId": f"subnet-{i}", "AvailabilityZone": "a", "CidrBlock": f"10.0.{i}.0/24",
+                    "State": "available", "AvailableIpAddressCount": 10} for i in range(6)]
+        del subnets[4]["CidrBlock"]  # IPv6-only subnet
+        subnets[5]["State"] = "pending"
+        route = {"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-1", "State": "active"}
         tables = [{"Associations": [{"Main": True}], "Routes": [{"GatewayId": "local"}]},
-                  {"Associations": [{"SubnetId": "s2"}], "Routes": [{"GatewayId": "igw-1"}]}]
-        self.assertEqual([s["public"] for s in wizard.classify_subnets(subnets, tables)], [False, True])
+                  {"Associations": [{"SubnetId": "subnet-1"}], "Routes": [route]},
+                  {"Associations": [{"SubnetId": "subnet-2"}], "Routes": [{**route, "State": "blackhole"}]},
+                  {"Associations": [{"SubnetId": "subnet-3"}], "Routes": [{**route, "DestinationCidrBlock": "10.0.0.0/8"}]}]
+        found = wizard.classify_subnets(subnets, tables)
+        self.assertEqual([(s["id"], s["public"]) for s in found], [("subnet-0", False), ("subnet-1", True), ("subnet-3", False)])
+
+    def test_subnet_overrides_must_match_the_inspected_vpc_kind_and_zones(self):
+        found = [{"id": f"subnet-{i}", "zone": zone, "cidr": "10.0.0.0/24", "public": i >= 3, "free": 100, "name": ""}
+                 for i, zone in enumerate(("a", "a", "b", "a", "b"))]
+        queue = ["2", "vpc-0abc", "subnet-0,subnet-1", "subnet-0,subnet-f", "subnet-0,subnet-4", "subnet-1,subnet-2",
+                 "subnet-0,subnet-3", "", "", "2", ""]
+        network = wizard.Wizard(ask=scripted(queue), say=lambda _: None, inspect_vpc=lambda *_: found)._network()
+        self.assertEqual(network["subnets"], {"private": ["subnet-1", "subnet-2"], "public": ["subnet-3", "subnet-4"]})
+        self.assertEqual(network["exposure"], "public")
+        with self.assertRaisesRegex(InstallerError, "two Availability Zones"):
+            wizard.Wizard(ask=scripted(["2", "vpc-0abc"]), say=lambda _: None, inspect_vpc=lambda *_: found[:2])._network()
 
     def test_existing_vpc_is_read_and_questions_follow(self):
         def subnet(n, zone, public):
@@ -262,6 +326,7 @@ class WizardTests(Base):
             network = asked._network()
             self.assertEqual(len(prompts), len(queue))
             self.assertIn("Create VPC endpoints", " ".join(prompts))
+            self.assertIn("reuse working customer endpoints and create only the missing ones", " ".join(said))
             self.assertEqual(network["create_vpc_endpoints"], endpoints)
             self.assertEqual(network["subnets"]["private"], ["subnet-0a", "subnet-0b"])
             self.assertEqual(network["exposure"], exposure)
@@ -275,15 +340,147 @@ class WizardTests(Base):
         self.assertEqual(wizard._flows_backend_host("h-flows.example.org"), "h-flows-core.example.org")
 
     def test_init_creates_the_secret_itself(self):
-        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
-                                   "1", *NEW_VPC, "1", "1", "y", "n", "n", "y", "", ""])
+        answers = self.init_answers()
         with tempfile.TemporaryDirectory() as directory:
             seen = []
             wizard.write_outputs(answers, Path(directory), lambda *_: None,
-                                 lambda name, region, values: seen.append(values) or "arn:aws:secretsmanager:us-east-1:1:secret:dial/acme-x")
+                                 lambda name, region, values: seen.append(values) or SECRET)
             self.assertEqual(len(seen), 1)
             self.assertFalse((Path(directory) / "dial-secrets.json").exists())
-            self.assertIn("arn:aws:secretsmanager", (Path(directory) / "dial.yaml").read_text())
+            self.assertEqual(config.load(Path(directory) / "dial.yaml")["secrets"]["arn"], SECRET)
+
+    def test_init_checks_rendered_yaml_and_semantics_before_any_write(self):
+        answers = self.init_answers()
+        valid = wizard.render_config(answers)
+        for rendered, message in (
+            (valid.replace('name: "acme"', "name: no"), "name: must be of type string"),
+            (valid + "\ninvalid: [", "valid YAML"),
+            (valid.replace(CERT, CERT.replace("us-east-1", "eu-west-1")), "domain.certificate_arn"),
+            (valid + "\nidentity:\n  groups:\n    user: admin", "identity.groups.user"),
+        ):
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as directory:
+                create = mock.Mock()
+                with mock.patch.object(wizard, "render_config", return_value=rendered), \
+                        mock.patch.object(tempfile, "TemporaryDirectory") as stage, \
+                        self.assertRaisesRegex(InstallerError, message):
+                    wizard.write_outputs(answers, Path(directory), self.messages.append, create)
+                stage.assert_not_called()
+                create.assert_not_called()
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_init_validates_existing_and_returned_secret_arns(self):
+        for supplied in ("TODO: invalid", "bad-arn", SECRET.replace("us-east-1", "eu-west-1"), ""):
+            with self.subTest(supplied=supplied), tempfile.TemporaryDirectory() as directory:
+                answers = self.init_answers(supplied)
+                create = mock.Mock(return_value=SECRET.replace("us-east-1", "eu-west-1"))
+                with self.assertRaisesRegex(InstallerError, "secrets.arn"):
+                    wizard.write_outputs(answers, Path(directory), self.messages.append, create)
+                self.assertEqual(create.call_count, 0 if supplied else 1)
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_init_uses_the_manifest_of_the_selected_unbundled_version(self):
+        answers = self.init_answers()
+        answers["release"] = "2027.1.2"
+        manifest = {"release": answers["release"], "database": {"min_capacity": 8, "max_capacity": 1, "engine_version": "15.13"},
+                    "kubernetes": {"default_version": "1.35"}}
+
+        def questionnaire(check_release, inspect_vpc):
+            self.assertIsNone(check_release(answers["aws"]["region"], answers["release"]))
+            return mock.Mock(run=lambda: answers)
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(Path, "cwd", return_value=Path(directory)), \
+                mock.patch.object(wizard, "Wizard", side_effect=questionnaire), \
+                mock.patch.object(releases, "fetch_from_chart", return_value=manifest) as fetch, \
+                mock.patch.object(wizard, "create_secret_in_aws") as create:
+            with self.assertRaisesRegex(InstallerError, "database.min_capacity"):
+                cli._init(None)
+            fetch.assert_called_once()
+            create.assert_not_called()
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_unavailable_unbundled_version_keeps_the_explicit_choice_and_checks_known_settings(self):
+        answers = self.init_answers(SECRET)
+        answers["release"] = "2027.1.2"
+        with tempfile.TemporaryDirectory() as directory:
+            answers["groups"] = {"user": "admin"}
+            with self.assertRaisesRegex(InstallerError, "identity.groups.user"):
+                wizard.write_outputs(answers, Path(directory), self.messages.append)
+            del answers["groups"]
+            wizard.write_outputs(answers, Path(directory), self.messages.append)
+            self.assertEqual(config.load(Path(directory) / "dial.yaml")["release"], "2027.1.2")
+            self.assertIn("Release manifest unavailable", " ".join(self.messages))
+
+    def test_init_checks_both_targets_before_requesting_a_secret_including_broken_symlinks(self):
+        for target in ("dial.yaml", wizard.SECRETS_FILE):
+            for symlink in (False, True):
+                with self.subTest(target=target, symlink=symlink), tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / target
+                    if symlink:
+                        path.symlink_to("missing")
+                    else:
+                        path.write_text("keep")
+                    answers = self.init_answers()
+                    create = mock.Mock(return_value=SECRET)
+                    with self.assertRaisesRegex(InstallerError, "already exists"):
+                        wizard.write_outputs(answers, Path(directory), self.messages.append, create)
+                    create.assert_not_called()
+                    self.assertEqual(list(Path(directory).iterdir()), [path])
+                    self.assertEqual(os.readlink(path) if symlink else path.read_text(), "missing" if symlink else "keep")
+
+    def test_existing_arn_does_not_use_or_touch_a_local_secret_file(self):
+        answers = self.init_answers(SECRET)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / wizard.SECRETS_FILE
+            path.write_text("keep")
+            create = mock.Mock()
+            wizard.write_outputs(answers, Path(directory), self.messages.append, create)
+            create.assert_not_called()
+            self.assertEqual(path.read_text(), "keep")
+            self.assertEqual(config.load(Path(directory) / "dial.yaml")["secrets"]["arn"], SECRET)
+
+    def test_manual_fallback_publishes_the_same_values_privately_and_leaves_an_explicit_todo(self):
+        answers = self.init_answers()
+        with tempfile.TemporaryDirectory() as directory:
+            create = mock.Mock(return_value=None)
+            wizard.write_outputs(answers, Path(directory), self.messages.append, create)
+            path = Path(directory) / wizard.SECRETS_FILE
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            values = json.loads(path.read_text())
+            self.assertEqual(values, create.call_args.args[2])
+            self.assertFalse(any(v in " ".join(self.messages) for v in values.values()))
+            self.assertIn("aws secretsmanager create-secret", " ".join(self.messages))
+            with self.assertRaisesRegex(InstallerError, "secrets.arn"):
+                config.load(Path(directory) / "dial.yaml")
+
+    def test_collision_during_secret_creation_never_overwrites_or_leaves_half_the_fallback(self):
+        for target in ("dial.yaml", wizard.SECRETS_FILE):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / target
+
+                def race(*_):
+                    path.write_text("keep")
+
+                answers = self.init_answers()
+                with self.assertRaisesRegex(InstallerError, "Cannot write"):
+                    wizard.write_outputs(answers, Path(directory), self.messages.append, race)
+                self.assertEqual(list(Path(directory).iterdir()), [path])
+                self.assertEqual(path.read_text(), "keep")
+                self.assertNotIn("Wrote ", " ".join(self.messages))
+
+    def test_interrupted_fallback_keeps_only_a_complete_pair(self):
+        link = os.link
+        for stop_after in (wizard.SECRETS_FILE, "dial.yaml"):
+            with self.subTest(stop_after=stop_after), tempfile.TemporaryDirectory() as directory:
+                def interrupt(source, target):
+                    link(source, target)
+                    if target.name == stop_after:
+                        raise KeyboardInterrupt
+
+                answers = self.init_answers()
+                with mock.patch.object(os, "link", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                    wizard.write_outputs(answers, Path(directory), self.messages.append)
+                expected = {"dial.yaml", wizard.SECRETS_FILE} if stop_after == "dial.yaml" else set()
+                self.assertEqual({p.name for p in Path(directory).iterdir()}, expected)
 
     def test_reasks_on_bad_input(self):
         answers = self.run_wizard(["BAD NAME", "acme", "us-east-1", "2026.10.4", "nodomain", "dial.acme.example", "y", "bad-arn", CERT,

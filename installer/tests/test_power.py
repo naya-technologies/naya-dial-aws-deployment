@@ -74,7 +74,7 @@ class Env:
     def describe_stack(self, argv):
         name = argv[argv.index("--stack-name") + 1]
         if name not in self.stacks:
-            return Result(255, "", "does not exist")
+            return Result(255, "", "ValidationError: Stack does not exist")
         return ok_json({"Stacks": [{"StackStatus": "CREATE_COMPLETE", **self.stacks[name]}]})
 
     def deploy(self, argv):
@@ -83,7 +83,8 @@ class Env:
         outputs = [{"OutputKey": "ArtifactBucketName", "OutputValue": "acme-sleep-wake-artifacts-123456789012-us-east-1"}] \
             if name.endswith("-artifacts") else []
         self.stacks[name] = {"Parameters": [{"ParameterKey": k, "ParameterValue": v} for k, v in params.items()], "Outputs": outputs,
-                             "Tags": [{"Key": "dial-install:component", "Value": "sleep-wake"}]}
+                             "Tags": [{"Key": "dial-install:component", "Value": "sleep-wake"},
+                                      {"Key": "dial-install:installation", "Value": "acme"}]}
         self.events.append(f"deploy {name}")
         self.last_deploy = argv
         return Result(0)
@@ -160,7 +161,8 @@ class NetworkModeTests(Base):
 
     def mode(self, responses=None, **sections):
         cfg = resolved(**sections)
-        ctx = make_ctx(cfg=cfg, responses=responses or {})
+        ctx = make_ctx(cfg=cfg, responses={("aws", "cloudformation", "describe-stacks"):
+                                          Result(254, "", "ValidationError: Stack does not exist"), **(responses or {})})
         return power.network_mode(ctx), power.findings(ctx), ctx
 
     def existing(self, **network):
@@ -257,6 +259,10 @@ class ConfigTests(Base):
     def config(self, env=None, cfg=None):
         return power.build_config(new_ctx(env or Env(), cfg=cfg), "bucket")
 
+    def test_missing_core_group_is_an_actionable_failure(self):
+        with self.assertRaisesRegex(InstallerError, "core node group"):
+            self.config(Env(groups={"acme-cluster-dynamic": 2}))
+
     def test_every_key_the_worker_reads_is_there(self):
         config = self.config()
         code = (ASSETS / "handler.py").read_text()
@@ -342,6 +348,16 @@ class RbacTests(Base):
 
 
 class DeployTests(Base):
+    def test_resume_cannot_overwrite_someone_elses_finalization_stacks(self):
+        for name in ("acme-sleep-wake", "acme-sleep-wake-artifacts"):
+            with self.subTest(name=name):
+                env = Env(stacks={name: {"Tags": [{"Key": "dial-install:installation", "Value": "other"},
+                                                 {"Key": "dial-install:component", "Value": "sleep-wake"}]}})
+                ctx = new_ctx(env)
+                with self.assertRaisesRegex(InstallerError, "belongs"):
+                    power.deploy(ctx, lambda _: None)
+                self.assertFalse(ctx.cloud.runner.writes)
+
     def test_a_new_installation_gets_everything_in_order(self):
         env = Env()
         ctx = new_ctx(env)

@@ -57,12 +57,18 @@ New clusters have a **private EKS API** even when the application load balancer 
 Make sure you can [continue from inside the VPC](#continuing-with-a-private-cluster-api)
 or a connected network. To enable public API access explicitly, set `kubernetes.public_endpoint: true` in `dial.yaml`.
 
-**Cilium** installs before the first worker starts. With a private API, run `apply` from a network that
-can reach both the cluster and the AWS services and registries used by the installer. The normal
-CloudShell handoff for Amazon VPC CNI happens after this step.
+**Cilium** installs before the first worker starts. For private EKS, the installer first creates
+the control plane, grants access and stages the Cilium images. If this shell cannot reach Kubernetes,
+follow the printed instructions inside the VPC. The installer applies the bundled Cilium chart and
+checks the agent and operator images before returning to the outside shell for node creation.
+Use the same command in a connected shell if both networks are reachable there.
 
 The wizard asks whether to create VPC endpoints for AWS services when your account owns the VPC
-and you have a choice. Choose **No** if your network team already provides these endpoints.
+and you have a choice. For an existing VPC, choose **Yes** if the installer should complete a partial set.
+It checks the endpoints that are already available and creates only what is missing. For example, if your
+network team supplies S3, STS and both ECR interfaces, the installer can add Bedrock without changing them.
+Review the services and route tables in `./dial-install plan`. Choose **No** to leave all connectivity
+to your network team. An incompatible endpoint must be fixed by its owner before you proceed.
 For a new VPC without public subnets, the installer creates the endpoints automatically.
 For a shared VPC, the network owner provides access. The Cognito sign-in domain still needs outbound HTTPS.
 
@@ -178,8 +184,14 @@ from your ordinary CloudShell (infrastructure, copying the images), then prints 
        aws s3 cp s3://dial-storage-.../dial-install.tar.gz . && tar xzf dial-install.tar.gz && cd dial-install && ./dial-install apply
 ```
 
-That CloudShell needs no internet: everything it needs was put in your installation's S3 bucket. When it is done it tells you to go back
-to the ordinary CloudShell and run `./dial-install apply` once more to finish. `upgrade` and `add-ons` work the same way.
+S3 supplies the installer, configuration and chart. The VPC shell still needs DNS and HTTPS access
+to STS, S3, the regional EKS service, the cluster API, Secrets Manager and the regional Cognito API
+(`cognito-idp.<region>.amazonaws.com`). Allow `cognito-idp:DescribeUserPoolClient` for the installer.
+The browser also needs the sign-in domain and a route to the SAML provider when applicable.
+
+Use the commands printed at each handoff. With Cilium, the first VPC visit prepares networking.
+The next visit installs the platform and verifies the workers. A handoff message indicates a pending
+stage even if the command exits successfully. Complete the last step in the ordinary CloudShell.
 
 ## A new CloudShell
 
@@ -189,13 +201,26 @@ and asks to use it.
 
 ## Running `apply` again
 
-You never have to say whether the installation is new. `./dial-install apply` looks at AWS and decides:
+Run `./dial-install apply` again with the same account, region, installer, release and configuration.
+After the storage stack is ready, the installer saves progress in the installation bucket. It checks
+the saved settings before skipping completed stages. It retries an interrupted stage, including image
+copy and cluster access setup. It waits for ongoing stack updates and stops on ownership conflicts.
 
-1. **Nothing exists yet:** a new installation, as usual (it asks before creating anything).
-2. **An installation was stopped in the middle** (logout, an error you fixed, the closed-network hand-over): it says so and carries on
-   from where it stopped, with no questions. A stack CloudFormation is still creating is waited for.
-3. **The installation is complete:** it says so and lists what you can do next (`status`, `upgrade`, `upgrade --with-infra`,
-   `add-ons list`, `sleep` / `wake`, `uninstall`). It changes nothing.
+If you stopped before progress was saved, an existing stack alone does not authorize an update.
+Review the plan and confirm the operation. If all stacks exist, progress is missing and the private
+cluster API is unreachable, check the release from a connected shell first. Use `apply --continue`
+only if you need to repeat preparation and hand it over to the VPC. This still requires confirmation.
+The installer checks Helm before installing the platform. A deployed release is left in place.
+
+If you are switching shells, follow the printed instructions. The file may move, but the resolved
+configuration must match. The return command restores the original arguments, including the profile
+and configuration path. A renewed session of the same IAM role can resume. If a different identity
+would receive cluster-admin on a retry, the installer asks for explicit approval even with `--yes`.
+Use the original role if the new identity should not be granted access.
+Before making changes in Kubernetes, the installer verifies the saved cluster ARN and API endpoint.
+If the saved record is unreadable or belongs to another configuration, resolve the discrepancy before retrying.
+For an interrupted installation made with an earlier package that did not record the settings,
+use that package with the exact original command and unchanged configuration.
 
 ## If CloudShell logs you out in the middle
 
@@ -206,7 +231,7 @@ asked to create. Open CloudShell again, go to the installer folder and run:
 ./dial-install apply --continue
 ```
 
-It shows what is done and what is still running, waits for it, and carries on until everything is finished, without asking questions.
+It shows what is done and which stage to run next. Adding `--continue` leaves saved progress intact.
 In `~/.dial-install/logs/`, `install.log` keeps what the screen showed and `install-detail.log` keeps every detail (for debugging).
 
 ## If something fails

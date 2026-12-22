@@ -1,5 +1,5 @@
 slot: endpoints
 providers: [create]
-description: VPC endpoints for the AWS services DIAL uses (needed when private subnets have no route to the internet).
+description: Create missing AWS service endpoints and keep installer-managed ones. Customer endpoints stay with their owner.
 requires: [network]
 provides: []

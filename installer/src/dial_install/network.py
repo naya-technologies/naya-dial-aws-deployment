@@ -4,8 +4,19 @@ from __future__ import annotations
 
 from functools import cached_property
 
+from . import config
 from .context import Context
 from .errors import InstallerError
+from .findings import warn
+
+MIN_FREE_IPS = 64
+
+
+def pod_ip_warnings(ctx: Context, subnet: str, free: int) -> list:
+    if ctx.cfg["kubernetes"]["cni"] != "vpc-cni" or free >= MIN_FREE_IPS:
+        return []
+    return [warn("network", f"private subnet {subnet} has only {free} free IP addresses",
+                 f"VPC CNI pods use VPC IPs. Aim for at least {MIN_FREE_IPS} free per subnet.")]
 
 
 def _pick_two(subnets: dict, ids: list[str], kind: str) -> list[dict]:
@@ -18,7 +29,7 @@ def _pick_two(subnets: dict, ids: list[str], kind: str) -> list[dict]:
     return list(chosen.values())[:2]
 
 
-def _associated_table(subnet: dict, tables: list[dict]) -> dict:
+def associated_table(subnet: dict, tables: list[dict]) -> dict:
     """Only fall back to the VPC main table when there is no explicit association."""
     subnet_id = subnet["SubnetId"]
     pairs = [(table, a) for table in tables for a in table.get("Associations", [])]
@@ -57,13 +68,25 @@ class Vpc:
         self.private = _pick_two(subnets, private, "private")
         self.public = _pick_two(subnets, public, "public") if public else []
 
+        # The pod and Service ranges must also avoid secondary VPC ranges. Shared
+        # VPC participants may only see the ranges of the selected subnets.
+        ranges = [vpcs[0].get("CidrBlock")]
+        ranges.extend(a.get("CidrBlock") for a in vpcs[0].get("CidrBlockAssociationSet", [])
+                      if a.get("CidrBlockState", {}).get("State") not in ("failed", "disassociated"))
+        ranges.extend(s.get("CidrBlock") for s in self.private + self.public)
+        self.cidrs = tuple(dict.fromkeys(cidr for cidr in ranges if cidr))
+        for cidr in self.cidrs:
+            problems = config.vpc_cidr_problems(ctx.cfg["kubernetes"], cidr)
+            if problems:
+                raise InstallerError(f"VPC {self.id} ({cidr}): " + "; ".join(problems))
+
         data = ctx.cloud.aws_json("ec2", "describe-route-tables", "--filters", self.filter)
         tables = (data or {}).get("RouteTables", [])
         if not tables:
             raise InstallerError(f"Cannot read route tables for {vpc_id}.", "Check ec2:DescribeRouteTables access.")
         self.tables = {}
         for subnet in self.private + self.public:
-            table = _associated_table(subnet, tables)
+            table = associated_table(subnet, tables)
             if table.get("VpcId") != self.id or table.get("OwnerId") != self.owner:
                 raise InstallerError(f"Route table {table['RouteTableId']} does not belong to {vpc_id} and its owner.")
             self.tables[subnet["SubnetId"]] = table

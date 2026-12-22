@@ -33,9 +33,9 @@ from typing import Callable
 
 import yaml
 
-from . import ROOT, __version__, endpoints
+from . import ROOT, __version__, endpoints, infra
 from .context import Context
-from .errors import CommandError, InstallerError
+from .errors import CommandError, InstallerError, SessionExpired
 from .network import inspect_vpc
 
 ASSETS = ROOT / "assets" / "power"
@@ -113,6 +113,13 @@ def findings(ctx: Context) -> list:
     from .findings import fail, ok, warn
     if not enabled(ctx):
         return []
+    try:
+        for name in (artifacts_stack(ctx), control_stack(ctx)):
+            infra.owned_stack(ctx, name, component="sleep-wake")
+    except SessionExpired:
+        raise
+    except InstallerError as error:
+        return [fail("sleep-wake", error.message, error.hint)]
     choice = ctx.cfg.get("power", {}).get("lambda_network", "auto")
     reaches, why = vpc_reaches_aws(ctx) if choice != "public" else (False, "chosen")
     public_api = ctx.cfg["kubernetes"]["public_endpoint"]
@@ -253,7 +260,10 @@ def build_config(ctx: Context, bucket: str) -> dict:
     if autoscaler:
         spec = ctx.cloud.kubectl_json("-n", "kube-system", "get", "deployment", autoscaler) or {}
         autoscaler_replicas = max(1, int(spec.get("spec", {}).get("replicas", 1) or 1))
-    core = next(g["name"] for g in groups if g["role"] == "core")
+    core = next((g["name"] for g in groups if g["role"] == "core"), None)
+    if not core:
+        raise InstallerError(f"Cannot find the core node group of {ctx.cluster_name}.",
+                             "Verify the cluster and its managed node groups before resuming.")
     dynamic = [g["name"] for g in groups if g["role"] == "dynamic"]
     network = ctx.outputs["network"]
     database = f"{ctx.name}-db"
@@ -351,6 +361,7 @@ def _stack(ctx: Context, name: str) -> dict | None:
 
 
 def _deploy_stack(ctx: Context, stack: str, template: Path, params: dict, capabilities: tuple[str, ...] = ()) -> None:
+    infra.owned_stack(ctx, stack, component="sleep-wake")
     try:
         ctx.cloud.aws("cloudformation", "deploy", "--stack-name", stack, "--template-file", str(template),
                       "--no-fail-on-empty-changeset", *(["--capabilities", *capabilities] if capabilities else []),
@@ -431,8 +442,10 @@ def deploy(ctx: Context, say: Say, config: dict | None = None) -> None:
     if not enabled(ctx):
         return
     say("\nSleep / wake control")
+    # Finalization can resume in a new shell. Check both names before the first write.
+    infra.owned_stack(ctx, control_stack(ctx), component="sleep-wake")
     _deploy_stack(ctx, artifacts_stack(ctx), ASSETS / "artifacts.yaml", {"ResourcePrefix": ctx.name})
-    stack = _stack(ctx, artifacts_stack(ctx)) or {}
+    stack = infra.owned_stack(ctx, artifacts_stack(ctx), component="sleep-wake") or {}
     bucket = next((o["OutputValue"] for o in stack.get("Outputs", []) if o["OutputKey"] == "ArtifactBucketName"), artifacts_bucket(ctx))
     if ctx.cloud.runner.dry_run and not stack:
         say("  (dry run: the configuration is built from the live cluster when it exists)")
@@ -448,7 +461,7 @@ def deploy(ctx: Context, say: Say, config: dict | None = None) -> None:
     _upload(ctx, bucket, config_key, body)
     params = control_parameters(ctx, bucket, prefix, config_key, config_hash, config["eks"]["nodeGroups"])
 
-    current = _stack(ctx, control_stack(ctx))
+    current = infra.owned_stack(ctx, control_stack(ctx), component="sleep-wake")
     active = next((p["ParameterValue"] for p in (current or {}).get("Parameters", []) if p["ParameterKey"] == "ConfigHash"), None)
     if current and active and active != config_hash:
         _refresh(ctx, params, active, config_hash, say)

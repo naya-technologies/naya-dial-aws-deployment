@@ -18,6 +18,7 @@ The progress object may contain the initial administrator's temporary password u
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -32,7 +33,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import ROOT, config
-from .errors import InstallerError
+from .errors import InstallerError, SessionExpired, is_session_problem
 from .cloud import Cloud
 from .context import Context
 
@@ -65,12 +66,16 @@ def _put(ctx: Context, name: str, body: bytes) -> None:
         os.unlink(path)
 
 
-def _get(cloud: Cloud, bucket_: str, object_key: str) -> bytes | None:
+def _get(cloud: Cloud, bucket_: str, object_key: str, *, strict: bool = False) -> bytes | None:
     handle, path = tempfile.mkstemp(prefix="dial-handoff-")
     os.close(handle)
     try:
         result = cloud.aws("s3", "cp", f"s3://{bucket_}/{object_key}", path, "--only-show-errors", check=False)
-        return Path(path).read_bytes() if result.returncode == 0 else None
+        if result.returncode == 0:
+            return Path(path).read_bytes()
+        if strict and not any(marker in result.stderr for marker in ("NoSuchKey", "NoSuchBucket", "(404)", "404 Not Found")):
+            raise InstallerError(f"Cannot read s3://{bucket_}/{object_key}.", result.stderr.strip())
+        return None
     finally:
         os.unlink(path)
 
@@ -91,14 +96,29 @@ def _reaches_outside(ctx: Context) -> bool:
     result = ctx.cloud.runner.run(ctx.cloud._aws_argv(["cloudformation", "list-stacks", "--max-items", "1", "--output", "json",
                                                       "--cli-connect-timeout", "10", "--cli-read-timeout", "20"]),
                                   check=False, retry=False)
-    return result.returncode == 0
+    if result.returncode == 0:
+        return True
+    if is_session_problem(result.stderr):
+        raise SessionExpired()
+    if any(message in result.stderr.lower() for message in ("timeout", "timed out", "could not connect to the endpoint url")):
+        return False
+    raise InstallerError("Cannot check CloudFormation access (ListStacks).", result.stderr.strip())
 
 
 def _reaches_cluster(ctx: Context) -> bool:
-    ctx.cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", ctx.cloud.kube_context, write=True, check=False)
+    ctx.cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", ctx.cloud.kube_context, write=True)
     result = ctx.cloud.runner.run(["kubectl", "--context", ctx.cloud.kube_context, "--request-timeout=15s", "get", "--raw", "/readyz"],
                                   check=False, retry=False)
-    return result.returncode == 0
+    if result.returncode == 0:
+        return True
+    error = (result.stderr or result.stdout).lower()
+    if is_session_problem(error):
+        raise SessionExpired()
+    if any(message in error for message in ("unauthorized", "forbidden", "accessdenied", "access denied",
+                                             "must be logged in", "provide credentials", "x509:")):
+        raise InstallerError(f"Cannot authenticate to the EKS API of {ctx.cluster_name}.",
+                             "Verify the kubeconfig, certificate and EKS access entry for this identity, then resume.")
+    return False
 
 
 def here(ctx: Context) -> str:
@@ -126,23 +146,61 @@ class _Heartbeat:
             self._speak()
 
 
+def _target(ctx: Context, with_infra: bool) -> dict:
+    """Bind skipped steps to the resolved inputs. Chart origin and local CLI paths can change in a VPC shell."""
+    release = {k: v for k, v in ctx.release.items() if k != "release_source"}
+    inputs = {"config": ctx.cfg, "release": release, "with_infra": with_infra,
+              "allow_missing_images": ctx.cache.get("allow_missing_images", 0),
+              "preserve_user_management": ctx.cache.get("preserve_user_management", False)}
+    digest = hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"name": ctx.name, "region": ctx.region, "release": ctx.release["release"], "sha256": digest}
+
+
 class Progress:
     HEARTBEAT_SECONDS = 300                                    # a progress line every 5 minutes during a long step
 
     """The steps of one command and what they handed over to each other, kept in S3 between the two places."""
 
-    def __init__(self, ctx: Context, command: str, argv: list[str] | None = None) -> None:
+    def __init__(self, ctx: Context, command: str, argv: list[str] | None = None, *, with_infra: bool = False) -> None:
         self.ctx = ctx
         self.command = command
+        self.with_infra = with_infra
         self.argv = argv if argv is not None else sys.argv[1:]
         self.finished = False
         self.stored = False                                 # a saved progress exists in S3 (to be removed when done)
         self.state = {"command": command, "argv": self.argv, "done": [], "facts": {}, "outputs": {}, "account": None}
+        if ctx.cloud.runner.dry_run:
+            return
+        account = ctx.account_id()
+        wanted = ctx.cfg["aws"].get("account_id")
+        if wanted and account != wanted:
+            raise InstallerError(f"Credentials belong to account {account} but dial.yaml expects {wanted}.",
+                                 "Switch to the right account or fix aws.account_id.")
+        self.state["account"] = account
+        if command in ("apply", "upgrade"):
+            self.state["target"] = _target(ctx, with_infra)
         saved = load_state(ctx)
-        if saved and saved.get("command") == command and saved.get("argv") == self.argv and saved.get("done"):
-            self.state = saved                           # the same command continues where it stopped
-            self.stored = True
-            ctx.cache["account_id"] = saved.get("account") or ctx.cache.get("account_id")
+        if saved is None:
+            return
+        if saved.get("command") != command:
+            raise InstallerError("Another installer command has unfinished progress in S3.",
+                                 "Finish the original command before starting a different operation.")
+        if "target" in self.state:
+            if not saved.get("target"):
+                raise InstallerError("The saved progress does not identify the installation settings.",
+                                     "Use the original installer and unchanged dial.yaml with the exact original command. "
+                                     "For an older installer, keep the original flags, including whether --continue was used.")
+            same = saved["target"] == self.state["target"]
+        else:
+            same = saved.get("argv") == self.argv
+        if not same or saved.get("account") != account:
+            raise InstallerError("Saved progress does not match this account, installation, release or configuration.",
+                                 "Use the original account, region, release, dial.yaml and settings to resume. "
+                                 "The saved progress was left unchanged.")
+        if saved.get("stack_ids"):
+            ctx.cache["stack_ids"] = saved["stack_ids"]
+        self.state = saved
+        self.stored = True
 
     @property
     def facts(self) -> dict:
@@ -154,31 +212,44 @@ class Progress:
     def mark(self, step: str) -> None:
         self.state["done"].append(step)
 
-    def save(self) -> None:
+    def save(self, *, completed: bool = False) -> None:
         if self.ctx.cloud.runner.dry_run:
             return
         self.state["outputs"] = self.ctx.outputs or self.state.get("outputs", {})
-        self.state["account"] = self.ctx.cache.get("account_id") or self.state.get("account")
-        _put(self.ctx, "progress.json", json.dumps(self.state, indent=1).encode())
+        if self.ctx.cache.get("stack_ids"):
+            self.state["stack_ids"] = self.ctx.cache["stack_ids"]
+        # A failed delete must leave only cleanup to retry, without a temporary administrator password.
+        saved = {**self.state, "facts": {}} if completed else self.state
+        _put(self.ctx, "progress.json", json.dumps(saved, indent=1).encode())
         self.stored = True
 
     def finish(self) -> None:
         if self.ctx.cloud.runner.dry_run or not self.stored:
             return
         self.ctx.cloud.aws("s3", "rm", f"s3://{bucket(self.ctx)}/{key(self.ctx, 'progress.json')}", "--only-show-errors",
-                           write=True, check=False)
+                           write=True)
+        self.stored = False
 
-    def run(self, steps: list[tuple[str, str, Callable[[], None]]], say: Say) -> bool:
+    def run(self, steps: list[tuple[str, str, Callable[[], None]]], say: Say, *,
+            before_cluster_handoff: Callable[[str], None] | None = None) -> bool:
         """Run the steps in order, skipping those already done. Returns False when it stopped to continue elsewhere."""
         total = len(steps)
+        if self.state["done"] != [name for name, _, _ in steps][:len(self.state["done"])]:
+            raise InstallerError("The saved progress in S3 does not follow this command's step order.")
         for name, place, action in steps:
             if self.done(name):
                 continue
             if not reaches(self.ctx, place):
-                self.save()
+                if place == OUTSIDE and not self.state["done"]:
+                    raise InstallerError("This command cannot start here. No steps have finished.",
+                                         "Run the same command in an ordinary CloudShell with CloudFormation access.")
+                if place == CLUSTER and before_cluster_handoff:
+                    before_cluster_handoff(name)
+                if not self.stored:
+                    self.save()
                 if getattr(say, "is_screen", False):
                     say.close()                           # what to do next must be on the screen
-                say(instructions(self.ctx, place, self.command_line()))
+                say(instructions(self.ctx, place, self.command_line(place), step=name))
                 return False
             say(f"[{len(self.state['done'])} of {total} steps done] now: {name}")
             beat = _Heartbeat(lambda: None if self.ctx.cache.get("board") else say(f"  ... still working on: {name} ({len(self.state['done'])} of {total} steps done, "
@@ -188,24 +259,45 @@ class Progress:
             try:
                 action()
             except Exception:
-                if self.state["done"]:
+                if self.state["done"] and not self.stored:
                     self.save()                          # the next run continues after the steps that are done
                 raise
             finally:
                 beat.stop()
             self.mark(name)
+            if self.stored:
+                self.save(completed=len(self.state["done"]) == total)
         self.finish()
         self.finished = True
         return True
 
-    def command_line(self) -> str:
-        return "./dial-install " + " ".join(shlex.quote(part) for part in self.argv)
+    def command_line(self, place: str) -> str:
+        # Returning to the original shell restores its config path, profile and flags.
+        argv = self.state["argv"]
+        if place == CLUSTER and self.command in ("apply", "upgrade"):
+            # The package contains dial.yaml and the saved chart. Local paths and profiles belong to the original shell.
+            argv = [self.command, "--release", self.ctx.release["release"]]
+            if self.with_infra:
+                argv.append("--with-infra")
+            if self.ctx.cache.get("allow_missing_images"):
+                argv.extend(["--allow-missing-images", str(self.ctx.cache["allow_missing_images"])])
+        return "./dial-install " + " ".join(shlex.quote(part) for part in argv)
 
 
 def load_state(ctx: Context) -> dict | None:
     if ctx.cloud.runner.dry_run:
         return None
-    return _json(_get(ctx.cloud, bucket(ctx), key(ctx, "progress.json")))
+    body = _get(ctx.cloud, bucket(ctx), key(ctx, "progress.json"), strict=True)
+    if body is None:
+        return None
+    saved = _json(body)
+    if (not isinstance(saved, dict) or not isinstance(saved.get("command"), str)
+            or not isinstance(saved.get("argv"), list) or not all(isinstance(a, str) for a in saved["argv"])
+            or not isinstance(saved.get("done"), list) or not isinstance(saved.get("facts"), dict)
+            or not isinstance(saved.get("outputs"), dict) or not isinstance(saved.get("stack_ids", {}), dict)):
+        raise InstallerError("The saved progress.json in S3 is invalid.",
+                             "Check the installation's bucket and restore the last valid version before retrying.")
+    return saved
 
 
 def _json(body: bytes | None):
@@ -329,16 +421,20 @@ def save_package(ctx: Context, config_path: Path) -> None:
     _put(ctx, "dial-install.tar.gz", buffer.getvalue())
 
 
-def instructions(ctx: Context, place: str, command: str) -> str:
+def instructions(ctx: Context, place: str, command: str, *, step: str = "") -> str:
     """What to do next, in plain words."""
     if place == CLUSTER:
         network = ctx.outputs.get("network", {})
         compute = ctx.outputs.get("compute", {})
         url = f"s3://{bucket(ctx)}/{key(ctx, 'dial-install.tar.gz')}"
+        reason = ("Install Cilium on the empty cluster before creating worker nodes." if step == "cilium" else
+                  "Continue the installation from a shell with access to the private EKS API.")
+        required = ("S3, STS and the regional EKS API" if step == "cilium" else
+                    f"S3, STS, EKS, Secrets Manager and cognito-idp.{ctx.region}.amazonaws.com")
         return f"""
 {'=' * 78}
-  Part 1 is done. The cluster can only be reached from inside its network, so the
-  rest runs in a CloudShell inside the VPC.
+  {reason}
+  The shell also needs HTTPS access to {required}.
 
   1. AWS console > CloudShell > Actions > Create VPC environment
        Name             dial-{ctx.name}
@@ -352,7 +448,7 @@ def instructions(ctx: Context, place: str, command: str) -> str:
 {'=' * 78}"""
     return f"""
 {'=' * 78}
-  This part is done. The rest needs AWS services that are not reachable from inside
+  This part is done. The next step needs AWS services that are not reachable from inside
   the VPC. Go back to your ordinary CloudShell (not the VPC one), and in the
   dial-install folder run:
 

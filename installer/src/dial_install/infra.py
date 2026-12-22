@@ -1,7 +1,7 @@
 """Infrastructure: one CloudFormation stack per module.
 
-CloudFormation is the only state. Stacks are named <name>-<slot>, so any machine
-with the right credentials can re-read the outputs; nothing is stored locally.
+Each stack is named <name>-<slot>. Validate ownership before using its outputs
+or resuming an update, including when an earlier run saved the stack ID in S3.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from .modules import Module
 # A stack in one of these states cannot be updated; the customer must look at it first.
 _BLOCKING_STATES = {
     "ROLLBACK_COMPLETE", "ROLLBACK_FAILED", "CREATE_FAILED", "DELETE_FAILED",
-    "UPDATE_ROLLBACK_FAILED", "IMPORT_ROLLBACK_FAILED",
+    "UPDATE_ROLLBACK_FAILED", "IMPORT_ROLLBACK_FAILED", "DELETE_IN_PROGRESS", "REVIEW_IN_PROGRESS",
 }
 
 _MAX_INLINE_TEMPLATE_BYTES = 51_200
@@ -35,26 +35,61 @@ class Pending(dict):
         return f"<{key}>"
 
 
-def deployed_stack(ctx: Context, slot: str) -> dict | None:
-    """Read the raw stack for ownership and phase decisions. Only an explicit missing stack means absence."""
-    name = ctx.stack_name(slot)
+def owned_stack(ctx: Context, name: str, *, component: str | None = None) -> dict | None:
+    """Read again at each decision, including after a wait and immediately before deploy."""
+    known_ids = ctx.cache.setdefault("stack_ids", {})
     try:
         data = ctx.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name", name)
     except CommandError as error:
         if "ValidationError" in error.stderr and "does not exist" in error.stderr:
+            if name in known_ids:
+                raise InstallerError(f"Stack {name} disappeared since it was checked. Check CloudFormation before retrying.")
             return None
         raise
+    except ValueError as error:
+        raise InstallerError(f"Cannot read the CloudFormation response for stack {name}.") from error
     stacks = data.get("Stacks") if isinstance(data, dict) else None
-    if not isinstance(stacks, list) or len(stacks) != 1 or not isinstance(stacks[0], dict) or not stacks[0]:
+    if not isinstance(stacks, list) or len(stacks) != 1 or not isinstance(stacks[0], dict):
         raise InstallerError(f"Cannot determine the deployed state of stack {name}.")
-    return stacks[0]
+    stack = stacks[0]
+    status = stack.get("StackStatus")
+    if stack.get("StackName", name) != name or not isinstance(status, str) or not status:
+        raise InstallerError(f"Cannot determine the deployed state of stack {name}.")
+    tags = {t.get("Key"): t.get("Value") for t in stack.get("Tags") or [] if isinstance(t, dict)}
+    marker = "dial-install:component" if component else REVISION_TAG
+    value = tags.get(marker)
+    valid = value == component if component else isinstance(value, str) and value.isdecimal()
+    if tags.get("dial-install:installation") != ctx.name or not valid:
+        raise InstallerError(f"Cannot confirm that stack {name} belongs to this installation.",
+                             f"Check the account, region, installation name and the dial-install:installation and {marker} tags.")
+    stack_id = stack.get("StackId")
+    if name in known_ids and stack_id != known_ids[name]:
+        raise InstallerError(f"Stack {name} was replaced since it was checked. Check CloudFormation before retrying.")
+    if stack_id:
+        known_ids[name] = stack_id
+    return stack
+
+
+def deployed_stack(ctx: Context, slot: str) -> dict | None:
+    return owned_stack(ctx, ctx.stack_name(slot))
 
 
 def stack_status(ctx: Context, stack: str) -> str | None:
-    data = ctx.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name", stack, check=False)
-    if not data or not data.get("Stacks"):
-        return None
-    return data["Stacks"][0]["StackStatus"]
+    data = owned_stack(ctx, stack)
+    return data["StackStatus"] if data else None
+
+
+def _uses_customer_endpoints(ctx: Context, module: Module) -> bool:
+    from . import endpoints
+
+    return module.slot == "endpoints" and endpoints.fully_external(ctx)
+
+
+def module_status(ctx: Context, module: Module) -> str | None:
+    status = stack_status(ctx, ctx.stack_name(module.slot))
+    if status is None and _uses_customer_endpoints(ctx, module):
+        return "EXTERNAL_COMPLETE"
+    return status
 
 
 def settled_stack(ctx: Context, slot: str) -> dict | None:
@@ -62,7 +97,7 @@ def settled_stack(ctx: Context, slot: str) -> dict | None:
     stack = deployed_stack(ctx, slot)
     while stack and stack.get("StackStatus", "").endswith("_IN_PROGRESS"):
         name = ctx.stack_name(slot)
-        if ctx.cloud.runner.dry_run:
+        if ctx.cloud.runner.dry_run or stack["StackStatus"] in _BLOCKING_STATES:
             raise InstallerError(f"Stack {name} is still changing. Run again after it finishes.")
         wait_for_stack(ctx, name, lambda _m: None)
         stack = deployed_stack(ctx, slot)
@@ -76,12 +111,16 @@ def state_findings(ctx: Context, modules: list[Module]) -> list[Finding]:
         if not module.stack_file:
             continue
         stack = ctx.stack_name(module.slot)
-        status = stack_status(ctx, stack)
-        if status is None:
+        try:
+            status = stack_status(ctx, stack)
+        except SessionExpired:
+            raise
+        except InstallerError as error:
+            findings.append(fail(module.slot, error.message, error.hint))
             continue
         if status in _BLOCKING_STATES:
             findings.append(fail(module.slot, f"stack {stack} is in state {status}",
-                                 "Open CloudFormation, read the failed events, delete the stack, then run again."))
+                                 "Review the stack events and resolve the failure in CloudFormation before retrying."))
     return findings
 
 
@@ -99,30 +138,34 @@ def deployed_revision(ctx: Context, modules: list[Module]) -> int | None:
     for module in modules:
         if not module.stack_file:
             continue
-        data = ctx.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name",
-                                  ctx.stack_name(module.slot), check=False)
-        if not data or not data.get("Stacks"):
+        stack = deployed_stack(ctx, module.slot)
+        if stack is None:
+            if _uses_customer_endpoints(ctx, module):
+                continue
             return None
-        tags = {t["Key"]: t["Value"] for t in data["Stacks"][0].get("Tags", [])}
-        revisions.append(int(tags.get(REVISION_TAG, 0)))
+        revisions.append(int(next(t["Value"] for t in stack["Tags"] if t["Key"] == REVISION_TAG)))
     return min(revisions) if revisions else None
 
 
 def planned_action(ctx: Context, module: Module) -> str:
     if not module.stack_file:
         return "run" if module.has_hook("before_platform") else "skip"
-    return "update" if stack_status(ctx, ctx.stack_name(module.slot)) else "create"
+    status = module_status(ctx, module)
+    if status == "EXTERNAL_COMPLETE":
+        return "skip"
+    return "update" if status else "create"
 
 
 def read_outputs(ctx: Context, module: Module) -> dict[str, str] | None:
     """Stack outputs passed through the module's finalize hook, or None if not deployed."""
     raw: dict[str, str] = {}
     if module.stack_file:
-        data = ctx.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name",
-                                  ctx.stack_name(module.slot), check=False)
-        if not data or not data.get("Stacks"):
+        stack = deployed_stack(ctx, module.slot)
+        if stack is None:
+            if _uses_customer_endpoints(ctx, module):
+                return {}
             return None
-        raw = {o["OutputKey"]: o["OutputValue"] for o in data["Stacks"][0].get("Outputs", [])}
+        raw = {o["OutputKey"]: o["OutputValue"] for o in stack.get("Outputs", [])}
     outputs = module.finalize_outputs(ctx, raw)
     missing = [key for key in module.provides if key not in outputs]
     if missing:
@@ -151,7 +194,7 @@ def wait_for_stack(ctx: Context, stack: str, say: Callable[[str], None]) -> str 
     last_said = 0
     while True:
         status = stack_status(ctx, stack)
-        if status is None or not status.endswith("_IN_PROGRESS") or ctx.cloud.runner.dry_run:
+        if status is None or status in _BLOCKING_STATES or not status.endswith("_IN_PROGRESS") or ctx.cloud.runner.dry_run:
             return status
         if waited == 0 or waited - last_said >= REPORT_SECONDS:
             say(f"  {stack} is still being worked on by CloudFormation ({status}); waiting for it ({waited // 60} min so far) ...")
@@ -168,13 +211,15 @@ def _current(ctx: Context, module: Module) -> tuple[str, str]:
     if status is None:
         return "waiting", "not started"
     if status in _BLOCKING_STATES:
-        return "failed", status
+        raise InstallerError(f"CloudFormation stack {ctx.stack_name(module.slot)} is in state {status}.",
+                             "Review the stack events and resolve the failure in CloudFormation before retrying.")
     if status.endswith("_IN_PROGRESS"):
         return "waiting", "CloudFormation is still creating it"
     return "waiting", "exists, will be checked"
 
 
-def deploy(ctx: Context, modules: list[Module], say: Callable[[str], None]) -> None:
+def deploy(ctx: Context, modules: list[Module], say: Callable[[str], None], *,
+           on_storage_ready: Callable[[], None] | None = None, compute_phase: str | None = None) -> None:
     if getattr(say, "is_screen", False):
         board = say                                       # the parts are lines of the installation's own list
     else:
@@ -187,12 +232,16 @@ def deploy(ctx: Context, modules: list[Module], say: Callable[[str], None]) -> N
     try:
         with board:
             for module in modules:
-                _deploy_module(ctx, module, board)
+                _deploy_module(ctx, module, board, compute_phase=compute_phase)
+                if module.slot == "storage" and on_storage_ready:
+                    on_storage_ready()
     finally:
         ctx.cache["board"] = outer
 
 
-def _deploy_module(ctx: Context, module: Module, board: Board) -> None:
+def _deploy_module(ctx: Context, module: Module, board: Board, *, compute_phase: str | None = None) -> None:
+    from . import endpoints
+
     stack = ctx.stack_name(module.slot)
     if not module.stack_file:
         ctx.outputs[module.slot] = module.finalize_outputs(ctx, {})
@@ -200,9 +249,18 @@ def _deploy_module(ctx: Context, module: Module, board: Board) -> None:
         return
 
     action = planned_action(ctx, module)
-    board.set(module.slot, "running", "creating" if action == "create" else "checking and updating")
+    board.set(module.slot, "running", {"create": "creating", "update": "checking and updating",
+                                       "skip": "checking customer endpoints"}[action])
     try:
-        for phase in module.deploy_phases(ctx):
+        phases = module.deploy_phases(ctx)
+        if module.slot == "compute":
+            if compute_phase:
+                phases = [p for p in phases if p["parameters"]["Phase"] == compute_phase]
+                if not phases:
+                    raise InstallerError(f"Cannot return stack {stack} to {compute_phase}. Check the current EKS phase.")
+            elif ctx.cfg["kubernetes"]["cni"] == "cilium" and len(phases) > 1:
+                raise InstallerError("Finish Cilium bootstrap with `./dial-install apply` before upgrading.")
+        for phase in phases:
             _deploy_stack(ctx, module, stack, {**module.parameters(ctx), **phase.get("parameters", {})}, lambda _m: None)
             outputs = read_outputs(ctx, module)
             if outputs is None:
@@ -210,6 +268,8 @@ def _deploy_module(ctx: Context, module: Module, board: Board) -> None:
                     raise InstallerError(f"Stack {stack} has no outputs after deployment.")
                 outputs = Pending()
             ctx.outputs[module.slot] = outputs
+            if module.slot == "compute":
+                endpoints.verify_deployed(ctx)
             after = phase.get("after")
             if after:
                 after(ctx, board.message)
@@ -225,7 +285,7 @@ def _deploy_stack(ctx: Context, module: Module, stack: str, params: dict[str, st
     status = wait_for_stack(ctx, stack, say)                   # carries on from a run whose session ended
     if status in _BLOCKING_STATES:
         raise InstallerError(f"CloudFormation stack {stack} is in state {status}.",
-                             "Open CloudFormation, read the failed events, delete the stack, then run again.")
+                             "Review the stack events and resolve the failure in CloudFormation before retrying.")
     argv = [
         "cloudformation", "deploy",
         "--stack-name", stack,

@@ -71,8 +71,15 @@ def resolved(raw=None, **sections):
     return config.resolve(raw, RELEASE)
 
 
+def empty_s3(argv):
+    return Result(1, "", "NoSuchKey") if argv[3].startswith("s3://") else Result(0)
+
+
 def make_ctx(cfg=None, responses=None, dry_run=False, with_outputs=True, release=None):
-    answers = {("helm", "show", "values"): Result(0, CHART_VALUES_TEXT), **(responses or {})}
+    answers = {("helm", "show", "values"): Result(0, CHART_VALUES_TEXT), ("helm", "list"): ok_json([]),
+               ("aws", "eks", "describe-cluster"): Result(254, "", "ResourceNotFoundException"),
+               ("aws", "iam", "get-role"): Result(254, "", "NoSuchEntity"),
+               ("aws", "s3", "cp"): empty_s3, **(responses or {})}
     runner = FakeRunner(answers, dry_run=dry_run)
     cloud = Cloud(runner, "us-east-1", None, "dial-acme")
     from dial_install import modules as modules_mod
@@ -93,6 +100,16 @@ def make_ctx(cfg=None, responses=None, dry_run=False, with_outputs=True, release
 
 def ok_json(payload):
     return Result(0, json.dumps(payload))
+
+
+def owned_stack(slot, status="CREATE_COMPLETE", name="acme", **fields):
+    return {
+        "StackName": f"{name}-{slot}", "StackStatus": status,
+        "StackId": f"arn:aws:cloudformation:us-east-1:123456789012:stack/{name}-{slot}/1234",
+        "Tags": [{"Key": "dial-install:installation", "Value": name},
+                 {"Key": "dial-install:infra-revision", "Value": str(RELEASE["infra_revision"])}],
+        **fields,
+    }
 
 
 def created_vpc_responses():

@@ -17,7 +17,7 @@ import json
 import time
 from typing import Callable
 
-from . import addons, licenses, power
+from . import addons, endpoints, licenses, power
 from .bootstrap import Bootstrap, ISTIO_NAMESPACE
 from .context import Context
 from .errors import CommandError, InstallerError, SessionExpired
@@ -48,6 +48,7 @@ class Uninstaller:
     def owned_stacks(self) -> dict[str, str]:
         """slot -> stack name, for the installation's stacks that exist and carry the installer's tag."""
         self.vpc_id = None
+        endpoints.require_no_managed_stack(self.ctx)
         found: dict[str, str] = {}
         for module in self.ctx.modules:
             if not module.stack_file:
@@ -159,8 +160,7 @@ class Uninstaller:
 
     def cluster_workloads(self) -> None:
         self.say("  Removing the workloads and their load balancers")
-        exists = self.cloud.aws("eks", "describe-cluster", "--name", self.ctx.cluster_name, check=False)
-        if exists.returncode != 0:
+        if self.ctx.existing_cluster(refresh=True) is None:
             self.say("    the cluster does not exist; skipping")
         else:
             self.cloud.aws("eks", "update-kubeconfig", "--name", self.ctx.cluster_name,
@@ -462,7 +462,7 @@ class Uninstaller:
                 data = self.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name", name, check=False)
                 if data and data.get("Stacks"):
                     left.append(f"stack {name} ({data['Stacks'][0]['StackStatus']})")
-        if self.cloud.aws("eks", "describe-cluster", "--name", self.ctx.cluster_name, check=False).returncode == 0:
+        if self.ctx.existing_cluster(refresh=True) is not None:
             left.append(f"EKS cluster {self.ctx.cluster_name}")
         caches = self.cloud.aws_json("elasticache", "describe-serverless-caches", check=False) or {}
         left += [f"ElastiCache {c['ServerlessCacheName']}" for c in caches.get("ServerlessCaches", [])

@@ -51,8 +51,19 @@ Parameters:
   PrivateSubnet2Cidr:
     Type: String
 
+  Subnet1Zone:
+    Type: String
+    Default: ''
+    Description: First zone supporting all required endpoints for a new network
+
+  Subnet2Zone:
+    Type: String
+    Default: ''
+    Description: Second zone supporting all required endpoints for a new network
+
 Conditions:
   HasPublic: !Equals [!Ref PublicSubnets, 'true']
+  UseEndpointZones: !Not [!Equals [!Ref Subnet1Zone, '']]
   UseAllowedCidr2: !Not [!Equals [!Ref AllowedCidr2, '']]
   UseAllowedCidr3: !Not [!Equals [!Ref AllowedCidr3, '']]
   UseAllowedCidr4: !Not [!Equals [!Ref AllowedCidr4, '']]
@@ -93,7 +104,7 @@ Resources:
     Properties:
       VpcId: !Ref VPC
       CidrBlock: !Ref PublicSubnet1Cidr
-      AvailabilityZone: !Select [0, !GetAZs '']
+      AvailabilityZone: !If [UseEndpointZones, !Ref Subnet1Zone, !Select [0, !GetAZs '']]
       MapPublicIpOnLaunch: true
       Tags:
         - Key: Name
@@ -107,7 +118,7 @@ Resources:
     Properties:
       VpcId: !Ref VPC
       CidrBlock: !Ref PublicSubnet2Cidr
-      AvailabilityZone: !Select [1, !GetAZs '']
+      AvailabilityZone: !If [UseEndpointZones, !Ref Subnet2Zone, !Select [1, !GetAZs '']]
       MapPublicIpOnLaunch: true
       Tags:
         - Key: Name
@@ -121,7 +132,7 @@ Resources:
     Properties:
       VpcId: !Ref VPC
       CidrBlock: !Ref PrivateSubnet1Cidr
-      AvailabilityZone: !Select [0, !GetAZs '']
+      AvailabilityZone: !If [UseEndpointZones, !Ref Subnet1Zone, !Select [0, !GetAZs '']]
       Tags:
         - Key: Name
           Value: !Sub '${AWS::StackName}-private-subnet-1'
@@ -133,7 +144,7 @@ Resources:
     Properties:
       VpcId: !Ref VPC
       CidrBlock: !Ref PrivateSubnet2Cidr
-      AvailabilityZone: !Select [1, !GetAZs '']
+      AvailabilityZone: !If [UseEndpointZones, !Ref Subnet2Zone, !Select [1, !GetAZs '']]
       Tags:
         - Key: Name
           Value: !Sub '${AWS::StackName}-private-subnet-2'

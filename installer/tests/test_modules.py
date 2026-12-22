@@ -1,12 +1,14 @@
 """Contract tests: every module must be internally consistent with its CloudFormation template."""
 
 import copy
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
 import yaml
 
-from helpers import Base, FAKE_OUTPUTS, ROOT, example, make_ctx, ok_json, resolved
+from helpers import Base, FAKE_OUTPUTS, ROOT, example, make_ctx, ok_json, owned_stack, resolved
 from dial_install import config, infra, modules
 from dial_install.bootstrap import Bootstrap
 from dial_install.errors import InstallerError
@@ -245,14 +247,15 @@ class LicenseManagerRoleTests(Base):
                             for w in runner.writes))
 
     def test_existing_role_is_left_alone(self):
-        runner = self.run_hook(ok_json({"Role": {}}))
+        arn = "arn:aws:iam::123456789012:role/aws-service-role/license-manager.amazonaws.com/AWSServiceRoleForAWSLicenseManagerRole"
+        runner = self.run_hook(ok_json({"Role": {"Arn": arn}}))
         self.assertEqual(runner.writes, [])
 
 
 class InfraTests(Base):
     def test_blocking_stack_states(self):
         for state, blocked in (("ROLLBACK_COMPLETE", True), ("CREATE_IN_PROGRESS", False), ("UPDATE_COMPLETE", False)):
-            ctx = make_ctx(responses={("aws", "cloudformation", "describe-stacks"): ok_json({"Stacks": [{"StackStatus": state}]})})
+            ctx = make_ctx(responses={("aws", "cloudformation", "describe-stacks"): ok_json({"Stacks": [owned_stack("network", state)]})})
             found = infra.state_findings(ctx, modules.select(ctx.cfg)[:1])
             self.assertEqual(bool(found), blocked, state)
 
@@ -319,6 +322,7 @@ class SettingsReachTheTemplatesTests(Base):
     def test_private_endpoint_is_flagged(self):
         module = next(m for m in modules.select(resolved()) if m.slot == "compute")
         ctx = make_ctx(cfg=resolved(kubernetes={"public_endpoint": False}), responses={
+            **NO_STACKS,
             ("aws", "ec2", "describe-instance-type-offerings"): ok_json({"InstanceTypeOfferings": [
                 {"InstanceType": "c6i.xlarge"}, {"InstanceType": "c6i.large"}]})})
         text = " ".join(f.message for f in module.check(ctx))
@@ -327,7 +331,7 @@ class SettingsReachTheTemplatesTests(Base):
     def test_private_cilium_explains_when_operator_access_is_needed(self):
         cfg = resolved(kubernetes={"cni": "cilium"})
         compute = next(m for m in modules.select(cfg) if m.slot == "compute")
-        messages = compute.check(make_ctx(cfg=cfg))
+        messages = compute.check(make_ctx(cfg=cfg, responses=NO_STACKS))
         self.assertTrue(any("Cilium" in f.fix and "before workers start" in f.fix for f in messages if f.fix))
 
     def test_reserved_tag_keys_and_bad_cidrs_are_rejected(self):
@@ -427,11 +431,12 @@ class CiliumTests(Base):
         module = next(m for m in modules.select(ctx.cfg) if m.slot == "compute")
         phases = module.deploy_phases(ctx)
         self.assertEqual([p["parameters"]["Phase"] for p in phases], ["bootstrap", "final"])
-        self.assertIsNotNone(phases[0]["after"])
+        self.assertNotIn("after", phases[0])
 
     def test_cluster_with_nodes_is_never_sent_back_to_bootstrap(self):
-        stack = {"Stacks": [{"Parameters": [{"ParameterKey": "Phase", "ParameterValue": "final"}]}]}
-        ctx = make_ctx(cfg=self.cfg(), responses={("aws", "cloudformation", "describe-stacks"): ok_json(stack)})
+        stack = {"Stacks": [owned_stack("compute", Parameters=[{"ParameterKey": "Phase", "ParameterValue": "final"}])]}
+        ctx = make_ctx(cfg=self.cfg(), responses={**NO_STACKS,
+                       ("aws", "cloudformation", "describe-stacks", "--stack-name", "acme-compute"): ok_json(stack)})
         module = next(m for m in modules.select(ctx.cfg) if m.slot == "compute")
         self.assertEqual([p["parameters"]["Phase"] for p in module.deploy_phases(ctx)], ["final"])
 
@@ -489,13 +494,32 @@ class CiliumTests(Base):
 
 
 class CiliumDeployTests(Base):
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_packaged_chart_produces_the_objects_verified_before_workers(self):
+        from dial_install import cilium
+        ctx = make_ctx(cfg=resolved(kubernetes={"cni": "cilium"}))
+        rendered = subprocess.run(["helm", "template", "cilium", str(cilium.chart_path(ctx)), "-n", "kube-system",
+                                   "--kube-version", ctx.cfg["kubernetes"]["version"] + ".0", "-f", "-"],
+                                  input=yaml.safe_dump(cilium.helm_values(ctx)), capture_output=True, text=True, check=True)
+        objects = {(o["kind"], o["metadata"]["name"]): o for o in yaml.safe_load_all(rendered.stdout) if o}
+        refs = cilium.image_refs(ctx)
+        for kind, name, container, key in (("DaemonSet", "cilium", "cilium-agent", "agent"),
+                                           ("Deployment", "cilium-operator", "cilium-operator", "operator")):
+            spec = objects[kind, name]["spec"]["template"]["spec"]
+            self.assertTrue(spec["hostNetwork"])
+            self.assertIn((container, refs[key]), [(c["name"], c["image"]) for c in spec["containers"]])
+
     def test_dry_run_deploys_control_plane_then_installs_cilium_then_nodes(self):
         from unittest import mock
-        from dial_install import tools
+        from dial_install import cilium, tools
         ctx = make_ctx(cfg=resolved(kubernetes={"cni": "cilium"}), dry_run=True, with_outputs=False, responses=NO_STACKS)
         lines = []
         with mock.patch.object(tools, "which", side_effect=lambda t: f"/usr/bin/{t}"):
-            infra.deploy(ctx, modules.select(ctx.cfg), lines.append)
+            idx = next(i for i, m in enumerate(ctx.modules) if m.slot == "compute")
+            infra.deploy(ctx, ctx.modules[:idx + 1], lines.append, compute_phase="bootstrap")
+            cilium.prepare(ctx, lines.append)
+            cilium.install(ctx, lines.append)
+            infra.deploy(ctx, ctx.modules[idx:], lines.append, compute_phase="final")
         text = "\n".join(lines)
         compute = [c for c in ctx.cloud.runner.called("aws", "cloudformation", "deploy") if "acme-compute" in c]
         phases = [next(a for a in c if a.startswith("Phase=")) for c in compute]

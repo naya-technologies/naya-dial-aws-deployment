@@ -24,6 +24,11 @@ SERVICES = ("chat", "admin", "core", "themes", "grafana", "superset", "flows", "
 FULL_ADMIN_GROUP = "FULL_ADMIN"
 NODE_GROUPS = ("core", "dynamic", "system")
 _HOSTNAME = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
+SERVICE_CIDR = ipaddress.IPv4Network("172.20.0.0/16")  # modules/compute/eks/stack.yaml
+MAX_PREFIX = 16                   # largest AWS VPC or subnet
+MIN_PREFIX = {"vpc-cni": 22, "cilium": 24}  # smallest installer-created VPC, by network plugin
+MIN_SUBNET_PREFIX = 28
+AWS_RESERVED_IPS = 5              # first four addresses and last address of each new subnet
 
 
 def load_yaml(path: Path) -> dict:
@@ -31,6 +36,10 @@ def load_yaml(path: Path) -> dict:
         text = path.read_text(encoding="utf-8")
     except OSError as error:
         raise InstallerError(f"Cannot read {path}: {error.strerror}") from error
+    return parse_yaml(text, path)
+
+
+def parse_yaml(text: str, path: Path) -> dict:
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as error:
@@ -52,6 +61,12 @@ def load(path: Path) -> dict:
             "Run `./dial-install init` to create it.",
         )
     raw = load_yaml(path)
+    validate_raw(raw, path)
+    return raw
+
+
+def validate_raw(raw: dict, path: Path) -> None:
+    """Validate the same settings before init writes a file and when loading one."""
     _reject_placeholders(raw)
     problems = validate(raw, load_schema())
     if problems:
@@ -59,7 +74,6 @@ def load(path: Path) -> dict:
             f"{path} has {len(problems)} problem(s):\n  - " + "\n  - ".join(problems),
             "Fix the lines above and run the command again.",
         )
-    return raw
 
 
 def _reject_placeholders(raw: dict) -> None:
@@ -124,6 +138,7 @@ def resolve(raw: dict, release: dict) -> dict:
     kube.setdefault("cni", "vpc-cni")
     if kube["cni"] == "cilium":
         kube.setdefault("pod_cidr", release["cilium"]["pod_cidr"])
+        kube["node_cidr_mask"] = release["cilium"]["node_cidr_mask"]
     kube.setdefault("public_endpoint", False)
     kube.setdefault("admin_arns", [])
     cfg.setdefault("tags", {})
@@ -152,7 +167,7 @@ def resolve(raw: dict, release: dict) -> dict:
 
     overrides = cfg.setdefault("sizing", {}).get("node_groups", {})
     groups = copy.deepcopy(release["node_groups"])
-    if kube["cni"] == "cilium" and "system" not in overrides:
+    if kube["cni"] == "cilium":
         # Webhooks must use host networking with the overlay; two of them need two different nodes.
         groups["system"].update(min=2, desired=2, max=2)
     for name, values in overrides.items():
@@ -203,21 +218,36 @@ def semantic_errors(cfg: dict) -> list[str]:
     if len(set(cfg["domain"]["hosts"].values())) != len(SERVICES):
         problems.append("domain.hosts: every service needs its own distinct host name")
 
-    for name, group in cfg["sizing"]["node_groups"].items():
+    database = cfg["database"]
+    if database["min_capacity"] > database["max_capacity"]:
+        problems.append("database.min_capacity: must be less than or equal to database.max_capacity")
+    for key in ("min_capacity", "max_capacity"):
+        value = database[key]
+        if isinstance(value, float) and not (2 * value).is_integer():
+            problems.append(f"database.{key}: use whole or half Aurora capacity units")
+
+    groups = cfg["sizing"]["node_groups"]
+    for name, group in groups.items():
         if not group["min"] <= group["desired"] <= group["max"]:
             problems.append(f"sizing.node_groups.{name}: needs min <= desired <= max")
+        if group["desired"] == 0 and not cfg.get("adopt"):
+            # Only dynamic is managed by the autoscaler. Sleep/wake snapshots every group's awake size.
+            if name in ("core", "system"):
+                workload = "Cluster Autoscaler" if name == "core" else "CoreDNS"
+                problems.append(f"sizing.node_groups.{name}.desired: {workload} needs at least one node at startup")
+            elif cfg["power"]["enabled"]:
+                problems.append(f"sizing.node_groups.{name}.desired: sleep/wake needs at least one node in every group at startup")
         if "disk_gb" in group and name != "core":
             problems.append(f"sizing.node_groups.{name}.disk_gb: only the core node group supports disk_gb")
 
     network = cfg["network"]
     kube = cfg["kubernetes"]
     if kube["cni"] == "cilium":
-        problems.extend(_pod_cidr_problems(kube["pod_cidr"], network))
+        problems.extend(_pod_cidr_problems(kube, sum(g["desired"] for g in groups.values())))
     elif "pod_cidr" in kube:
         problems.append("kubernetes.pod_cidr: only valid with kubernetes.cni `cilium`")
     if network["provider"] == "create":
-        problems.extend(_vpc_size_problems(network, kube["cni"]))
-        problems.extend(_subnet_cidr_problems(network))
+        problems.extend(_subnet_cidr_problems(cfg))
         for forbidden in ("vpc_id", "subnets"):
             if forbidden in network:
                 problems.append(f"network.{forbidden}: only valid with existing-vpc or shared-vpc")
@@ -229,9 +259,9 @@ def semantic_errors(cfg: dict) -> list[str]:
             problems.append("network.subnets.public: at least two public subnets are required for exposure `public`")
     for cidr in network["allowed_cidrs"]:
         try:
-            ipaddress.ip_network(cidr)
+            ipv4_cidr(cidr)
         except ValueError:
-            problems.append(f"network.allowed_cidrs: {cidr!r} is not a valid CIDR")
+            problems.append(f"network.allowed_cidrs: {cidr!r} is not a valid IPv4 CIDR")
     for key in cfg["tags"]:
         if key.lower().startswith(("aws:", "dial-install:")) or not 1 <= len(key) <= 128:
             problems.append(f"tags.{key}: tag keys must be 1-128 characters and not start with aws: or dial-install:")
@@ -240,7 +270,12 @@ def semantic_errors(cfg: dict) -> list[str]:
     return problems
 
 
-MIN_PREFIX = {"vpc-cni": 22, "cilium": 24}       # the smallest VPC a new network may have, by network plugin (a /22, a /24)
+def ipv4_cidr(value: str) -> ipaddress.IPv4Network:
+    """CloudFormation and Cilium need an IPv4 network with a numeric prefix length."""
+    net = ipaddress.IPv4Network(value)
+    if str(net) != value:  # IPv4Network also accepts bare addresses and dotted netmasks.
+        raise ValueError(f"{value!r} is not an IPv4 CIDR")
+    return net
 
 
 def _default_subnet_cidrs(cidr: str) -> dict | None:
@@ -250,10 +285,10 @@ def _default_subnet_cidrs(cidr: str) -> dict | None:
     public subnets (load balancer, NAT) are a /27 each at the start of the range, the two private ones (nodes, and with the
     VPC CNI the pods) come next, each a quarter of the range (a /24 in a /22, a /26 in a /24), the rest stays free."""
     try:
-        net = ipaddress.ip_network(cidr)
+        net = ipv4_cidr(cidr)
     except ValueError:
         return None
-    if net.version != 4 or net.prefixlen > 25:
+    if not MAX_PREFIX <= net.prefixlen <= 25:
         return None
     base = net.network_address.packed
     if net.prefixlen == 16:
@@ -267,36 +302,61 @@ def _default_subnet_cidrs(cidr: str) -> dict | None:
     return {"public": public, "private": private}
 
 
-def _vpc_size_problems(network: dict, cni: str) -> list[str]:
+def vpc_cidr_problems(kube: dict, cidr: str) -> list[str]:
+    """Apply the same routing constraints to new VPCs and every existing VPC range."""
     try:
-        net = ipaddress.ip_network(network["cidr"])
+        vpc = ipv4_cidr(cidr)
     except ValueError:
-        return []                                              # reported by the subnet check
-    smallest = MIN_PREFIX[cni]
-    if net.prefixlen > smallest:
-        return [f"network.cidr: {network['cidr']} is too small; use /{smallest} or larger "
-                f"({'with Cilium' if cni == 'cilium' else 'with the Amazon VPC CNI (the default); /24 is enough with Cilium'})"]
-    return []
+        return [f"network.cidr: {cidr!r} is not a valid IPv4 CIDR"]
+    problems = []
+    if vpc.overlaps(SERVICE_CIDR):
+        problems.append(f"network.cidr: VPC range {cidr} overlaps the Kubernetes service range {SERVICE_CIDR}")
+    if kube["cni"] == "cilium":
+        try:
+            pods = ipv4_cidr(kube["pod_cidr"])
+        except ValueError:
+            return problems  # reported by the pod CIDR check
+        if pods.overlaps(vpc):
+            problems.append(f"kubernetes.pod_cidr: {pods} overlaps the VPC range {cidr}")
+    return problems
 
 
-def _subnet_cidr_problems(network: dict) -> list[str]:
+def _subnet_cidr_problems(cfg: dict) -> list[str]:
+    from . import endpoints
+
+    network, kube = cfg["network"], cfg["kubernetes"]
+    cidr, cni = network["cidr"], kube["cni"]
     try:
-        vpc = ipaddress.ip_network(network["cidr"])
+        vpc = ipv4_cidr(cidr)
     except ValueError:
-        return [f"network.cidr: {network['cidr']!r} is not a valid CIDR"]
+        return [f"network.cidr: {cidr!r} is not a valid IPv4 CIDR"]
+    if vpc.prefixlen < MAX_PREFIX:
+        return [f"network.cidr: {cidr} is too large for an AWS VPC. Use /{MAX_PREFIX} or smaller"]
+    if vpc.prefixlen > MIN_PREFIX[cni]:
+        return [f"network.cidr: {cidr} is too small for {cni}. Use /{MIN_PREFIX[cni]} or larger"]
+    for reserved in ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4"):
+        if vpc.subnet_of(ipaddress.IPv4Network(reserved)):
+            return [f"network.cidr: AWS does not allow VPCs in {reserved}"]
     subnets = network.get("subnet_cidrs")
     if not subnets:
         return ["network.subnet_cidrs: could not be worked out from network.cidr (give 2 public and 2 private CIDRs)"]
-    problems = []
+    problems = vpc_cidr_problems(kube, cidr)
+    interfaces = len(endpoints.INTERFACES) if network["create_vpc_endpoints"] else 0
+    needed = endpoints.required_private_ips(cfg, interfaces)
     seen: list[ipaddress.IPv4Network] = []
     kinds = ("public", "private") if network.get("public_subnets", True) else ("private",)
     for kind in kinds:
         for value in subnets.get(kind, []):
             try:
-                net = ipaddress.ip_network(value)
+                net = ipv4_cidr(value)
             except ValueError:
-                problems.append(f"network.subnet_cidrs.{kind}: {value!r} is not a valid CIDR")
+                problems.append(f"network.subnet_cidrs.{kind}: {value!r} is not a valid IPv4 CIDR")
                 continue
+            if not MAX_PREFIX <= net.prefixlen <= MIN_SUBNET_PREFIX:
+                problems.append(f"network.subnet_cidrs.{kind}: {value} must be between /{MAX_PREFIX} and /{MIN_SUBNET_PREFIX}")
+            elif kind == "private" and net.num_addresses - AWS_RESERVED_IPS < needed:
+                problems.append(f"network.subnet_cidrs.private: {value} has {net.num_addresses - AWS_RESERVED_IPS} usable IPs. "
+                                f"Allow at least {needed} for EKS, the initial workers and {interfaces} interface endpoints")
             if not net.subnet_of(vpc):
                 problems.append(f"network.subnet_cidrs.{kind}: {value} is outside {network['cidr']}")
             if any(net.overlaps(other) for other in seen):
@@ -312,22 +372,23 @@ def _subnet_cidr_problems(network: dict) -> list[str]:
     return problems
 
 
-def _pod_cidr_problems(pod_cidr: str, network: dict) -> list[str]:
+def cilium_node_capacity(kube: dict) -> int:
+    """Each node takes one whole block, using the mask supplied to Cilium by this release."""
+    return ipv4_cidr(kube["pod_cidr"]).num_addresses // (1 << (32 - kube["node_cidr_mask"]))
+
+
+def _pod_cidr_problems(kube: dict, desired: int) -> list[str]:
     try:
-        pods = ipaddress.ip_network(pod_cidr)
+        pods = ipv4_cidr(kube["pod_cidr"])
     except ValueError:
-        return [f"kubernetes.pod_cidr: {pod_cidr!r} is not a valid CIDR"]
+        return [f"kubernetes.pod_cidr: {kube['pod_cidr']!r} is not a valid IPv4 CIDR"]
     problems = []
-    if pods.version != 4 or pods.prefixlen > 20:
-        problems.append("kubernetes.pod_cidr: use an IPv4 range of /20 or larger (one /24 is given to each node)")
-    services = ipaddress.ip_network("172.20.0.0/16")          # the cluster's service range (compute stack)
-    if pods.overlaps(services):
-        problems.append(f"kubernetes.pod_cidr: {pod_cidr} overlaps the Kubernetes service range {services}")
-    cidr = network.get("cidr")
-    if cidr:
-        try:
-            if pods.overlaps(ipaddress.ip_network(cidr)):
-                problems.append(f"kubernetes.pod_cidr: {pod_cidr} overlaps the VPC {cidr}")
-        except ValueError:
-            pass
+    capacity = cilium_node_capacity(kube)
+    if pods.prefixlen > 20:
+        problems.append("kubernetes.pod_cidr: use an IPv4 range of /20 or larger")
+    elif capacity < desired:
+        problems.append(f"kubernetes.pod_cidr: {pods} has only {capacity} /{kube['node_cidr_mask']} blocks "
+                        f"for {desired} desired nodes. Enlarge the pod range or reduce the node counts")
+    if pods.overlaps(SERVICE_CIDR):
+        problems.append(f"kubernetes.pod_cidr: {pods} overlaps the Kubernetes service range {SERVICE_CIDR}")
     return problems
