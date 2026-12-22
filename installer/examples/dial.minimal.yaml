@@ -1,6 +1,6 @@
 # DIAL installation config - minimal example.
 # Everything not listed here uses a safe default:
-#   new VPC, internal load balancer, Cognito users, new Aurora PostgreSQL,
+#   new VPC, private EKS API, internal load balancer, Cognito users, new Aurora PostgreSQL,
 #   new Redis, standard node sizes, analytics on.
 
 apiVersion: dial/v1

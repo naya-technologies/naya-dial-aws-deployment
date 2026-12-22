@@ -9,7 +9,7 @@ def check(ctx):
     findings = []
     stack = ctx.cloud.aws_json("cloudformation", "describe-stacks", "--stack-name",
                                ctx.stack_name("compute"), check=False)
-    cluster = ctx.cloud.aws_json("eks", "describe-cluster", "--name", ctx.cluster_name, check=False)
+    cluster = ctx.existing_cluster()
     if cluster and not stack:
         findings.append(fail("compute", f"an EKS cluster named {ctx.cluster_name} already exists outside this installer",
                              "Choose another `name` in dial.yaml."))
@@ -17,9 +17,11 @@ def check(ctx):
         findings.append(ok("compute", f"EKS cluster name {ctx.cluster_name} is available or owned by this installation"))
 
     if not ctx.cfg["kubernetes"]["public_endpoint"]:
-        findings.append(warn("compute", "the cluster API will be private",
-                             "kubectl and this installer can only reach it from inside the VPC (or a connected network). "
-                             "Run `apply` and `upgrade` from there."))
+        hint = "Run kubectl from the VPC or a connected network. Follow the installer instructions to continue there."
+        if ctx.cfg["kubernetes"]["cni"] == "cilium":
+            hint = ("Cilium needs the private API before workers start. Run apply from a connected network with "
+                    "access to AWS and the image registries. The later CloudShell handoff is too late for Cilium.")
+        findings.append(warn("compute", "the cluster API will be private", hint))
 
     types = sorted({g["instance_type"] for g in ctx.cfg["sizing"]["node_groups"].values()})
     offered = ctx.cloud.aws_json("ec2", "describe-instance-type-offerings", "--location-type", "region",
@@ -46,10 +48,13 @@ def parameters(ctx):
         "PrivateSubnet1Id": net["PrivateSubnet1Id"],
         "PrivateSubnet2Id": net["PrivateSubnet2Id"],
         "CoreNodeDiskSize": groups["core"]["disk_gb"],
-        "PublicEndpoint": str(ctx.cfg["kubernetes"]["public_endpoint"]).lower(),
         "EnableContainerLogs": str(ctx.cfg["features"]["container_logs"]).lower(),
         "Cni": ctx.cfg["kubernetes"]["cni"],
     }
+    # With no override, cloudformation deploy uses the template default on create
+    # and keeps the previous parameter on update, including pre-existing public APIs.
+    if not ctx.cache.get("preserve_public_endpoint"):
+        params["PublicEndpoint"] = str(ctx.cfg["kubernetes"]["public_endpoint"]).lower()
     for group, prefix in (("core", "Core"), ("dynamic", "Dynamic"), ("system", "System")):
         params[f"{prefix}NodeInstanceType"] = groups[group]["instance_type"]
         params[f"{prefix}NodeMinSize"] = groups[group]["min"]

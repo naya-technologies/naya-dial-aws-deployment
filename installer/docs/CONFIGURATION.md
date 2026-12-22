@@ -20,7 +20,7 @@ working examples are in [examples/](../examples/).
 | `network.vpc_id`, `network.subnets.private/public` | none | For existing/shared VPCs. Two subnets in two zones each. |
 | `network.exposure` | `internal` | Load balancer scheme: `internal` or `public`. |
 | `network.allowed_cidrs` | `[0.0.0.0/0]` | Up to 5 source networks allowed to reach the load balancer (HTTPS, and HTTP for the redirect). |
-| `network.create_vpc_endpoints` | `true` for `create`, else `false` | Let the installer manage service endpoints in a VPC you own. Leave this off in a shared VPC. See [network prerequisites](PREREQUISITES.md#your-own-vpc-optional). |
+| `network.create_vpc_endpoints` | `true` for `create`, otherwise `false` | The wizard asks whether to create AWS service endpoints in a VPC you own. A new VPC without public subnets requires them. In a shared VPC the owner manages them. See [network prerequisites](PREREQUISITES.md#your-own-vpc-optional). |
 | `identity.provider` | `cognito` | `cognito` or `cognito-saml`. |
 | `identity.saml.*` | none | SAML uses `provider_name`, `metadata_url` (HTTPS) and `group_mapping`. Set `idp_signout` only if your IdP supports single logout. |
 | `identity.saml.group_mapping` | none | Map one or more DIAL levels to distinct external group names. See [SAML groups](#saml-groups). |
@@ -37,7 +37,7 @@ working examples are in [examples/](../examples/).
 | `kubernetes.version` | from the release | EKS version. |
 | `kubernetes.cni` | `vpc-cni` | Network plugin. `cilium` uses an overlay network (see below). Choose it before the first installation; it cannot be changed later. |
 | `kubernetes.pod_cidr` | `100.96.0.0/18` | Only with `cilium`: the pod range (one /24 per node). It must not overlap the VPC or any network you connect to. |
-| `kubernetes.public_endpoint` | `true` | `false` makes the cluster API private; run the installer from inside the VPC. |
+| `kubernetes.public_endpoint` | `false` for new clusters | Finish installation from the VPC or a connected network. Set `true` to enable public API access. Omitting the field on an existing stack keeps its current setting. The application load balancer has a separate setting. |
 | `kubernetes.admin_arns` | `[]` | IAM users/roles that get cluster-admin in addition to whoever installs. Later: `./dial-install grant-access <arn>`. |
 | `tags` | `{}` | Tags added to every AWS resource the installer creates (cost center, owner, ...). |
 | `sizing.node_groups.<group>` | from `installer.yaml` (core: 2 nodes) | Override `instance_type`, `min`, `desired`, `max` (and `disk_gb` for `core`). Groups: `core`, `dynamic`, `system`. |

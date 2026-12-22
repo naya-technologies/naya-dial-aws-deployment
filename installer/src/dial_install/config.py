@@ -124,7 +124,7 @@ def resolve(raw: dict, release: dict) -> dict:
     kube.setdefault("cni", "vpc-cni")
     if kube["cni"] == "cilium":
         kube.setdefault("pod_cidr", release["cilium"]["pod_cidr"])
-    kube.setdefault("public_endpoint", True)
+    kube.setdefault("public_endpoint", False)
     kube.setdefault("admin_arns", [])
     cfg.setdefault("tags", {})
 

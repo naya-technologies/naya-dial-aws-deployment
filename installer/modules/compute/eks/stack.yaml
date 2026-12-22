@@ -79,7 +79,7 @@ Parameters:
 
   PublicEndpoint:
     Type: String
-    Default: 'true'
+    Default: 'false'
     AllowedValues: ['true', 'false']
     Description: Reachable from the internet (restrict with IAM). When false, run the installer from inside the VPC.
 

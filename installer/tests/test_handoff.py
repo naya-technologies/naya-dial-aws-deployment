@@ -276,6 +276,12 @@ class ApplyInTwoPlacesTests(Base):
         return code, say.text
 
     def test_outside_inside_outside(self):
+        self._apply_with_handoff(outside_access=False)
+
+    def test_fresh_vpc_shell_with_nat_still_uses_the_saved_chart(self):
+        self._apply_with_handoff(outside_access=True)
+
+    def _apply_with_handoff(self, outside_access):
         import test_workflow as w
         from helpers import FAKE_OUTPUTS
         original = FAKE_OUTPUTS["storage"]["S3BucketName"]
@@ -295,17 +301,19 @@ class ApplyInTwoPlacesTests(Base):
             for kept in ("dial.yaml", "chart.tgz", "dial-install.tar.gz", "progress.json"):
                 self.assertIsNotNone(s3.get(kept), kept)
 
-            inside = self.runner(s3, outside=False, cluster=True, deployed=deployed)
+            inside = self.runner(s3, outside=outside_access, cluster=True, deployed=deployed)
             code, text = self.apply(inside, config)
             self.assertEqual(code, 0, text)
             self.assertIn("[2/3] Platform", text)
             self.assertNotIn("[1/3] Infrastructure", text)
-            self.assertIn("Go back to your ordinary CloudShell", text)
+            self.assertFalse(any(arg.startswith("oci://") for call in inside.calls if call[0] == "helm" for arg in call))
             helm = next(c for c in inside.calls if c[:3] == ["helm", "upgrade", "--install"] and c[3] == "dial")
             self.assertFalse(helm[4].startswith("oci://"), "inside the VPC the kept chart is installed, not the Marketplace one")
 
-            code, text = self.apply(self.runner(s3, outside=True, cluster=False, deployed=deployed), config)
-            self.assertEqual(code, 0, text)
+            if not outside_access:
+                self.assertIn("Go back to your ordinary CloudShell", text)
+                code, text = self.apply(self.runner(s3, outside=True, cluster=False, deployed=deployed), config)
+                self.assertEqual(code, 0, text)
             self.assertIn("[3/3] Finishing", text)
             self.assertIn("DIAL is installed: acme", text)
             self.assertIsNone(s3.get("progress.json"))

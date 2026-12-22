@@ -443,8 +443,8 @@
         },
         "public_endpoint": {
           "type": "boolean",
-          "default": true,
-          "description": "Reachable from the internet (still protected by IAM). Set false to make the API private; then run the installer from inside the VPC."
+          "default": false,
+          "description": "New clusters use a private EKS API. Set true to also enable public API access. Omitting this setting on an existing stack keeps its endpoint setting."
         },
         "admin_arns": {
           "type": "array",

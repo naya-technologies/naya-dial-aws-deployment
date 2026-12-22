@@ -304,6 +304,14 @@ class SettingsReachTheTemplatesTests(Base):
         self.assertEqual((defaults["BackupRetentionDays"], defaults["DeletionProtection"]), ("7", "true"))
         self.assertEqual((defaults["MinCapacity"], defaults["MaxCapacity"]), ("1", "4"))   # a modest ceiling, not 128 ACU
 
+    def test_compute_stack_creates_only_a_private_api_by_default(self):
+        module = next(m for m in modules.select(resolved()) if m.slot == "compute")
+        stack = template(module)
+        self.assertEqual(stack["Parameters"]["PublicEndpoint"]["Default"], "false")
+        access = stack["Resources"]["EKSCluster"]["Properties"]["ResourcesVpcConfig"]
+        self.assertIs(access["EndpointPrivateAccess"], True)
+        self.assertEqual(access["EndpointPublicAccess"], {"Ref": "PublicEndpoint"})
+
     def test_cluster_settings(self):
         params = self.params("compute", resolved(kubernetes={"public_endpoint": False}, features={"container_logs": False}))
         self.assertEqual((params["PublicEndpoint"], params["EnableContainerLogs"]), ("false", "false"))
@@ -315,6 +323,12 @@ class SettingsReachTheTemplatesTests(Base):
                 {"InstanceType": "c6i.xlarge"}, {"InstanceType": "c6i.large"}]})})
         text = " ".join(f.message for f in module.check(ctx))
         self.assertIn("private", text)
+
+    def test_private_cilium_explains_when_operator_access_is_needed(self):
+        cfg = resolved(kubernetes={"cni": "cilium"})
+        compute = next(m for m in modules.select(cfg) if m.slot == "compute")
+        messages = compute.check(make_ctx(cfg=cfg))
+        self.assertTrue(any("Cilium" in f.fix and "before workers start" in f.fix for f in messages if f.fix))
 
     def test_reserved_tag_keys_and_bad_cidrs_are_rejected(self):
         cfg = resolved(tags={"dial-install:x": "1", "aws:y": "1"}, network={"allowed_cidrs": ["not-a-cidr"]})

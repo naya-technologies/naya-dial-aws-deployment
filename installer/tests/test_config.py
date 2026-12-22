@@ -80,6 +80,13 @@ class LoadTests(Base):
 
 
 class ResolveTests(Base):
+    def test_cluster_api_is_private_by_default_for_any_load_balancer(self):
+        for exposure in ("internal", "public"):
+            with self.subTest(exposure=exposure):
+                cfg = resolved(network={"exposure": exposure})
+                self.assertFalse(cfg["kubernetes"]["public_endpoint"])
+        self.assertTrue(resolved(kubernetes={"public_endpoint": True})["kubernetes"]["public_endpoint"])
+
     def test_defaults(self):
         cfg = resolved()
         self.assertEqual(cfg["network"]["provider"], "create")

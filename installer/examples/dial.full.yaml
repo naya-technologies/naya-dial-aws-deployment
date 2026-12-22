@@ -34,7 +34,7 @@ network:
     public: [subnet-0ccc333, subnet-0ddd444]      # only needed for exposure: public
   exposure: internal                # internal | public
   allowed_cidrs: [10.0.0.0/8, 172.16.0.0/12]     # up to 5 source networks
-  create_vpc_endpoints: false       # true when private subnets have no route to the internet
+  create_vpc_endpoints: false       # the owner of this shared VPC manages AWS service access
 
 identity:
   provider: cognito-saml
@@ -55,7 +55,7 @@ database:
 
 kubernetes:
   version: "1.35"
-  public_endpoint: true             # false = private API; then run the installer from inside the VPC
+  public_endpoint: false            # finish installation from the VPC or a connected network
   admin_arns:                       # extra IAM users/roles with cluster-admin access
     - arn:aws:iam::123456789012:role/PlatformTeam
 

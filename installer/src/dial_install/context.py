@@ -29,6 +29,13 @@ class Context:
     def cluster_name(self) -> str:
         return self.cfg.get("adopt", {}).get("cluster_name") or f"{self.name}-cluster"
 
+    def existing_cluster(self) -> dict | None:
+        """The EKS settings at the start of this invocation, before any infrastructure change."""
+        if "existing_cluster" not in self.cache:
+            data = self.cloud.aws_json("eks", "describe-cluster", "--name", self.cluster_name, check=False)
+            self.cache["existing_cluster"] = (data or {}).get("cluster")
+        return self.cache["existing_cluster"]
+
     def stack_name(self, slot: str) -> str:
         return f"{self.name}-{slot}"
 

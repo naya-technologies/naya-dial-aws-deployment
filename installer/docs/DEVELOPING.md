@@ -120,7 +120,7 @@ Hardening backlog (needs a validated install first, because narrowing a policy c
 - `BedrockServiceRole` uses `AmazonBedrockFullAccess`; narrow it to invoke/converse/list actions.
 - `AppControllerServiceRole` uses `AmazonEC2ContainerRegistryFullAccess`; narrow it to the `aidial/*` repositories.
 - Secrets Manager and License Manager statements on `Resource: '*'` in the Core role where the API allows narrowing.
-- `EKS` API endpoint is public by default (IAM protected); `kubernetes.public_endpoint: false` makes it private.
+- The EKS API is private by default. When the configuration omits `kubernetes.public_endpoint`, CloudFormation uses the private default for a new stack and keeps the previous value on updates.
 
 ## Known issues and limitations
 

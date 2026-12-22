@@ -120,6 +120,9 @@ class Wizard:
             answers["cni"] = "cilium"
         self.region = answers["aws"]["region"]
         answers["network"] = self._network()
+        say("  The EKS cluster API is private even with an internet-facing load balancer. "
+            "Finish installation and run kubectl from the VPC or a connected network. "
+            "To enable public API access, set kubernetes.public_endpoint to true in dial.yaml.")
         answers["identity"] = self._identity()
         if self.choice("How does DIAL Admin sign in to the database?",
                        ["Password (simple)", "Its IAM role (no password, short-lived tokens)"]) == 2:
@@ -145,7 +148,8 @@ class Wizard:
         return answers
 
     def _network(self) -> dict:
-        kind = self.choice("Network", ["Create a new VPC", "Use an existing VPC", "Use a VPC shared with this account (AWS RAM)"])
+        kind = self.choice("Network", ["Create a new VPC", "Use an existing VPC owned by this account",
+                                       "Use a VPC shared with this account (AWS RAM)"])
         network: dict = {"provider": ["create", "existing-vpc", "shared-vpc"][kind - 1]}
         has_public = True
         if kind == 1:
@@ -153,8 +157,6 @@ class Wizard:
             has_public = self.yes_no("Will the VPC have public subnets (for an internet-facing load balancer, and NAT to the internet)?", True)
             if not has_public:
                 network["public_subnets"] = False
-                self.say("  No public subnets: no internet gateway and no NAT. AWS services are reached through VPC endpoints; your "
-                         "organization's network must provide any other way out, including to the Cognito sign-in domain.")
             if not self.yes_no("Split the range into subnets automatically (recommended)?", True):
                 cidrs = {"public": [self.text("Public subnet 1 CIDR"), self.text("Public subnet 2 CIDR")]} if has_public else {}
                 network["subnet_cidrs"] = {**cidrs, "private": [self.text("Private subnet 1 CIDR"), self.text("Private subnet 2 CIDR")]}
@@ -170,11 +172,23 @@ class Wizard:
                     subnets["public"] = [p.strip() for p in public.split(",") if p.strip()]
                 network["subnets"] = subnets
                 has_public = bool(public)
+        if kind == 1 and not has_public:
+            network["create_vpc_endpoints"] = True
+            self.say("  This VPC has no internet gateway and no NAT, so the installer will create VPC endpoints for AWS services. "
+                     "Your network must provide other outbound access, including to the Cognito sign-in domain.")
+        elif kind == 3:
+            network["create_vpc_endpoints"] = False
+            self.say("  Only the VPC owner can manage endpoints in a shared VPC. Ask them to provide access to AWS services.")
+        else:
+            if kind == 2:
+                self.say("  Choose No if your network team already manages VPC endpoints. "
+                         "The private subnets then need existing endpoints or outbound access to AWS services.")
+            network["create_vpc_endpoints"] = self.yes_no("Create VPC endpoints for private access to AWS services?", default=kind == 1)
         if has_public:
             exposure = self.choice("Load balancer", ["Internal (private)", "Internet-facing (public)"])
             network["exposure"] = "internal" if exposure == 1 else "public"
         else:
-            self.say("  The load balancer is internal (there are no public subnets).")
+            self.say("  Using an internal load balancer. An internet-facing one needs public subnets in two Availability Zones.")
             network["exposure"] = "internal"
         while True:
             raw = self.text("Networks allowed to reach the application on HTTPS (CIDRs, comma separated, up to 5)", "0.0.0.0/0")
@@ -218,7 +232,6 @@ class Wizard:
         network["subnets"] = {"private": ask_two("Private subnets for DIAL (two Availability Zones)", proposal(False))}
         public = proposal(True)
         if not public:
-            self.say("  No public subnets in two Availability Zones were found.")
             return False
         network["subnets"]["public"] = ask_two("Public subnets (used only by an internet-facing load balancer)", public)
         return True
@@ -356,6 +369,7 @@ def render_config(answers: dict) -> str:
         lines.append("  subnets:")
         for kind, values in network["subnets"].items():
             lines.append(f"    {kind}: [{', '.join(values)}]")
+    lines.append(f"  create_vpc_endpoints: {str(network['create_vpc_endpoints']).lower()}      # let the installer manage AWS service endpoints")
     lines.append(f"  exposure: {network['exposure']}                # internal | public")
     if "allowed_cidrs" in network:
         lines.append(f"  allowed_cidrs: [{', '.join(network['allowed_cidrs'])}]")
@@ -378,8 +392,9 @@ def render_config(answers: dict) -> str:
     if group_names:
         lines += ["  groups:                         # Cognito groups of the permission levels; users inherit their permissions"]
         lines += [f"    {level}: {_yaml_scalar(name)}" for level, name in group_names.items()]
+    lines += ["", "kubernetes:", "  public_endpoint: false          # private EKS API, independent of the load balancer"]
     if answers.get("cni") == "cilium":
-        lines += ["", "kubernetes:", "  cni: cilium                     # overlay network; pods do not use VPC addresses"]
+        lines.append("  cni: cilium                     # overlay network; pods do not use VPC addresses")
     if answers.get("database"):
         lines += ["", "database:", f"  auth: {answers['database']['auth']}              # password | iam"]
     if answers.get("features"):

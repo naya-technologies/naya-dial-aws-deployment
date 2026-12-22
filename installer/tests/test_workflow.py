@@ -161,6 +161,49 @@ def patched_tools():
 
 
 class CheckTests(Base):
+    def test_check_reports_previous_public_access_for_old_config_without_a_setting(self):
+        for public in (True, False):
+            with self.subTest(public=public):
+                replies = {**aws_fakes(), ("aws", "eks", "describe-cluster"): ok_json({
+                    "cluster": {"resourcesVpcConfig": {"endpointPublicAccess": public}}})}
+                ctx, modules = workflow.build_context(options(), FakeRunner(replies))
+                compute = next(m for m in modules if m.slot == "compute")
+                messages = [f.message for f in compute.check(ctx)]
+                self.assertEqual("the cluster API will be private" in messages, not public)
+                self.assertEqual(ctx.cfg["kubernetes"]["public_endpoint"], public)
+
+    def test_omitted_eks_access_uses_private_stack_default_and_preserves_previous_value_on_update(self):
+        ctx, modules = workflow.build_context(options(), FakeRunner(aws_fakes()))
+        ctx.outputs = FAKE_OUTPUTS
+        compute = next(m for m in modules if m.slot == "compute")
+        self.assertNotIn("PublicEndpoint", compute.parameters(ctx))
+        self.assertFalse(ctx.cfg["kubernetes"]["public_endpoint"])
+
+    def test_legacy_public_worker_and_auto_handoff_retain_cluster_access(self):
+        for mode in ("public", "auto"):
+            raw = workflow.config.load(options().config_path)
+            raw["power"] = {"lambda_network": mode}
+            replies = {("aws", "eks", "describe-cluster"): ok_json({
+                "cluster": {"resourcesVpcConfig": {"endpointPublicAccess": True}}})}
+            with self.subTest(mode=mode), mock.patch.object(workflow.config, "load", return_value=raw):
+                ctx, modules = workflow.build_context(options(with_infra=True), FakeRunner(replies))
+                self.assertTrue(ctx.cfg["kubernetes"]["public_endpoint"])
+                with mock.patch.object(workflow.power, "vpc_reaches_aws", return_value=(False, "no route")):
+                    self.assertEqual(workflow.power.network_mode(ctx), "public")
+                ctx.outputs = FAKE_OUTPUTS
+                compute = next(m for m in modules if m.slot == "compute")
+                self.assertNotIn("PublicEndpoint", compute.parameters(ctx))
+
+    def test_explicit_eks_access_is_passed_to_cloudformation(self):
+        for public in (True, False):
+            raw = workflow.config.load(options().config_path)
+            raw["kubernetes"] = {"public_endpoint": public}
+            with self.subTest(public=public), mock.patch.object(workflow.config, "load", return_value=raw):
+                ctx, modules = workflow.build_context(options(), FakeRunner(aws_fakes()))
+                ctx.outputs = FAKE_OUTPUTS
+                compute = next(m for m in modules if m.slot == "compute")
+                self.assertEqual(compute.parameters(ctx)["PublicEndpoint"], str(public).lower())
+
     def run_check(self, extra=None, **aws_kw):
         responses = {**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes(), **(extra or {})}
         runner = FakeRunner(responses)

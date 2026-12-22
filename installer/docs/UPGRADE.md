@@ -5,6 +5,10 @@ You choose the release; the installer takes the chart, image, add-on, Kubernetes
 
 ## For customers
 
+Keep your existing `dial.yaml`. If it omits `kubernetes.public_endpoint`, an infrastructure upgrade
+keeps the previous EKS API access setting. Before changing it to `false`, verify that the operator
+can reach the private API from the VPC or a connected network.
+
 1. Pick the release: `./dial-install releases` lists those in the package, or use any release id the vendor announces.
 2. Set it in `dial.yaml` (`release: <id>`), or pass it once with `--release <id>`.
 3. Run:

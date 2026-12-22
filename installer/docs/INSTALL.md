@@ -53,6 +53,19 @@ choose any other name for each one), the certificate ARN, whether to create a ne
 how users sign in, and whether to support the DIAL Desktop application, and whether the environment should sleep and wake on a schedule ([SLEEP_WAKE.md](SLEEP_WAKE.md)). At the end it writes `dial.yaml` (your configuration, safe to read and edit) and creates the secret `dial/<name>` in AWS Secrets
 Manager with random passwords and keys, then puts its ARN in `dial.yaml`. Nothing secret is written to disk.
 
+New clusters have a **private EKS API** even when the application load balancer is public.
+Make sure you can [continue from inside the VPC](#continuing-with-a-private-cluster-api)
+or a connected network. To enable public API access explicitly, set `kubernetes.public_endpoint: true` in `dial.yaml`.
+
+**Cilium** installs before the first worker starts. With a private API, run `apply` from a network that
+can reach both the cluster and the AWS services and registries used by the installer. The normal
+CloudShell handoff for Amazon VPC CNI happens after this step.
+
+The wizard asks whether to create VPC endpoints for AWS services when your account owns the VPC
+and you have a choice. Choose **No** if your network team already provides these endpoints.
+For a new VPC without public subnets, the installer creates the endpoints automatically.
+For a shared VPC, the network owner provides access. The Cognito sign-in domain still needs outbound HTTPS.
+
 ### If the secret could not be created from here
 
 When the place you run `init` cannot reach Secrets Manager, `init` says so and writes `dial-secrets.json` instead, with the
@@ -153,7 +166,7 @@ If you answered yes to supporting the DIAL Desktop application (`features.deskto
 connection to sign in. After you create the DNS records (step 7) run `./dial-install status` once: it checks the file again against your live
 environment. Details: [CONFIGURATION.md](CONFIGURATION.md#dial-desktop-application).
 
-## A network without internet access (private cluster API)
+## Continuing with a private cluster API
 
 Nothing changes in what you type. When the cluster can only be reached from inside its VPC, `./dial-install apply` does everything it can
 from your ordinary CloudShell (infrastructure, copying the images), then prints exactly what to do:

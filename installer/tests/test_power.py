@@ -199,7 +199,7 @@ class NetworkModeTests(Base):
             self.mode(responses, network=self.existing())
 
     def test_no_way_to_aws_from_the_vpc_runs_it_outside_without_http_checks(self):
-        mode, found, ctx = self.mode(self.isolated(), network=self.existing())
+        mode, found, ctx = self.mode(self.isolated(), network=self.existing(), kubernetes={"public_endpoint": True})
         self.assertEqual(mode, "public")
         self.assertEqual(found[0].level, "warn")
         self.assertEqual(power.http_endpoints(ctx), [])
@@ -211,14 +211,16 @@ class NetworkModeTests(Base):
         self.assertIn("create_vpc_endpoints", found[0].fix)
 
     def test_public_can_still_check_an_open_internet_facing_load_balancer(self):
-        _, _, ctx = self.mode(network=self.existing(exposure="public"), power={"lambda_network": "public"})
+        _, _, ctx = self.mode(network=self.existing(exposure="public"), power={"lambda_network": "public"},
+                              kubernetes={"public_endpoint": True})
         self.assertTrue(power.http_endpoints(ctx))
-        _, _, ctx = self.mode(network=self.existing(exposure="public", allowed_cidrs=["10.0.0.0/8"]), power={"lambda_network": "public"})
+        _, _, ctx = self.mode(network=self.existing(exposure="public", allowed_cidrs=["10.0.0.0/8"]),
+                              power={"lambda_network": "public"}, kubernetes={"public_endpoint": True})
         self.assertEqual(power.http_endpoints(ctx), [])
 
     def test_the_choice_reaches_the_stack_and_the_configuration(self):
         env = Env()
-        ctx = new_ctx(env, cfg=resolved(power={"lambda_network": "public"}))
+        ctx = new_ctx(env, cfg=resolved(power={"lambda_network": "public"}, kubernetes={"public_endpoint": True}))
         power.deploy(ctx, lambda _m: None)
         params = {p["ParameterKey"]: p["ParameterValue"] for p in env.stacks["acme-sleep-wake"]["Parameters"]}
         self.assertEqual(params["LambdaNetworkMode"], "public")

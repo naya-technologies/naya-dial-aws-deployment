@@ -63,6 +63,14 @@ def build_context(options: Options, runner: Runner) -> tuple[Context, list[Modul
                 raise InstallerError(f"The saved chart does not match requested release {requested}.")
             options = dataclasses.replace(options, chart_path=saved)
     resolved = config.resolve(raw, release)
+    ctx = Context(cfg=resolved, release=release, cloud=cloud)
+    ctx.cache["preserve_public_endpoint"] = "public_endpoint" not in raw.get("kubernetes", {})
+    # Old wizard files omitted this setting. Power validation and resumed operations need
+    # the current API mode even when the compute module's preflight is not run.
+    if ctx.cache["preserve_public_endpoint"] and not runner.dry_run:
+        cluster = ctx.existing_cluster()
+        if cluster:
+            resolved["kubernetes"]["public_endpoint"] = cluster["resourcesVpcConfig"]["endpointPublicAccess"]
     problems = config.semantic_errors(resolved)
     if problems:
         raise InstallerError(
@@ -70,7 +78,7 @@ def build_context(options: Options, runner: Runner) -> tuple[Context, list[Modul
             "Fix the lines above and run the command again.",
         )
     selected = modules_mod.select(resolved)
-    ctx = Context(cfg=resolved, release=release, cloud=cloud, modules=selected)
+    ctx.modules = selected
     if options.chart_path:
         ctx.cache["local_chart"] = options.chart_path
     ctx.cache["allow_missing_images"] = options.allow_missing_images
@@ -266,7 +274,7 @@ def _outputs(ctx: Context, modules: list[Module]) -> None:
     ctx.outputs.update(saved)
 
 
-def _cluster_ready(ctx: Context, modules: list[Module]) -> None:
+def _cluster_ready(ctx: Context, modules: list[Module], *, chart_saved: bool = False) -> None:
     """Before cluster work: outputs, a kubeconfig, and in a closed VPC the chart the outside part kept."""
     _outputs(ctx, modules)
     if ctx.secret is None:                          # a new run (the other place) has not read the secret yet
@@ -274,12 +282,13 @@ def _cluster_ready(ctx: Context, modules: list[Module]) -> None:
         ctx.secret = secrets_mod.fetch(ctx.cloud, ctx.secret_arn)
     if not ctx.cloud.runner.dry_run:
         ctx.cloud.aws("eks", "update-kubeconfig", "--name", ctx.cluster_name, "--alias", ctx.cloud.kube_context, write=True)
-    if not handoff.reaches(ctx, handoff.OUTSIDE) and not handoff.use_saved_chart(ctx):
+    # A new VPC shell can reach CloudFormation over NAT without having a Helm registry login.
+    if (chart_saved or not handoff.reaches(ctx, handoff.OUTSIDE)) and not handoff.use_saved_chart(ctx):
         raise InstallerError("The platform chart was not prepared for this CloudShell.",
                              "Run the same command in an ordinary CloudShell first; it prepares everything for this one.")
 
 
-def _keep_for_the_vpc(ctx: Context, options: Options, say: Say) -> None:
+def _keep_for_the_vpc(ctx: Context, options: Options, say: Say, facts: dict) -> None:
     """When the cluster API is private, prepare what a CloudShell inside the VPC needs (it may have no internet), and give the
     person running this access to the cluster (IAM, which names them, cannot be reached from inside the VPC)."""
     handoff.save_config(ctx, options.config_path)
@@ -287,6 +296,7 @@ def _keep_for_the_vpc(ctx: Context, options: Options, say: Say) -> None:
         Bootstrap(ctx, say).grant_caller()
         handoff.save_chart(ctx, say)
         handoff.save_package(ctx, options.config_path)
+        facts["chart_saved"] = True
 
 
 def _run(progress: handoff.Progress, steps: list, say: Say) -> int:
@@ -324,7 +334,7 @@ def _already_installed(ctx: Context, say: Say) -> None:
     say(f"\nThe installation '{ctx.name}' is complete: DIAL is installed and running. Nothing to do.\n\n"
         "What you can do next:\n"
         "  ./dial-install status                 show the installation, the DNS records and the sign-in file for DIAL X Desktop\n"
-        "  ./dial-install upgrade                move to a newer DIAL version (put it in dial.yaml first, or run init for a new config)\n"
+        "  ./dial-install upgrade                move to a newer DIAL version (update release in the existing dial.yaml)\n"
         "  ./dial-install upgrade --with-infra   also bring the AWS infrastructure (network, cluster, database) up to date\n"
         "  ./dial-install add-ons list           optional products (AI Brain, AI RAG, ...)\n"
         "  ./dial-install sleep / wake           stop the environment to save cost, and start it again\n"
@@ -378,10 +388,10 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
         if "images" in ctx.release:
             mirror.copy_artifacts(ctx, say)
         _before_platform(ctx, say)
-        _keep_for_the_vpc(ctx, options, say)
+        _keep_for_the_vpc(ctx, options, say, facts)
 
     def platform():
-        _cluster_ready(ctx, modules)
+        _cluster_ready(ctx, modules, chart_saved=facts.get("chart_saved", False))
         say("\n[2/3] Platform")
         show(infra_rows)
         screen.step(say, "cluster")
@@ -595,12 +605,12 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
                 return
         deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
         _before_platform(ctx, say)                  # copies the images of the new release
-        _keep_for_the_vpc(ctx, options, say)
+        _keep_for_the_vpc(ctx, options, say, facts)
 
     def platform():
         if facts.get("noop"):
             return
-        _cluster_ready(ctx, modules)
+        _cluster_ready(ctx, modules, chart_saved=facts.get("chart_saved", False))
         if not facts.get("confirmed"):
             _upgrade_review(ctx, options, say, ask, facts)
             if facts.get("noop"):
