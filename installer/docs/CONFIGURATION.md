@@ -82,9 +82,18 @@ Use a stable NameID and the `Email`, `FullName` and `GroupName` attributes. Send
 separate SAML values. Include the attribute in every assertion and send the literal string `[]` when
 the last membership is removed. A missing or blank value can leave an earlier Cognito attribute intact.
 An OAuth refresh reads the stored attributes. Verify revocation with a fresh IdP sign-in.
+Check the encoded group list for the largest user profile. Cognito limits each
+[mapped attribute](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-specifying-attribute-mapping.html)
+to 2,048 characters, including delimiters and encoded characters.
 
-The pre-token trigger maps only the configured SAML provider's group names to the DIAL groups in
-`cognito:groups` for ID and access tokens. The admin level maps to `FULL_ADMIN`. Native users keep their
+For the configured SAML provider, the pre-token trigger includes each distinct original group name
+in `cognito:groups` in both ID and access tokens. Each exact match in `group_mapping` adds the
+corresponding DIAL role once. For example, mapping `Engineering` to the developer level gives the
+user both `Engineering` and `developer` with the default DIAL group names.
+
+**Review the groups released by the IdP.** A group named `admin`, `FULL_ADMIN` or `ConfigAdmin` can
+grant permissions directly even without an explicit mapping. Only trusted administrators should
+control group membership. The admin level maps to `FULL_ADMIN`. Native users keep their
 existing memberships. Linked or ambiguous identities are rejected. Registration in DIAL User Management
 and the assignment of a license tier remain separate steps.
 

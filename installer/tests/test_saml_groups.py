@@ -170,17 +170,28 @@ class PreTokenTests(Base):
             native = {"groupsToOverride": ["employees"], "iamRolesToOverride": []}
             self.assertEqual(self.issue(attrs, trigger, native=native), native)
 
-    def test_trusted_saml_replaces_even_native_admin_membership_only_from_exact_mappings(self):
+    def test_trusted_saml_keeps_source_names_and_adds_each_mapped_role_once(self):
         for trigger in (SIGN_IN, REFRESH):
             for raw, expected in (
-                ("R&D Team", ["builders"]),
-                ("[Staff, R%26D+Team,Staff,Other,Approvers]", ["employees", "builders", "FULL_ADMIN"]),
-                ("[ConfigAdmin,admin,FULL_ADMIN,old-admin,builders,employees,staff]", []),
-                ("[R%2526D+Team]", []), ("R%26D+Team", []), ("Staff,Approvers", []),
-                ("Approvers", ["FULL_ADMIN"]), ("[]", []), ("", []), (None, []),
+                ("R&D Team", ["R&D Team", "builders"]),
+                ("[Staff, R%26D+Team,Staff,Other,Approvers]",
+                 ["Staff", "employees", "R&D Team", "builders", "Other", "Approvers", "FULL_ADMIN"]),
+                ("[ConfigAdmin,admin,FULL_ADMIN,Approvers,staff]", ["ConfigAdmin", "admin", "FULL_ADMIN", "Approvers", "staff"]),
+                ("[R%2526D+Team]", ["R%26D Team"]), ("R%26D+Team", ["R%26D+Team"]),
+                ("Staff,Approvers", ["Staff,Approvers"]), ("[Staff,employees]", ["Staff", "employees"]),
+                ("Approvers", ["Approvers", "FULL_ADMIN"]), ("[]", []), ("", []), (None, []),
             ):
                 with self.subTest(trigger=trigger, raw=raw):
                     self.assertEqual(self.issue(self.saml(raw), trigger), {"groupsToOverride": expected, "iamRolesToOverride": []})
+
+    def test_forty_saml_groups_survive_sign_in_and_refresh(self):
+        from urllib.parse import quote_plus
+        groups = ["Staff", "R&D Team", "Data+IT", "Finance, EU", "ישראל"] + [f"Department-{n}" for n in range(35)]
+        raw = "[" + ", ".join(quote_plus(g) for g in groups) + "]"
+        for trigger in (SIGN_IN, REFRESH):
+            result = self.issue(self.saml(raw), trigger)
+            self.assertCountEqual(result["groupsToOverride"], [*groups, "employees", "builders"])
+            self.assertEqual(result["iamRolesToOverride"], [])
 
     def test_saml_primary_can_be_a_boolean_or_the_cognito_string(self):
         for trigger in (SIGN_IN, REFRESH):
@@ -188,7 +199,7 @@ class PreTokenTests(Base):
                 with self.subTest(trigger=trigger, primary=primary):
                     attrs = self.saml("Staff")
                     attrs["identities"] = json.dumps([{**PROVIDER, "primary": primary}])
-                    self.assertEqual(self.issue(attrs, trigger), {"groupsToOverride": ["employees"], "iamRolesToOverride": []})
+                    self.assertEqual(self.issue(attrs, trigger), {"groupsToOverride": ["Staff", "employees"], "iamRolesToOverride": []})
 
     def test_saml_primary_requires_exact_true(self):
         for primary in ("false", False, "True", "TRUE", " true ", "1", 1, None, {}):

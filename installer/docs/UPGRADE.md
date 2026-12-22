@@ -28,7 +28,10 @@ links stack stay in that stack. A fresh installation creates the rule before sta
 
 For SAML, add [the explicit group mapping](CONFIGURATION.md#saml-groups). Verify the pool tier, review previously
 stored group values and revoke old sessions before enabling the trigger. Confirm that the initial local
-administrator retains access after sign-in and token refresh. A platform rollback alone cannot undo a pool or
+administrator retains access after sign-in and token refresh. The updated SAML trigger forwards all
+original group names and adds the mapped DIAL roles. Before upgrading, review which groups the IdP
+releases, especially names that grant privileged access such as `admin` and `FULL_ADMIN`.
+A platform rollback alone cannot undo a pool or
 network change. For earlier revisions the stack update also grants Deployment Manager read access to its
 local MCP proxy repository.
 

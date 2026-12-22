@@ -297,7 +297,9 @@ class Wizard:
                              "Use 1-32 letters, digits, periods, underscores or dashes. COGNITO is reserved.")
         url = self.text("SAML metadata URL", pattern=r"https://.+", hint="It must start with https://")
         signout = self.yes_no("Sign users out of the identity provider too?", False)
-        self.say("Enter the exact SAML GroupName for each DIAL level you want to grant. Leave unused levels blank.")
+        self.say("DIAL receives every group name from this SAML provider. Names such as admin or FULL_ADMIN can grant "
+                 "administrative access. Check the groups your provider sends.")
+        self.say("Enter the exact GroupName for each additional DIAL role. Leave unused levels blank.")
         pattern = load_schema()["$defs"]["samlGroup"]["pattern"]
         mapping = {}
         while not mapping:

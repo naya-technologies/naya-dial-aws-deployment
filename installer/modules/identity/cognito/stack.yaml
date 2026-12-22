@@ -223,6 +223,9 @@ Resources:
                   if (not item or item != item.strip() or "[" in item or "]" in item
                           or any(ord(char) < 32 or ord(char) == 127 for char in item)):
                       raise ValueError("Invalid SAML group name")
+                  # Preserve the IdP group itself, including names used directly by DIAL policy.
+                  if item not in roles:
+                      roles.append(item)
                   role = MAPPING.get(item)
                   if role and role not in roles:
                       roles.append(role)
