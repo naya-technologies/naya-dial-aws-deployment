@@ -241,7 +241,8 @@ Resources:
                   identities = json.loads(attrs.get("identities", "[]"))
                   if (not external or not isinstance(identities, list) or len(identities) != 1
                           or not isinstance(identities[0], dict)
-                          or identities[0].get("primary") is not True
+                          # Cognito also serializes primary as the string "true" in user attributes.
+                          or (identities[0].get("primary") is not True and identities[0].get("primary") != "true")
                           or not isinstance(identities[0].get("userId"), str)
                           or not identities[0]["userId"].strip()
                           or identities[0].get("providerType") != "SAML"

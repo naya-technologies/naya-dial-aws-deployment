@@ -182,6 +182,21 @@ class PreTokenTests(Base):
                 with self.subTest(trigger=trigger, raw=raw):
                     self.assertEqual(self.issue(self.saml(raw), trigger), {"groupsToOverride": expected, "iamRolesToOverride": []})
 
+    def test_saml_primary_can_be_a_boolean_or_the_cognito_string(self):
+        for trigger in (SIGN_IN, REFRESH):
+            for primary in ("true", True):
+                with self.subTest(trigger=trigger, primary=primary):
+                    attrs = self.saml("Staff")
+                    attrs["identities"] = json.dumps([{**PROVIDER, "primary": primary}])
+                    self.assertEqual(self.issue(attrs, trigger), {"groupsToOverride": ["employees"], "iamRolesToOverride": []})
+
+    def test_saml_primary_requires_exact_true(self):
+        for primary in ("false", False, "True", "TRUE", " true ", "1", 1, None, {}):
+            with self.subTest(primary=primary), self.assertRaisesRegex(ValueError, "Untrusted"):
+                attrs = self.saml("Approvers")
+                attrs["identities"] = json.dumps([{**PROVIDER, "primary": primary}])
+                self.issue(attrs)
+
     def test_rejects_untrusted_linked_and_ambiguous_profiles(self):
         attrs = self.saml("Approvers")
         for trigger in (SIGN_IN, REFRESH):
