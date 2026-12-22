@@ -54,7 +54,7 @@ def _document(ctx: Context, chart_values: dict) -> dict:
             f"This release's chart needs values this installer cannot provide: {', '.join(error.names)}",
             "Download the latest installer package (see `./dial-install releases`) and try again.",
         ) from error
-    merge(document, overlay_mod.overlay(ctx))
+    merge(document, overlay_mod.overlay(ctx, chart_values))
     if ctx.cfg["database"]["auth"] == "iam":                     # chart-owned value set for the IAM database login
         profile = layer_over(copy.deepcopy(chart_values), document)["installer"]["profiles"]["rdsIam"]["values"]
         layer_over(document, profile)

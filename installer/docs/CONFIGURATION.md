@@ -60,6 +60,12 @@ Changing `name`, the VPC or the region of an installed environment is not suppor
 
 Optional products are not configured in this file: see [ADDONS.md](ADDONS.md) (`./dial-install add-ons`).
 
+## Outbound access
+
+Core uses the S3 endpoint in the installation region for the deployment bucket. Realtime Analytics
+starts without downloading a topic classifier from Hugging Face. Event collection and InfluxDB
+reporting remain enabled. Automatic topic labels are unavailable in this configuration.
+
 ## SAML groups
 
 Choose SAML in `dial-install init` and enter each trusted group name exactly as the identity provider sends it.

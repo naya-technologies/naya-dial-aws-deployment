@@ -60,8 +60,7 @@ def _filled(ctx: Context, chart_values: dict, registry_host: str) -> dict:
     """Chart values with dummy text in every placeholder and every image pointing at `registry_host`:
     enough to render the workloads and read every image reference, without any infrastructure."""
     document = substitute.overrides(chart_values, {name: "dummy" for name in substitute.find(chart_values)})
-    for key, value in overlay.overlay(ctx).items():
-        document.setdefault(key, {}).update(value)
+    _merge_rewrite(document, overlay.overlay(ctx, chart_values))
     effective = copy.deepcopy(chart_values)
     _merge_rewrite(effective, document)
     _merge_rewrite(document, registry.redirect_to(effective, registry_host, source_prefix(ctx)))

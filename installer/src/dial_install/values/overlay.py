@@ -1,13 +1,28 @@
-"""Settings that cannot be a text placeholder (booleans)."""
+"""Installer settings supplied independently of chart placeholders."""
 
 from __future__ import annotations
+
+import json
 
 from ..context import Context
 
 
-def overlay(ctx: Context) -> dict:
+def overlay(ctx: Context, chart_values: dict) -> dict:
     features = ctx.cfg["features"]
-    return {
+    result = {
         "superset": {"enabled": features["analytics"]},
         "deployment-manager": {"enabled": features["deployment_manager"]},
     }
+    core = chart_values.get("dial", {}).get("core", {}).get("env", {})
+    if core.get("aidial.storage.provider") == "aws-s3" and "aidial.storage.overrides" not in core:
+        # The S3 gateway endpoint covers this region. jclouds otherwise probes the global endpoint.
+        endpoint = f"https://s3.{ctx.region}.amazonaws.com"
+        overrides = {
+            "jclouds.endpoint": endpoint, "jclouds.region": ctx.region, "jclouds.regions": ctx.region,
+            f"jclouds.region.{ctx.region}.endpoint": endpoint,
+        }
+        result["dial"] = {"core": {"env": {"aidial.storage.overrides": json.dumps(overrides, separators=(",", ":"))}}}
+    if "realtime-analytics" in chart_values:
+        # Empty values disable the image's startup download of the optional topic classifier.
+        result["realtime-analytics"] = {"env": {"TOPIC_MODEL": "", "TOPIC_EMBEDDINGS_MODEL": ""}}
+    return result

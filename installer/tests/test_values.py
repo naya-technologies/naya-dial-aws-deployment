@@ -137,6 +137,25 @@ class BuiltValuesTests(Base):
         self.ctx = make_ctx()
         self.built = values.build(self.ctx, CHART_VALUES)
 
+    def test_core_contacts_regional_s3_without_global_bucket_discovery(self):
+        for region in ("il-central-1", "us-east-1"):
+            ctx = make_ctx(cfg=resolved(aws={"region": region}))
+            env = values.build(ctx, CHART_VALUES)["dial"]["core"]["env"]
+            expected = f"https://s3.{region}.amazonaws.com"
+            self.assertEqual(json.loads(env["aidial.storage.overrides"]), {
+                "jclouds.endpoint": expected, "jclouds.region": region, "jclouds.regions": region,
+                f"jclouds.region.{region}.endpoint": expected,
+            })
+            self.assertEqual(env["aidial.storage.bucket"], ctx.outputs["storage"]["S3BucketName"])
+
+    def test_analytics_starts_offline_and_keeps_influx_settings(self):
+        env = self.built["realtime-analytics"]["env"]
+        self.assertEqual((env["TOPIC_MODEL"], env["TOPIC_EMBEDDINGS_MODEL"]), ("", ""))
+        self.assertTrue(env["INFLUX_API_TOKEN"])
+        preview = mirror._filled(self.ctx, CHART_VALUES, "test.registry")
+        self.assertEqual(preview["realtime-analytics"]["env"]["INFLUX_API_TOKEN"], "dummy")
+        self.assertEqual(preview["dial"]["core"]["env"]["aidial.storage.bucket"], "dummy")
+
     def test_every_public_host_has_an_ingress_on_the_shared_alb(self):
         hosts = self.ctx.cfg["domain"]["hosts"]
         ingresses = {
@@ -578,6 +597,10 @@ class RealHelmTests(Base):
             return {item["name"]: item.get("value") for item in pod["containers"][0]["env"]}
 
         hosts = ctx.cfg["domain"]["hosts"]
+        core = json.loads(env("dial-core")["aidial.storage.overrides"])
+        self.assertEqual(core["jclouds.endpoint"], f"https://s3.{ctx.region}.amazonaws.com")
+        analytics = env("dial-realtime-analytics")
+        self.assertEqual((analytics["TOPIC_MODEL"], analytics["TOPIC_EMBEDDINGS_MODEL"]), ("", ""))
         self.assertEqual(env("dial-superset")["SUPERSET_PUBLIC_BASE_URL"], "https://" + hosts["superset"])
         self.assertEqual(env("dial-superset")["SUPERSET_EMBED_ALLOWED_DOMAINS"], "https://" + hosts["chat"])
         for name in ("MCP", "ROUTES"):
