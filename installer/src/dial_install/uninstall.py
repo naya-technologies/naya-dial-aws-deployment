@@ -26,6 +26,8 @@ from .values import placeholders
 REVISION_TAG = "dial-install:infra-revision"        # set on every stack by infra.deploy
 ISTIO_SERVICE = f"{ISTIO_NAMESPACE}/istio-ingressgateway"
 LAST_SLOTS = ("endpoints", "network", "storage")    # deleted after everything else, in this order
+SECRET_DELETE_TIMEOUT_SECONDS = 120
+SECRET_POLL_SECONDS = 5
 Say = Callable[[str], None]
 
 
@@ -435,10 +437,6 @@ class Uninstaller:
             self.cloud.aws("ecr", "delete-repository", "--repository-name", repo, "--force", write=True, check=False)
 
     def secret_and_logs(self) -> None:
-        if not self.keep_secret:
-            self.say("  Deleting the secret")
-            self.cloud.aws("secretsmanager", "delete-secret", "--secret-id", self.ctx.secret_arn,
-                           "--force-delete-without-recovery", write=True, check=False)
         cluster = self.ctx.cluster_name
         for prefix in (f"/aws/eks/{cluster}/", f"/aws/containerinsights/{cluster}/", f"/aws/rds/cluster/{self.ctx.name}-"):
             groups = self.cloud.aws_json("logs", "describe-log-groups", "--log-group-name-prefix", prefix, check=False) or {}
@@ -451,8 +449,36 @@ class Uninstaller:
                 if name.startswith(f"{self.ctx.name}-database-"):
                     self.cloud.aws("rds", "delete-db-cluster-snapshot", "--db-cluster-snapshot-identifier", name,
                                    write=True, check=False)
+        if not self.keep_secret:
+            self.say("  Deleting the secret")
+            self.cloud.aws("secretsmanager", "delete-secret", "--secret-id", self.ctx.secret_arn,
+                           "--force-delete-without-recovery", write=True)
 
     # ---- the final check -----------------------------------------------------------------------
+    def _secret_exists(self) -> bool:
+        # ListSecrets can lag behind deletion. Check only the original ARN, even if the name is reused.
+        try:
+            self.cloud.aws("secretsmanager", "describe-secret", "--secret-id", self.ctx.secret_arn)
+        except CommandError as error:
+            if error.stderr.startswith("ResourceNotFoundException") or "(ResourceNotFoundException)" in error.stderr:
+                return False
+            raise
+        return True
+
+    def _secret_remains(self) -> bool:
+        if not self._secret_exists():
+            return False
+        if self.dry_run:
+            return True
+        self.say("  Waiting for Secrets Manager to finish deleting the secret")
+        deadline = time.monotonic() + SECRET_DELETE_TIMEOUT_SECONDS
+        while (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(SECRET_POLL_SECONDS, remaining))
+            if not self._secret_exists():
+                return False
+        self.say("  Secret deletion not confirmed in time. Recheck with ./dial-install uninstall --dry-run.")
+        return True
+
     def leftovers(self) -> list[str]:
         """Things of this installation that still exist and may cost money."""
         left: list[str] = []
@@ -477,9 +503,8 @@ class Uninstaller:
                 left.append(f"stack {stack}")
         left += [f"disk {v['VolumeId']}" for v in self.volumes()]
         left += [f"image repository {r}" for r in ([] if self.keep_images else self.repositories())]
-        if not self.keep_secret:
-            secrets = self.cloud.aws_json("secretsmanager", "list-secrets", "--include-planned-deletion", check=False) or {}
-            left += [f"secret {s['Name']}" for s in secrets.get("SecretList", []) if s["ARN"] == self.ctx.secret_arn]
+        if not self.keep_secret and self._secret_remains():
+            left.append(f"secret {self.ctx.secret_arn.split(':secret:')[-1]}")
         return left
 
 

@@ -92,7 +92,7 @@ Every layer is a small module. See [docs/DEVELOPING.md](docs/DEVELOPING.md).
 ## Safety properties
 
 - `check`, `plan` and `status` never change anything. `apply --dry-run` prints every command without running it.
-- Secrets live in one AWS Secrets Manager secret that **you** create. The installer only reads it.
+- The wizard can create the installation secret or use an existing one. By default, `uninstall` deletes the configured secret in either case. Use `--keep-secret` to retain it.
 - Helm is never run with `--wait`; readiness is verified separately with clear messages.
 - Every AWS call carries an explicit region; every kubectl/helm call carries an explicit context.
 - CloudFormation owns infrastructure state. Keep installer logs, the S3 progress object and its previous versions private.

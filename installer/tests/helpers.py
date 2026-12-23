@@ -78,6 +78,7 @@ def empty_s3(argv):
 def make_ctx(cfg=None, responses=None, dry_run=False, with_outputs=True, release=None):
     answers = {("helm", "show", "values"): Result(0, CHART_VALUES_TEXT), ("helm", "list"): ok_json([]),
                ("aws", "eks", "describe-cluster"): Result(254, "", "ResourceNotFoundException"),
+               ("aws", "secretsmanager", "describe-secret"): Result(254, "", "ResourceNotFoundException"),
                ("aws", "iam", "get-role"): Result(254, "", "NoSuchEntity"),
                ("aws", "s3", "cp"): empty_s3, **(responses or {})}
     runner = FakeRunner(answers, dry_run=dry_run)

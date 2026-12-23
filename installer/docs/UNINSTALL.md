@@ -23,13 +23,24 @@ What it does, in this order:
 3. Turns off the database deletion protection.
 4. Deletes the independent stacks together, then removes load balancers, target groups and security groups left
    behind, then `endpoints`, `network` and `storage` (emptying the bucket and the repositories first).
-5. Deletes the disks (EBS volumes) the cluster left behind, the mirrored images, the secret, the log groups and the final database snapshot (unless kept).
+5. Deletes the disks (EBS volumes) the cluster left behind, the mirrored images, the log groups, the final database snapshot and the secret (unless kept).
 6. Checks that nothing of the installation is left and lists what is, exiting with an error if something is.
 
 An infrastructure stack must have a revision tag and the matching `dial-install:installation=<name>` tag.
 Mirrored repositories are selected by installation tag. A failed cleanup of controller-owned load balancers,
 target groups or security groups stops the command before it deletes the network stack. Resolve the
 reported error, then resume with the same installation name and configuration.
+
+## Secret deletion
+
+The installer requests immediate deletion of the secret identified by `secrets.arn` once.
+During the final check it polls Secrets Manager every five seconds for up to two minutes.
+If the secret is still present, the command exits with a nonzero status and lists it.
+Use `./dial-install uninstall --dry-run` to recheck without deleting anything or waiting.
+
+The operator needs `secretsmanager:DeleteSecret` and `secretsmanager:DescribeSecret` on that ARN.
+The dry run uses only `DescribeSecret` for this check. With `--keep-secret` the installer
+skips both operations.
 
 ## License tiers
 
@@ -98,7 +109,7 @@ or a `k8s-*` name alone cannot establish ownership.
 |---|---|---|
 | Product images in ECR (`naya-technologies-by-epam/*`) | Created by `apply`, not by a stack. They cost storage. Keep them to make the next installation faster. | `aws ecr delete-repository --repository-name <repo> --force` |
 | The storage bucket | `DeletionPolicy: Retain` (customer data). | Empty it, then `aws s3api delete-bucket` |
-| The secret | You created it. | `aws secretsmanager delete-secret --secret-id dial/<name> --force-delete-without-recovery` |
+| The installation secret | Use the original ARN from `secrets.arn` only if the secret is dedicated to this installation. | `aws secretsmanager delete-secret --secret-id <secret-arn> --force-delete-without-recovery` |
 | Final database snapshot | Kept by the database stack. | `aws rds delete-db-cluster-snapshot` |
 | CloudWatch log groups | EKS and RDS create them. | `aws logs delete-log-group` |
 | AWS License Manager service-linked role | Shared by every product in the account; costs nothing. | Leave it. |

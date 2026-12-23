@@ -10,7 +10,8 @@ import yaml
 
 from helpers import (Base, CHART_VALUES_TEXT, FAKE_OUTPUTS, PLATFORM_CHART, RELEASE, ROOT, SECRET_ARN,
                      created_vpc_responses, empty_s3, example, make_ctx, ok_json, owned_stack, resolved)
-from dial_install import checks, db_bootstrap, deploy, evaluation, licenses, secrets, tools, workflow
+from dial_install import checks, db_bootstrap, deploy, evaluation, licenses, secrets, tools, uninstall, workflow
+from dial_install.errors import CommandError, SessionExpired
 from dial_install.runner import FakeRunner, Result
 
 CHART_VALUES = yaml.safe_load(CHART_VALUES_TEXT)
@@ -64,6 +65,7 @@ def aws_fakes(secret_doc=None, deployed=True):
         ("aws", "eks", "describe-nodegroup"): describe_nodegroup,
         ("aws", "sts", "get-caller-identity"): ok_json({"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:user/me"}),
         ("aws", "secretsmanager", "get-secret-value"): Result(0, json.dumps(secret_doc or secrets.generate())),
+        ("aws", "secretsmanager", "describe-secret"): Result(254, "", "ResourceNotFoundException"),
         ("aws", "acm", "describe-certificate"): ok_json({"Certificate": {"Status": "ISSUED", "SubjectAlternativeNames": CERT_NAMES}}),
         ("aws", "ec2", "describe-instance-type-offerings"): ok_json({"InstanceTypeOfferings": [
             {"InstanceType": t} for t in ("c6i.xlarge", "c6i.large")]}),
@@ -974,8 +976,59 @@ class UninstallTests(Base):
     def test_keep_flags_are_respected(self):
         _, _, runner = self.run_uninstall(assume_yes=True, keep_secret=True, keep_images=True, keep_snapshot=True)
         text = " ".join(self.writes(runner))
-        self.assertNotIn("delete-secret", text)
+        self.assertFalse(runner.called("aws", "secretsmanager"))
         self.assertNotIn("delete-db-cluster-snapshot", text)
+
+    def run_secret_cleanup(self, responses):
+        # At the final inventory all stacks and the cluster have already disappeared.
+        runner = FakeRunner({**aws_fakes(deployed=False), **responses})
+        say = Capture()
+        code = workflow.cmd_uninstall(options(assume_yes=True), runner, say)
+        return code, say.text, runner
+
+    def test_waits_for_the_original_secret_even_when_the_list_is_stale(self):
+        pending = {"ARN": SECRET_ARN, "Name": "dial/acme", "DeletedDate": "2026-12-23T15:13:00Z"}
+        missing = Result(254, "", "An error occurred (ResourceNotFoundException) when calling the DescribeSecret operation")
+        replies = iter([ok_json(pending), ok_json(pending), missing])
+        code, text, runner = self.run_secret_cleanup({
+            ("aws", "secretsmanager", "describe-secret"): lambda _: next(replies),
+            ("aws", "secretsmanager", "list-secrets"): ok_json({"SecretList": [pending]}),
+        })
+        self.assertEqual(code, 0, text)
+        self.assertEqual(len(runner.called("aws", "secretsmanager", "delete-secret", "--secret-id", SECRET_ARN)), 1)
+        self.assertEqual(len(runner.called("aws", "secretsmanager", "describe-secret", "--secret-id", SECRET_ARN)), 3)
+        self.assertEqual(uninstall.time.monotonic(), 2 * uninstall.SECRET_POLL_SECONDS)
+        self.assertNotIn("Still present", text)
+
+    def test_missing_secret_on_rerun_does_not_wait(self):
+        code, _, runner = self.run_secret_cleanup({
+            ("aws", "secretsmanager", "describe-secret"): Result(254, "", "ResourceNotFoundException"),
+        })
+        self.assertEqual(code, 0)
+        self.assertEqual(len(runner.called("aws", "secretsmanager", "describe-secret")), 1)
+        self.assertEqual(uninstall.time.monotonic(), 0)
+
+    def test_secret_timeout_reports_the_leftover_without_repeating_delete(self):
+        code, text, runner = self.run_secret_cleanup({
+            ("aws", "secretsmanager", "describe-secret"): ok_json({"ARN": SECRET_ARN, "Name": "dial/acme"}),
+        })
+        self.assertEqual(code, 1)
+        self.assertIn("Still present", text)
+        self.assertIn("secret dial/acme", text)
+        self.assertEqual(len(runner.called("aws", "secretsmanager", "delete-secret")), 1)
+        self.assertEqual(uninstall.time.monotonic(), uninstall.SECRET_DELETE_TIMEOUT_SECONDS)
+
+    def test_secret_errors_are_not_mistaken_for_absence(self):
+        for command in ("delete-secret", "describe-secret"):
+            with self.subTest(command=command), self.assertRaisesRegex(CommandError, "AccessDenied"):
+                self.run_uninstall(assume_yes=True, extra={
+                    ("aws", "secretsmanager", command): Result(254, "", "AccessDeniedException"),
+                })
+        with self.assertRaises(SessionExpired):
+            self.run_uninstall(assume_yes=True, extra={
+                ("aws", "secretsmanager", "describe-secret"): Result(254, "", "ExpiredToken"),
+            })
+        self.assertEqual(uninstall.time.monotonic(), 0)
 
     def test_stack_without_the_installer_tag_is_left_alone(self):
         stack = {"Stacks": [{"StackStatus": "CREATE_COMPLETE", "Tags": []}]}
@@ -985,6 +1038,14 @@ class UninstallTests(Base):
 
     def test_dry_run_changes_nothing_and_needs_no_question(self):
         asked = []
-        runner = FakeRunner({**aws_fakes()}, dry_run=True)
-        workflow.cmd_uninstall(options(dry_run=True), runner, Capture(), ask=lambda q: asked.append(q) or "")
+        runner = FakeRunner({
+            **aws_fakes(deployed=False),
+            ("aws", "secretsmanager", "delete-secret"): lambda _: self.fail("Dry run executed DeleteSecret"),
+            ("aws", "secretsmanager", "describe-secret"): ok_json({"ARN": SECRET_ARN, "Name": "dial/acme"}),
+        }, dry_run=True)
+        say = Capture()
+        workflow.cmd_uninstall(options(dry_run=True), runner, say, ask=lambda q: asked.append(q) or "")
+        self.assertIn("secret dial/acme", say.text)
         self.assertEqual(asked, [])
+        self.assertEqual(len(runner.called("aws", "secretsmanager", "describe-secret")), 1)
+        self.assertEqual(uninstall.time.monotonic(), 0)
