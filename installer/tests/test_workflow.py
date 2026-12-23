@@ -10,7 +10,7 @@ import yaml
 
 from helpers import (Base, CHART_VALUES_TEXT, FAKE_OUTPUTS, PLATFORM_CHART, RELEASE, ROOT, SECRET_ARN,
                      created_vpc_responses, empty_s3, example, make_ctx, ok_json, owned_stack, resolved)
-from dial_install import checks, deploy, licenses, secrets, tools, workflow
+from dial_install import checks, db_bootstrap, deploy, evaluation, licenses, secrets, tools, workflow
 from dial_install.runner import FakeRunner, Result
 
 CHART_VALUES = yaml.safe_load(CHART_VALUES_TEXT)
@@ -157,7 +157,8 @@ def cluster_fakes(chart="naya-helm-deployment-2026.10.1"):
         ("kubectl", "--context", "dial-acme", "-n", "dial", "get", "statefulset"): ok_json({"items": []}),
         ("kubectl", "--context", "dial-acme", "-n", "dial", "get", "pods"): ok_json(
             {"items": [{"metadata": {"name": "dial-core-1", "creationTimestamp": "2026-01-02T00:00:00Z"}}]}),
-        ("kubectl", "--context", "dial-acme", "-n", "dial", "logs"): Result(0, "Core licensing database and IAM login are ready\n"),
+        ("kubectl", "--context", "dial-acme", "-n", "dial", "logs"): Result(
+            0, "Core licensing database and IAM login are ready\nDIAL service key registration verified\n"),
         ("kubectl", "--context", "dial-acme", "-n", "dial", "get", "ingress"): ok_json({"items": [{
             "spec": {"rules": [{"host": "chat.dial.acme.example"}, {"host": "admin.dial.acme.example"}]},
             "status": {"loadBalancer": {"ingress": [{"hostname": "alb-1.elb.amazonaws.com"}]}}}]}),
@@ -469,6 +470,17 @@ class ApplyTests(Base):
         self.assertGreater(len(runner.writes), 20)
         self.assertTrue(any(a[:3] == ["aws", "cloudformation", "deploy"] for a in runner.writes))
 
+    def test_an_old_core_image_stops_the_install_before_evaluation_secrets_or_helm(self):
+        from dial_install.errors import InstallerError
+        runner = self.full_runner()
+        runner.responses[("kubectl", "--context", "dial-acme", "-n", "dial", "logs")] = Result(
+            0, "Core licensing database and IAM login are ready\n")
+        with mock.patch.object(evaluation, "create_secrets") as create_secrets:
+            with self.assertRaisesRegex(InstallerError, "did not confirm service key registration"):
+                self.run_apply(runner)
+        create_secrets.assert_not_called()
+        self.assertFalse(runner.called("helm", "upgrade", "--install", "dial"))
+
     def test_blocking_problem_prevents_any_write(self):
         runner = FakeRunner({**aws_fakes(deployed=False),
                              ("aws", "acm", "describe-certificate"): ok_json({"Certificate": {"Status": "FAILED", "SubjectAlternativeNames": []}})})
@@ -563,6 +575,44 @@ class UpgradeTests(Base):
         self.assertEqual(code, 0, say.text)
         self.assertIn("Already up to date", say.text)
         self.assertEqual(runner.writes, [kw for kw in runner.writes if kw[0] == "aws" and "update-kubeconfig" in kw])
+
+    def test_upgrade_registers_the_original_installation_keys_before_helm(self):
+        secret_doc = secrets.generate()
+
+        def change_project(document):
+            document["dial"]["core"]["secrets"]["aidial.config.json"] = json.dumps(
+                {"keys": {"other": {"project": "DIAL Admin", "roles": ["admin"]}}})
+
+        with mock.patch.object(db_bootstrap, "manifests", wraps=db_bootstrap.manifests) as manifests:
+            code, say, runner = self.run_upgrade("naya-helm-deployment-2026.12.1", extra=self.live(secret_doc, change_project))
+        self.assertEqual(code, 0, say.text)
+        inputs = manifests.call_args.kwargs["registration"]
+        ctx = manifests.call_args.args[0]
+        self.assertEqual(inputs["CORE_SERVICE_ADMIN_KEY"], secret_doc["core_admin_api_key"])
+        self.assertEqual(inputs["CORE_SERVICE_EVALUATION_KEY"], evaluation.service_key(ctx))
+        check = next(i for i, cmd in enumerate(runner.writes) if "--container=core-licensing" in cmd)
+        helm = next(i for i, cmd in enumerate(runner.writes) if cmd[:4] == ["helm", "upgrade", "--install", "dial"])
+        self.assertLess(check, helm)
+
+    def test_retained_helm_override_cannot_redirect_service_key_registration(self):
+        from dial_install.errors import InstallerError
+        for path, value in (("dial.core.image.tag", "stale-image"), ("dial.core.image.repository", "other-image"),
+                            ("dial.core.env.SPEC_STRING", "different-product"), ("ef-backend.enabled", False)):
+            with self.subTest(path=path):
+                def change(document):
+                    target = document
+                    for part in path.split(".")[:-1]:
+                        target = target.setdefault(part, {})
+                    target[path.split(".")[-1]] = value
+
+                with mock.patch.object(workflow.handoff, "load_managed_paths", return_value=[]), \
+                        mock.patch.object(db_bootstrap, "run") as bootstrap, mock.patch.object(deploy, "helm_upgrade") as helm:
+                    with self.assertRaises(InstallerError) as raised:
+                        self.run_upgrade("naya-helm-deployment-2026.11.3", extra=self.live(secrets.generate(), change))
+                self.assertIn("Retained Helm setting " + path, raised.exception.message)
+                self.assertNotIn("different-product", raised.exception.message)
+                bootstrap.assert_not_called()
+                helm.assert_not_called()
 
     def test_diff_shows_changes_and_hides_secrets(self):
         secret_doc = secrets.generate()

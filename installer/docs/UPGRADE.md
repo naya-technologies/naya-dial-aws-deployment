@@ -22,6 +22,20 @@ can reach the private API from the VPC or a connected network.
 ./dial-install upgrade
 ```
 
+### Service key registration
+
+For releases that declare `installer.coreServiceKeyRegistration`, an installation
+with User Management uses the Core JDBC bootstrap to register the existing Admin
+and Evaluation keys for API-key accounting. Keep the original installation secret.
+The installer derives the Evaluation credential only when Evaluation is enabled.
+There is no additional wizard input. User roles and model access remain unchanged.
+
+Use the matching installer, chart and Core image for the upgrade. An unchanged
+release with no planned changes skips database preparation. The bootstrap must
+confirm registration before the applications are upgraded. If confirmation fails,
+check the original secret, the selected Core image and access to the Job logs.
+Rerunning with different credentials cannot replace the registered pair.
+
 ### Release 2026.12.1
 
 Use installer 2.2.1 with the matching image list. Finish any interrupted 2.2.0 command using the

@@ -132,12 +132,21 @@ def hand_made(ctx: Context, document: dict, defaults: dict) -> dict:
     new = leaf_paths(document)
     kept: dict = {}
     names = []
+    # The privileged bootstrap Job always uses the release image and the installation secret.
+    # A retained override must not silently select a different runtime after registration.
+    registering = (defaults.get("installer", {}).get("coreServiceKeyRegistration") is True
+                   and ctx.cfg["features"]["user_management"])
+    registration_paths = {"dial.core.image.registry", "dial.core.image.repository", "dial.core.image.tag",
+                          "dial.core.image.digest", "dial.core.env.SPEC_STRING", "ef-backend.enabled", "eval-metrics.enabled"}
     for path in sorted(leaf_paths(live) - set(previous) - new):
         parts = path.split(".")
         if any(p == path or p.startswith(path + ".") or path.startswith(p + ".") for p in new):
             continue                                     # the installer sets this value (or part of it) now
         if _get(defaults, parts[:-1]) is _MISSING:
             continue                                     # the new chart has no such setting any more
+        if registering and path in registration_paths and _get(live, parts) != _get(defaults, parts):
+            raise InstallerError(f"Retained Helm setting {path} conflicts with Core service key registration.",
+                                 "Review this override against the target release before upgrading. No secret values are shown.")
         target = kept
         for part in parts[:-1]:
             target = target.setdefault(part, {})

@@ -9,6 +9,8 @@ adminRdsIam:
 installer:
   # Use the Core image to run Flyway before deploying the workloads.
   coreDatabaseBootstrap: jdbc
+  # The Core bootstrap command can register the installation's service keys.
+  coreServiceKeyRegistration: true
   # The registry every image reference in this chart points to by default (what the Marketplace validates).
   # dial-install replaces it with registry.source, or with the customer's own ECR when images are copied.
   registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com/naya-technologies-by-epam
