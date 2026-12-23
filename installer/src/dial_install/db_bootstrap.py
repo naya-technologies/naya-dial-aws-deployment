@@ -2,7 +2,7 @@
 
 A short Job runs inside the cluster as the master user over a verified TLS connection. Core can use its own
 JDBC/Flyway bootstrap command. The legacy mode continues to support older Core images.
-The Job reads the master password from a temporary Secret.
+The Job reads the master password and any Core service credentials from a temporary Secret.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from .errors import CommandError, InstallerError
 NAME = "dial-admin-rds-iam-bootstrap"
 TIMEOUT_SECONDS = 600                          # the first pull of a large image takes minutes
 USER_PATTERN = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+REGISTRATION_VERIFIED = "DIAL service key registration verified"
 
 # Statements verified against Aurora PostgreSQL.
 ADMIN_SQL_PATH = ROOT / "assets" / "admin-iam-bootstrap.sql"
@@ -50,6 +51,33 @@ def requires_psql(ctx: Context, effective_values: dict) -> bool:
     return needed and not uses_jdbc_bootstrap(ctx, effective_values)
 
 
+def _registration_inputs(ctx: Context, effective_values: dict) -> dict[str, str]:
+    env = effective_values.get("dial", {}).get("core", {}).get("env", {})
+    if (effective_values.get("installer", {}).get("coreServiceKeyRegistration") is not True
+            or str(env.get("aidial.userManagement.enabled")).lower() != "true"):
+        return {}
+    if not uses_jdbc_bootstrap(ctx, effective_values):
+        raise InstallerError("Core service key registration requires PostgreSQL licensing and database.core_bootstrap: jdbc.")
+
+    # These are the credentials issued by this installation, independent of the editable Core project catalog.
+    inputs = {
+        "CORE_SERVICE_ADMIN_KEY": ctx.secret.get("core_admin_api_key"),
+        "CORE_ENCRYPTION_SECRET": ctx.secret.get("core_encryption_secret"),
+        "SPEC_STRING": env.get("SPEC_STRING"),
+    }
+    if evaluation.enabled(effective_values):
+        seed = ctx.secret.get("dial_api_key")
+        if not isinstance(seed, str) or not seed.strip():
+            raise InstallerError("The installation secret is missing dial_api_key for Evaluation.")
+        inputs["CORE_SERVICE_EVALUATION_KEY"] = evaluation.service_key(ctx)
+        if inputs["CORE_SERVICE_ADMIN_KEY"] == inputs["CORE_SERVICE_EVALUATION_KEY"]:
+            raise InstallerError("The Admin and Evaluation service keys must be distinct.")
+    for name, value in inputs.items():
+        if not isinstance(value, str) or not value.strip():
+            raise InstallerError(f"Core service key registration requires {name}.")
+    return inputs
+
+
 def core_script() -> str:
     schema = (ROOT / "assets" / "core-licensing.sql").read_text(encoding="utf-8")
     return r"""psql --set=ON_ERROR_STOP=1 <<'SQL'
@@ -73,6 +101,13 @@ $guard$;
 """ + schema + """
 GRANT USAGE ON SCHEMA dial_licensing TO dial_core_licensing_iam;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA dial_licensing TO dial_core_licensing_iam;
+DO $guard$
+BEGIN
+    IF to_regclass('dial_licensing.service_api_keys') IS NOT NULL THEN
+        REVOKE INSERT, UPDATE, DELETE ON dial_licensing.service_api_keys FROM dial_core_licensing_iam;
+    END IF;
+END;
+$guard$;
 COMMIT;
 SQL
 """
@@ -93,7 +128,7 @@ def image(ctx: Context, effective_values: dict | None = None) -> str:
 
 def manifests(
     ctx: Context, bootstrap_image: str, *, core: bool = False, admin: bool = True, core_image: str | None = None,
-    evaluation_image: str | None = None,
+    evaluation_image: str | None = None, registration: dict[str, str] | None = None,
 ) -> dict[str, dict]:
     namespace = ctx.release["helm_release"]["namespace"]
     database = ctx.outputs["database"]
@@ -125,16 +160,20 @@ def manifests(
         port = database.get("DBPort", "5432")
         url = f"jdbc:postgresql://{database['DBEndpoint']}:{port}/postgres"
         core_environment = [*environment, {"name": "CORE_BOOTSTRAP_URL", "value": url}]
+        for name in registration or {}:
+            core_environment.append({"name": name, "valueFrom": {"secretKeyRef": {"name": f"{NAME}-db", "key": name}}})
         if admin:
             core_environment.extend([*admin_environment, {"name": "ADMIN_BOOTSTRAP_DATABASE", "value": database["DBName"]}])
             ca_files["admin-iam-bootstrap.sql"] = ADMIN_SQL_PATH.read_text(encoding="utf-8")
+        # A stale image must fail class loading before it can grant writes to the registry.
+        entrypoint = "ServiceKeyDatabaseBootstrap" if registration else "LicensingDatabaseBootstrap"
         containers.append({
             "name": "core-licensing", "image": core_image, "imagePullPolicy": "IfNotPresent",
             "securityContext": {**security, "runAsUser": 1001, "runAsGroup": 1001},
             "env": core_environment,
             "volumeMounts": mounts,
             "command": ["java", "-cp", "/app/lib/*"],
-            "args": ["com.epam.aidial.core.server.security.LicensingDatabaseBootstrap"],
+            "args": [f"com.epam.aidial.core.server.security.{entrypoint}"],
         })
     script = "" if core_image else (core_script() if core else "") + (admin_script() if admin else "")
     if script:
@@ -172,6 +211,7 @@ def manifests(
             "apiVersion": "v1", "kind": "Secret", "type": "Opaque",
             "metadata": {"name": f"{NAME}-db", "namespace": namespace, "labels": labels},
             "stringData": {"password": ctx.secret["db_master_password"],
+                           **(registration or {}),
                            **({"ef_password": evaluation.database_password(ctx)} if evaluation_image else {})},
         },
         "configmap": {
@@ -204,6 +244,11 @@ def run(ctx: Context, effective_values: dict, say: Callable[[str], None]) -> Non
     namespace = ctx.release["helm_release"]["namespace"]
     core = uses_postgres_licensing(effective_values)
     admin = ctx.cfg["database"]["auth"] == "iam"
+    registration = _registration_inputs(ctx, effective_values)
+    if registration:
+        # Also check retained Helm overrides on a resumed upgrade before writing any registration.
+        from . import deploy
+        deploy.render(ctx)
     evaluation_image = None
     if evaluation.enabled(effective_values):
         evaluation_image = evaluation.image(effective_values)
@@ -214,7 +259,8 @@ def run(ctx: Context, effective_values: dict, say: Callable[[str], None]) -> Non
         core_image_values = effective_values["dial"]["core"]["image"]
         core_image = f"{core_image_values['registry']}/{core_image_values['repository']}:{core_image_values['tag']}"
     bootstrap_image = image(ctx, effective_values) if requires_psql(ctx, effective_values) else ""
-    docs = manifests(ctx, bootstrap_image, core=core, admin=admin, core_image=core_image, evaluation_image=evaluation_image)
+    docs = manifests(ctx, bootstrap_image, core=core, admin=admin, core_image=core_image, evaluation_image=evaluation_image,
+                     registration=registration)
     if core:
         say("  Provisioning dialcore and its IAM database role")
     if evaluation_image:
@@ -233,14 +279,19 @@ def run(ctx: Context, effective_values: dict, say: Callable[[str], None]) -> Non
             kube("apply", "-f", "-", write=True, input_text=yaml.safe_dump(docs[kind]))
         waited = kube("-n", namespace, "wait", "--for=condition=complete", f"job/{NAME}", f"--timeout={TIMEOUT_SECONDS}s",
                       write=True, check=False)
-        logs = kube("-n", namespace, "logs", f"job/{NAME}", "--all-containers=true", "--tail=200", write=True, check=False)
+        source = "--container=core-licensing" if registration and waited.returncode == 0 else "--all-containers=true"
+        logs = kube("-n", namespace, "logs", f"job/{NAME}", source, "--tail=200", write=True, check=False)
         if waited.returncode != 0:
             raise InstallerError(
                 "Preparing the PostgreSQL databases failed.\n" + (logs.stdout or logs.stderr or waited.stderr).strip(),
                 "Check that the database is reachable from the cluster and that the bootstrap image can be pulled "
                 f"(kubectl --context {ctx.cloud.kube_context} -n {namespace} describe job/{NAME}).",
             )
-        say("  " + next((line for line in logs.stdout.splitlines() if line.startswith("iam_role=")), "database role is ready"))
+        lines = logs.stdout.splitlines()
+        if registration and not ctx.cloud.runner.dry_run and (logs.returncode != 0 or REGISTRATION_VERIFIED not in lines):
+            raise InstallerError("Core did not confirm service key registration.",
+                                 "Check access to the bootstrap Job logs and use the Core image matching this chart.")
+        say("  " + next((line for line in lines if line.startswith("iam_role=")), "database role is ready"))
     except CommandError as error:
         raise InstallerError(f"Could not run the database bootstrap Job.\n{error.stderr}") from error
     finally:

@@ -11,7 +11,7 @@ from unittest import mock
 
 import yaml
 
-from helpers import Base, CHART_VALUES_TEXT, FAKE_OUTPUTS, PLATFORM_CHART, ROOT, make_ctx, resolved
+from helpers import Base, CHART_VALUES_TEXT, FAKE_OUTPUTS, PLATFORM_CHART, ROOT, make_ctx, ok_json, resolved
 from dial_install import config, db_bootstrap, deploy, evaluation, mirror, modules, values
 from dial_install.errors import InstallerError
 from dial_install.runner import FakeRunner, Result
@@ -20,6 +20,8 @@ from dial_install.schema import validate
 CHART_VALUES = yaml.safe_load(CHART_VALUES_TEXT)
 CHART_CHARTS_TEXT = CHART_VALUES_TEXT + (PLATFORM_CHART / "Chart.yaml").read_text()
 HAVE_HELM = shutil.which("helm") is not None
+BOOTSTRAP_LOGS = ("kubectl", "--context", "dial-acme", "-n", "dial", "logs")
+VERIFIED = Result(0, "DIAL service key registration verified\n")
 
 
 def iam_ctx(**database):
@@ -163,7 +165,8 @@ class RenderedChartTests(Base):
 class BootstrapJobTests(Base):
     def run_bootstrap(self, ctx=None, responses=None):
         ctx = ctx or iam_ctx()
-        ctx.cloud.runner = FakeRunner({("helm", "show", "values"): Result(0, CHART_VALUES_TEXT), **(responses or {})})
+        ctx.cloud.runner = FakeRunner({("helm", "show", "values"): Result(0, CHART_VALUES_TEXT), ("helm", "list"): ok_json([]),
+                                       BOOTSTRAP_LOGS: VERIFIED, **(responses or {})})
         effective = values.effective(ctx, CHART_VALUES)
         say = []
         db_bootstrap.run(ctx, effective, say.append)
@@ -194,23 +197,95 @@ class BootstrapJobTests(Base):
         expected = f"{core['registry']}/{core['repository']}:{core['tag']}"
         analytics = effective["superset"]["image"]
         ef_image = f"{analytics['registry']}/{analytics['repository']}:{analytics['tag']}"
-        rendered = db_bootstrap.manifests(ctx, "", core=True, admin=False, core_image=expected, evaluation_image=ef_image)
-        with mock.patch.object(db_bootstrap, "manifests", return_value=rendered) as manifests:
+        with mock.patch.object(ctx.cloud, "kubectl", wraps=ctx.cloud.kubectl) as kube:
             self.run_bootstrap(ctx=ctx)
-        manifests.assert_called_once_with(ctx, "", core=True, admin=False, core_image=expected, evaluation_image=ef_image)
-        docs = rendered
-        containers = docs["job"]["spec"]["template"]["spec"]["containers"]
+        secret, configmap, job = [yaml.safe_load(call.kwargs["input_text"]) for call in kube.call_args_list
+                                  if call.args == ("apply", "-f", "-")]
+        containers = job["spec"]["template"]["spec"]["containers"]
         self.assertEqual([c["name"] for c in containers], ["core-licensing", "evaluation"])
         self.assertEqual(containers[1]["image"], ef_image)
-        self.assertNotIn(evaluation.database_password(ctx), yaml.safe_dump(docs["job"]))
+        self.assertNotIn(evaluation.database_password(ctx), yaml.safe_dump(job))
         container = containers[0]
         self.assertEqual(container["image"], expected)
         self.assertEqual(container["command"], ["java", "-cp", "/app/lib/*"])
-        self.assertTrue(container["args"][0].endswith(".LicensingDatabaseBootstrap"))
+        self.assertTrue(container["args"][0].endswith(".ServiceKeyDatabaseBootstrap"))
         env = {entry["name"]: entry for entry in container["env"]}
         self.assertTrue(env["CORE_BOOTSTRAP_URL"]["value"].endswith("/postgres"))
         self.assertIn("secretKeyRef", env["PGPASSWORD"]["valueFrom"])
-        self.assertNotIn(ctx.secret["db_master_password"], yaml.safe_dump(docs["job"]))
+        self.assertNotIn(ctx.secret["db_master_password"], yaml.safe_dump(job))
+        credentials = {
+            "CORE_SERVICE_ADMIN_KEY": ctx.secret["core_admin_api_key"],
+            "CORE_SERVICE_EVALUATION_KEY": evaluation.service_key(ctx),
+            "CORE_ENCRYPTION_SECRET": ctx.secret["core_encryption_secret"],
+            "SPEC_STRING": effective["dial"]["core"]["env"]["SPEC_STRING"],
+        }
+        public = json.dumps([configmap, job, ctx.cloud.runner.calls])
+        for name, value in credentials.items():
+            self.assertEqual(env[name]["valueFrom"]["secretKeyRef"], {"name": secret["metadata"]["name"], "key": name})
+            self.assertEqual(secret["stringData"][name], value)
+            self.assertNotIn(value, public)
+        self.assertNotIn(ctx.secret["dial_api_key"], json.dumps(secret))
+        self.assertTrue(credentials.keys().isdisjoint(entry["name"] for entry in containers[1]["env"]))
+        self.assertIn("--container=core-licensing", ctx.cloud.runner.called(*BOOTSTRAP_LOGS)[0])
+
+    def test_only_the_new_chart_with_user_management_receives_service_keys(self):
+        for scenario in ("older-chart", "um-off", "ef-off"):
+            with self.subTest(scenario=scenario):
+                ctx = iam_ctx()
+                effective = values.effective(ctx, CHART_VALUES)
+                if scenario == "older-chart":
+                    del effective["installer"]["coreServiceKeyRegistration"]
+                elif scenario == "um-off":
+                    effective["dial"]["core"]["env"]["aidial.userManagement.enabled"] = "false"
+                else:
+                    effective["ef-backend"]["enabled"] = False
+                    ctx.cloud.runner.responses[BOOTSTRAP_LOGS] = VERIFIED
+                with mock.patch.object(ctx.cloud, "kubectl", wraps=ctx.cloud.kubectl) as kube:
+                    db_bootstrap.run(ctx, effective, lambda _m: None)
+                secret = next(yaml.safe_load(call.kwargs["input_text"]) for call in kube.call_args_list
+                              if call.args == ("apply", "-f", "-"))
+                fields = set(secret["stringData"]) - {"password", "ef_password"}
+                job = next(yaml.safe_load(call.kwargs["input_text"]) for call in kube.call_args_list
+                           if call.args == ("apply", "-f", "-") and "kind: Job" in call.kwargs["input_text"])
+                main_class = job["spec"]["template"]["spec"]["containers"][0]["args"][0]
+                self.assertEqual(main_class.rsplit(".", 1)[-1],
+                                 "ServiceKeyDatabaseBootstrap" if scenario == "ef-off" else "LicensingDatabaseBootstrap")
+                self.assertEqual(fields, {"CORE_SERVICE_ADMIN_KEY", "CORE_ENCRYPTION_SECRET", "SPEC_STRING"}
+                                 if scenario == "ef-off" else set())
+
+    def test_registration_rejects_incompatible_inputs_before_creating_the_job(self):
+        for invalid in ("legacy", "duplicate", "missing-spec", "empty-admin", "empty-seed", "null-seed"):
+            with self.subTest(invalid=invalid):
+                ctx = make_ctx()
+                effective = values.effective(ctx, CHART_VALUES)
+                if invalid == "legacy":
+                    ctx.cfg["database"]["core_bootstrap"] = "legacy"
+                elif invalid == "duplicate":
+                    ctx.secret["core_admin_api_key"] = evaluation.service_key(ctx)
+                elif invalid == "missing-spec":
+                    del effective["dial"]["core"]["env"]["SPEC_STRING"]
+                elif invalid == "null-seed":
+                    ctx.secret["dial_api_key"] = None
+                else:
+                    ctx.secret["core_admin_api_key" if invalid == "empty-admin" else "dial_api_key"] = " "
+                with self.assertRaises(InstallerError):
+                    db_bootstrap.run(ctx, effective, lambda _m: None)
+                self.assertEqual(ctx.cloud.runner.writes, [])
+
+    def test_registration_needs_a_successful_log_read_and_exact_confirmation_from_core(self):
+        for result in (Result(0, "Core licensing database and IAM login are ready\n"),
+                       Result(0, "Missing: DIAL service key registration verified\n"), Result(1, VERIFIED.stdout)):
+            with self.subTest(result=result):
+                ctx = make_ctx()
+                with self.assertRaisesRegex(InstallerError, "did not confirm service key registration"):
+                    self.run_bootstrap(ctx, {BOOTSTRAP_LOGS: result})
+                self.assertIn("delete", ctx.cloud.runner.writes[-1])
+
+    def test_legacy_bootstrap_restores_service_key_write_protection_if_the_table_exists(self):
+        sql = db_bootstrap.core_script()
+        self.assertLess(sql.index("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES"),
+                        sql.index("IF to_regclass('dial_licensing.service_api_keys') IS NOT NULL"))
+        self.assertLess(sql.index("REVOKE INSERT, UPDATE, DELETE ON dial_licensing.service_api_keys"), sql.index("COMMIT;"))
 
     def test_jdbc_core_also_provisions_the_admin_iam_login_without_psql(self):
         ctx = iam_ctx()
@@ -247,6 +322,7 @@ class BootstrapJobTests(Base):
         ctx = iam_ctx()
         ctx.cloud.runner = FakeRunner({
             ("helm", "show", "values"): Result(0, CHART_VALUES_TEXT),
+            ("helm", "list"): ok_json([]),
             ("kubectl", "--context", "dial-acme", "-n", "dial", "wait"): Result(1, "", "timed out"),
             ("kubectl", "--context", "dial-acme", "-n", "dial", "logs"): Result(0, "psql: error: connection refused"),
         })
@@ -285,7 +361,8 @@ class HookTests(Base):
 
     def test_the_role_is_created_in_iam_mode(self):
         ctx = iam_ctx()
-        ctx.cloud.runner = FakeRunner({("helm", "show", "values"): Result(0, CHART_VALUES_TEXT)})
+        ctx.cloud.runner = FakeRunner({("helm", "show", "values"): Result(0, CHART_VALUES_TEXT),
+                                       ("helm", "list"): ok_json([]), BOOTSTRAP_LOGS: VERIFIED})
         self.module(ctx).before_helm(ctx, lambda _m: None)
         self.assertTrue(any("wait" in w for w in ctx.cloud.runner.writes))
 
