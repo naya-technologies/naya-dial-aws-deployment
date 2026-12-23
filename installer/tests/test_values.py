@@ -466,7 +466,7 @@ class RealHelmTests(Base):
 
     def test_admin_reads_core_in_the_schema_version_of_the_core_image(self):
         """Admin shows every model as OUT OF SYNC when CORE_CONFIG_VERSION is older than the dial-core it manages."""
-        core_server_version = {"2026.12.1": "0.45.7", "2026.11.2": "0.45.7", "2026.10.2": "0.45.7", "postgres-licensing-7": "0.45.7", "user-management-bootstrap-test-20261206-1": "0.45.7"}   # dial-core image tag -> server (config schema) version
+        core_server_version = {"2026.12.3": "0.45.7", "2026.12.1": "0.45.7", "2026.11.2": "0.45.7", "2026.10.2": "0.45.7", "postgres-licensing-7": "0.45.7", "user-management-bootstrap-test-20261206-1": "0.45.7"}   # dial-core image tag -> server (config schema) version
         tag = CHART_VALUES["dial"]["core"]["image"]["tag"]
         self.assertIn(tag, core_server_version, f"dial-core {tag}: add its server version to this table")
         env = CHART_VALUES["admin"]["backend"]["env"]
@@ -720,7 +720,7 @@ if __name__ == "__main__":
 class MarketplaceListTests(Base):
     """The Marketplace requires every image the chart refers to in its delivery option, including components that are off by default."""
 
-    LIST = ROOT / "releases/2026.12.1-marketplace-uris.txt"
+    LIST = ROOT / f"releases/{RELEASE['release']}-marketplace-uris.txt"
 
     def static_images(self):
         host = CHART_VALUES["installer"]["registry"].split("/")[0]
@@ -750,6 +750,9 @@ class MarketplaceListTests(Base):
     def listed(self):
         return [line.strip() for line in self.LIST.read_text().splitlines() if line.strip()]
 
+    def test_chat_shows_the_product_release_when_the_ui_image_is_reused(self):
+        self.assertEqual(CHART_VALUES["dial"]["chat"]["env"]["APP_VERSION"], RELEASE["release"])
+
     def test_every_image_in_values_is_in_the_list(self):
         self.assertEqual(sorted(self.static_images() - set(self.listed())), [])
 
@@ -762,7 +765,7 @@ class MarketplaceListTests(Base):
     def test_marketplace_includes_istio_and_knative_but_no_optional_infrastructure(self):
         listed = self.listed()
         registry = CHART_VALUES["installer"]["registry"]
-        self.assertEqual(listed[0], f"{registry}/naya-helm-deployment:2026.12.1")
+        self.assertEqual(listed[0], f"{registry}/naya-helm-deployment:{RELEASE['chart']['version']}")
         self.assertEqual(self.static_images(), set(listed[1:]))
         self.assertEqual(len(listed[1:]), 38)
         self.assertEqual(len({ref.rsplit(":", 1)[0] for ref in listed[1:]}), 36)

@@ -30,7 +30,8 @@ endpoint alone cannot serve ECR Public images. Run the copy step on a machine wi
 
 ## Container images
 
-For 2026.12.1 the default installation copies 38 image variants from AWS Marketplace into your ECR.
+For 2026.12.3 the default installation copies 38 image variants from AWS Marketplace into your ECR.
+Only Core uses the new tag. Keep the other 37 image references as listed in the release.
 These include both Istio images and all seven Knative images. The Knative autoscaler is part of Knative in every profile.
 
 New clusters also need access from the installer to `public.ecr.aws/e8r1u6x9` for Cluster Autoscaler.

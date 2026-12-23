@@ -11,7 +11,7 @@ from unittest import mock
 
 import yaml
 
-from helpers import Base, CHART_VALUES_TEXT, PLATFORM_CHART, ROOT, make_ctx, resolved
+from helpers import Base, CHART_VALUES_TEXT, PLATFORM_CHART, RELEASE, ROOT, make_ctx, resolved
 from dial_install import mirror, tools, values
 from dial_install.errors import InstallerError
 from dial_install.runner import FakeRunner, Result
@@ -538,7 +538,7 @@ class RegistryInventoryTests(Base):
         return [ref for ref in mirror.discover(ctx, CHART_VALUES) if not mirror._preloaded(ref, preloaded)]
 
     def test_the_mirrored_product_images_match_the_release_list_and_digest_pins(self):
-        listed = (ROOT / "releases/2026.12.1-marketplace-uris.txt").read_text().splitlines()[1:]
+        listed = (ROOT / f"releases/{RELEASE['release']}-marketplace-uris.txt").read_text().splitlines()[1:]
         images = set(self.images())
         self.assertEqual(images, set(listed))
         self.assertEqual({ref.rsplit("/", 1)[-1] for ref in images}, set(make_ctx().release["images"]["marketplace"]))

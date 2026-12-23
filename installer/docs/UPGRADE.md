@@ -36,6 +36,17 @@ confirm registration before the applications are upgraded. If confirmation fails
 check the original secret, the selected Core image and access to the Job logs.
 Rerunning with different credentials cannot replace the registered pair.
 
+### Release 2026.12.3
+
+Use installer 2.2.2 with its bundled image list. Finish any interrupted operation with the
+original package and settings first. If User Management is enabled, keep PostgreSQL licensing
+and JDBC bootstrap. Review any retained Core image, SPEC_STRING or Evaluation overrides
+before the upgrade. The installer stops if they conflict with service key registration.
+
+Infrastructure revision 6 is unchanged. For revision 5 or earlier, review the
+[network and identity changes](#release-2026121) and run `./dial-install upgrade --with-infra`.
+Keep the existing User Management setting unless you intend to change admission.
+
 ### Release 2026.12.1
 
 Use installer 2.2.1 with the matching image list. Finish any interrupted 2.2.0 command using the

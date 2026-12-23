@@ -98,7 +98,7 @@ dial:
     image:
       registry: "709825985650.dkr.ecr.us-east-1.amazonaws.com"
       repository: naya-technologies-by-epam/naya-dial-core
-      tag: '2026.12.1'
+      tag: '2026.12.3'
     serviceAccount:
       create: true
       name: dial-core
@@ -342,7 +342,7 @@ dial:
       tag: '2026.12.1'
     env:
       BFF_PORT: '3001'
-      APP_VERSION: '2026.12.1'
+      APP_VERSION: '2026.12.3'
       AUTH_COGNITO_ADMIN_ROLE_NAMES: 'PLACEHOLDER_ADMIN_SIGNIN_GROUPS'
       APP_SPEECH_ENABLED: "false"
       APP_TRANSCRIBE_ENABLED: "false"

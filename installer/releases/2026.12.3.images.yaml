@@ -1,0 +1,53 @@
+# Platform and cluster images are pinned to the manifests selected for this release.
+# The optional RAG add-on has its own catalog.
+marketplace:
+  naya-dial-admin-backend:2026.12.1: sha256:834cda3c68f11e64ce8e9dbe8ce835873aa9ad75a33a1e8de16de88259c11837
+  naya-dial-admin-frontend:2026.12.1: sha256:ddb937b47867b70fc31ba1541d153689f755b2c9cee3b574dbe74b2f14cdcd2f
+  naya-dial-alb-controllers:2026.12.1: sha256:ed7a9bbfc070c03de0b51f0035e8e6b7e7648ccee848fc8ca2a0fe878c2c38c7
+  naya-dial-app-controller:2026.12.1: sha256:85829ceb45ec41c46e39904c70edf1c9063fb09b227d884236825280a58a0cbb
+  naya-dial-bedrock:2026.12.1: sha256:31329ba0c9878b2361cd51dedd03490e1c0d293bea50a07f24322d6782c0b741
+  naya-dial-buildkit:2026.12.1: sha256:ed96bcdd32905943e89a9dc868d250e318c6a220fe67e36fd589ba9f2c901367
+  naya-dial-buildkit:2026.12.1-rootless: sha256:b0bc34fb683db29f3ed9eccd707dc5d1f03700b7047737d669d65529af033a71
+  naya-dial-busybox:2026.12.1: sha256:fd4a8673d0344c3a7f427fe4440d4b8dfd4fa59cfabbd9098f9eb0cb4ba905d0
+  naya-dial-ui:2026.12.1: sha256:b4711ab2162c6f8433f895ed9cd466063403e7e714c608ea1bff4de876ba750a
+  naya-dial-code-interpreter:2026.12.1: sha256:5f86433079b1a68cf59744d40e5eb1a70896e910222338c9d499933a31e58999
+  naya-dial-core:2026.12.3: sha256:76485052ec58581c44729c31b79c992e96930e257701750cfdd20d936ecc0389
+  naya-dial-deployment-manager:2026.12.1: sha256:417a753d0f0568607de4960377ca4e81e52d5a0ab0c2e2eba81186cdf424bba4
+  naya-dial-evaluation-framework-backend:2026.12.1: sha256:7195d59e351bf8789ab8d07142c292d7f7e8fc4bf6b3c261a0d35e5b6f235740
+  naya-dial-evaluation-metrics:2026.12.1: sha256:735c95849230f2e5579384019745c0b9125a2c30d9218740be0a23237edd7467
+  naya-dial-file-processing:2026.12.1: sha256:c5d586ce2e80ce75dd8e7df773341f082b7c1dace7a5ca4976f9968fffbe2ed4
+  naya-dial-flows-backend:2026.12.1: sha256:b9098a8ef23ec885070ca7247c62811318b4b401f50e06fb371e00e477882d98
+  naya-dial-flows-frontend:2026.12.1: sha256:9ee2cd311b371b8dd084739b4b345ee3188fdcee77b25ac227f007d068d1700b
+  naya-dial-git:2026.12.1: sha256:54b33ed3a455c4905b9855e77c43cf235a2874d8839622b575123ebdb1610a0d
+  naya-dial-grafana:2026.12.1: sha256:3e2d13430dea620f7c1388825618b69b2bb903fe25c3ab4c99c579db885797ba
+  naya-dial-influxdb:2026.12.1: sha256:01c3b1c296bcfe24ddd098f39558829c00a8a008e5b2e447007e5c8ee7484d01
+  naya-dial-mcp-proxy:2026.12.1-alpine: sha256:7f52eca6ea5ac2d5181ca043c4590b911e87e5e5a468c3925c87c17cc8035108
+  naya-dial-mcp-proxy:2026.12.1-debian: sha256:f2ca865e089f4badf17202a202b9f35d18bf69921b04f00b413fe1cc27bbbd1d
+  naya-dial-quickapps-backend:2026.12.1: sha256:5c95988b2e5681eff4182f8d38a67c6af5dc2f06a1359d51f898a5e5eff57061
+  naya-dial-realtime-analytics:2026.12.1: sha256:d65d76091e22d0d74bd4106036ce483d3c2f1c066736e2f6ce4c8a278d25ad1e
+  naya-dial-skopeo:2026.12.1: sha256:8342e1e8d7b12d0bd3bf53ce8f4fde7ed876277aa8e4345f53937a505309e6b5
+  naya-dial-superset:2026.12.1: sha256:3657daca57e79c194563369c0194b3069fba4398121d5c13df5710b33cddce3d
+  naya-dial-syft:2026.12.1: sha256:9c2563b5fb56e9f5e9cb5b6cf10b9ab0dc6a6d1c1b1e24165bcdf9c8c85a9584
+  naya-dial-themes:2026.12.1: sha256:322a47a24d8238f6660aeeb2f05af0c0acd2e7677b2c5b56c057224fcc4b7aa8
+  naya-dial-realtime-analytics-vector:2026.12.1: sha256:2c63e7695dbe4adc0cf1744d2f9172573dec0c2cfdb8289b58b53d3bbec93613
+  naya-dial-istio-pilot:2026.12.1: sha256:2c95dff5a510bde1623ef086c3dc3b2f0b2217a28bac83a22c379d6094b176f4
+  naya-dial-istio-proxyv2:2026.12.1: sha256:d48897c8ba861dfaf29b7afeab861a1ad35da466eb23bdb80f8637e5afd14e22
+  naya-dial-knative-activator:2026.12.1: sha256:14821a7295c72a1b5ae9325cb9a21fbe5e3e70afbc25bc6552cc0e8f90f31757
+  naya-dial-knative-autoscaler:2026.12.1: sha256:fff8d0e1fb5c60499d480f58dbcfb68c14bf55948dc9b55d15cd70868ebc1679
+  naya-dial-knative-controller:2026.12.1: sha256:1e7fbbdca8997f5e83a2160a99db81daf01f2829c8c5610d4232e2273a750dcf
+  naya-dial-knative-queue-proxy:2026.12.1: sha256:5e2d387b5a6a59719ff6c2741501d2f6fe95a720b39e4cbc323ff5d522988e1a
+  naya-dial-knative-webhook:2026.12.1: sha256:d7db236b4ac3a94df6f71ef24a9d047743fe95c8257268cf17f0a61557c78ff6
+  naya-dial-net-istio-controller:2026.12.1: sha256:8dd2b3b47bee130b9dd5903c6cdc231fc6fab0424f930c397165bcd11b5a4af7
+  naya-dial-net-istio-webhook:2026.12.1: sha256:c466e1a360576fcd0118dcaaecee76f1e07f91437dd883198c55716890808f51
+artifacts:
+  registry: public.ecr.aws/e8r1u6x9
+  images:
+    cilium/agent:
+      image: naya-dial-cilium:2026.12.1
+      digest: sha256:96754f13e61c0db10bf0326ebc800d6f8d3d3f115e132817a5b99f762e3e7590
+    cilium/operator:
+      image: naya-dial-cilium-operator:2026.12.1
+      digest: sha256:c6cbaa2d0a3df9560b6add94caae7176344b18899f0537342238bb12c6c097c0
+    clusterAutoscaler:
+      image: naya-dial-cluster-autoscaler:2026.12.1
+      digest: sha256:de00cc92aa99dc3292b78e5af842f4a8436c7ebcfa997a2a70555ddb245f9184

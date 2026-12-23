@@ -130,7 +130,7 @@ Hardening backlog (needs a validated install first, because narrowing a policy c
 - Changing the instance type of an existing node group fails in CloudFormation (the node group has a fixed name, so the
   replacement collides). Create a new group or reinstall.
 - Cluster Autoscaler manages only the `dynamic` group. New clusters get it even when `min = max`.
-- The 2026.12.1 catalog pins Istio and Knative in Marketplace and the Cilium and Cluster Autoscaler
+- The 2026.12.3 catalog pins Istio and Knative in Marketplace and the Cilium and Cluster Autoscaler
   images in ECR Public. AI RAG is pinned separately in `addons/ai-rag/addon.yaml`.
 - Several allowed source networks (`network.allowed_cidr`) are limited to five.
 

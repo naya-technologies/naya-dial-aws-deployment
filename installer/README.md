@@ -101,6 +101,16 @@ Every layer is a small module. See [docs/DEVELOPING.md](docs/DEVELOPING.md).
 - `apply` and `upgrade` never delete anything. Only `uninstall` deletes, only what this installation created
   (stacks carrying the installer's tag, repositories tagged with the installation name), and only after you type the name.
 
+## Release 2026.12.3 (installer 2.2.2)
+
+With User Management enabled, the installer registers the service keys used by Admin and Chat
+and, when enabled, by Evaluation and Metrics. Core excludes these registered keys from the
+customer API key count. Customer API keys and user seats still require their existing licenses.
+
+The chart and Core use 2026.12.3. Chat displays the product version even though its image and
+the other 36 unchanged image variants retain their original tags. Keep the installation secret
+and review [the upgrade steps](docs/UPGRADE.md#release-2026123) before upgrading.
+
 ## Release 2026.12.1 (installer 2.2.1)
 
 Installer 2.2.1 can complete a partial set of endpoints in an existing VPC. It also checks the saved

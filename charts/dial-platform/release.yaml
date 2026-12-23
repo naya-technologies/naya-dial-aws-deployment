@@ -1,11 +1,13 @@
 # Product and mesh images are declared in values.yaml. The installer ships their digests.
 apiVersion: dial-release/v1
-release: 2026.12.1
+release: 2026.12.3
 
-min_installer_version: 2.2.0
+min_installer_version: 2.2.2
 infra_revision: 6
 notes: |
-  Combines Evaluation, File Processing, pooled Python sessions and analytics with User Management and Flow Builder.
+  Core now excludes registered Admin and Evaluation service keys from the customer API key count.
+  With User Management enabled, use JDBC bootstrap and keep the original installation secret.
+  The other 37 Marketplace image variants retain their previous tags and digests.
   New installations enable User Management. Upgrades retain the current setting unless explicitly configured.
   Upgrading an older infrastructure revision requires --with-infra for private endpoints and SAML group mapping.
   For SAML, configure identity.saml.group_mapping and review the existing user pool before upgrading.
@@ -16,10 +18,10 @@ notes: |
 code_apps: false
 features:
   user_management: true
-image_lock_sha256: 37ae4de27dcb98e087acc1c73c39c644a7090dd353564bb77407b43c8e2e3f23
+image_lock_sha256: 967a326b65084b76b1933ed96fd89d324cd17b010dc3072551f05c8985ac7ff2
 
 chart:
-  version: 2026.12.1
+  version: 2026.12.3
 
 kubernetes:
   default_version: "1.35"

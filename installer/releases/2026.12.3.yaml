@@ -1,0 +1,44 @@
+# Product and mesh images are declared in values.yaml. The installer ships their digests.
+apiVersion: dial-release/v1
+release: 2026.12.3
+
+min_installer_version: 2.2.2
+infra_revision: 6
+notes: |
+  Core now excludes registered Admin and Evaluation service keys from the customer API key count.
+  With User Management enabled, use JDBC bootstrap and keep the original installation secret.
+  The other 37 Marketplace image variants retain their previous tags and digests.
+  New installations enable User Management. Upgrades retain the current setting unless explicitly configured.
+  Upgrading an older infrastructure revision requires --with-infra for private endpoints and SAML group mapping.
+  For SAML, configure identity.saml.group_mapping and review the existing user pool before upgrading.
+  Istio and Knative come from Marketplace. New clusters install Cluster Autoscaler from ECR Public.
+  Cilium and the separate AI RAG add-on also use ECR Public when selected.
+  New Code App builds are disabled. Python Interpreter and Deployment Manager remain available.
+  Redeploying a previous Code App would stop the running instance before the build is refused.
+code_apps: false
+features:
+  user_management: true
+image_lock_sha256: 967a326b65084b76b1933ed96fd89d324cd17b010dc3072551f05c8985ac7ff2
+
+chart:
+  version: 2026.12.3
+
+kubernetes:
+  default_version: "1.35"
+
+database:
+  engine_version: "15.13"                   # Aurora PostgreSQL; `check` verifies AWS still offers it for new clusters
+
+# Versions of the bundled cluster charts and manifests.
+addons:
+  cluster_autoscaler:
+    chart_version: 9.59.0                   # Helm chart of the autoscaler
+    kubernetes: "1.35"                       # Kubernetes minor the autoscaler image in the chart is built for
+  istio:
+    version: 1.31.5                         # version of the pre-rendered Istio manifest (assets/istio)
+  knative:
+    version: knative-v1.24.2
+    net_istio_version: knative-v1.24.1
+  rds_iam_bootstrap_image:                  # used for PostgreSQL licensing or Admin IAM login
+    repository: naya-dial-postgres
+    tag: 15-alpine
