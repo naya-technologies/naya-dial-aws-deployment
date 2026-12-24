@@ -1,6 +1,8 @@
 # Pushing a tag such as 2026.12.4 publishes the Helm chart charts/dial-platform to the AWS Marketplace
 # ECR repository naya-technologies-by-epam/naya-helm-deployment, with the same tag.
-# A pull request that changes the chart or this file only lints and packages, and pushes nothing.
+# Before it pushes, the release is checked: tag, Chart.yaml, release.yaml, the installer manifest and the
+# image list (.github/scripts/check_chart_release.py).
+# A pull request that changes the chart, the installer releases or this file only checks, lints and packages.
 # Only the chart is published: not the installer, not charts/dial-cluster-base, and no images.
 # It does not submit a product version to AWS Marketplace; that stays a separate process
 # (naya-dial-marketplace).
@@ -12,7 +14,9 @@ on:
   pull_request:
     paths:
       - "charts/dial-platform/**"
+      - "installer/releases/**"
       - ".github/workflows/marketplace-helm-chart.yml"
+      - ".github/scripts/check_chart_release.py"
 
 permissions:
   id-token: write
@@ -43,14 +47,14 @@ jobs:
       - uses: azure/setup-helm@v4
         with:
           version: v3.19.2
-      - name: Check that the tag, Chart.yaml and release.yaml agree
+      - name: Check the release (tag, Chart.yaml, release.yaml, installer manifest, image list)
         if: github.event_name == 'push'
+        run: python3 -I .github/scripts/check_chart_release.py "$GITHUB_REF_NAME"
+      - name: Check that the current release is consistent (pull requests)
+        if: github.event_name == 'pull_request'
         run: |
-          chart=$(sed -n 's/^version: *//p' "$CHART_DIR/Chart.yaml" | head -1)
-          release=$(sed -n '/^chart:/,/^[^ ]/{s/^  version: *//p}' "$CHART_DIR/release.yaml" | head -1)
-          echo "tag=$GITHUB_REF_NAME Chart.yaml=$chart release.yaml=$release"
-          [[ "$chart" == "$GITHUB_REF_NAME" && "$release" == "$GITHUB_REF_NAME" ]] ||
-            { echo "::error::the tag must equal the chart version in Chart.yaml and release.yaml"; exit 1; }
+          version=$(sed -n 's/^version: *//p' charts/dial-platform/Chart.yaml | head -1)
+          python3 -I .github/scripts/check_chart_release.py "$version"
       - name: Lint and package the chart
         run: |
           make -C charts lint
