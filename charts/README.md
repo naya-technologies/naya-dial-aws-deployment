@@ -107,4 +107,8 @@ These four images come from ECR Public.
    to the release id. Copy the same file to `installer/releases/<id>.yaml`.
 3. `make test` (runs `helm lint`, renders both charts with the generated values, and fails if a placeholder is
    left, undeclared, unfilled, or if the embedded manifest differs from `installer/releases/<id>.yaml`).
-4. `make package`, then `make push REGISTRY=...` and tag the release in AWS Marketplace.
+4. Merge to `main`, then push a git tag equal to the release id (for example `2026.12.4`). The workflow
+   `.github/workflows/marketplace-helm-chart.yml` publishes only `dial-platform` to the Marketplace ECR as
+   `naya-helm-deployment:<tag>`, and refuses a tag that differs from `Chart.yaml` or `release.yaml`. It does not
+   submit the product version: do that in AWS Marketplace as before. `make package` and `make push REGISTRY=...`
+   still work for a manual push.
