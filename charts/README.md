@@ -107,4 +107,13 @@ These four images come from ECR Public.
    to the release id. Copy the same file to `installer/releases/<id>.yaml`.
 3. `make test` (runs `helm lint`, renders both charts with the generated values, and fails if a placeholder is
    left, undeclared, unfilled, or if the embedded manifest differs from `installer/releases/<id>.yaml`).
-4. `make package`, then `make push REGISTRY=...` and tag the release in AWS Marketplace.
+4. Merge to `main`, then push a git tag equal to the release id (for example `2026.12.4`). The workflow
+   `.github/workflows/marketplace-helm-chart.yml` publishes only `dial-platform` to the Marketplace ECR as
+   `naya-helm-deployment:<tag>`. Before it pushes, `.github/scripts/check_chart_release.py` must pass. It requires:
+   - the tag to equal `version` in `Chart.yaml` and `release` and `chart.version` in `release.yaml`;
+   - `installer/releases/<tag>.yaml` to exist and be the same document as `charts/dial-platform/release.yaml`;
+   - `image_lock_sha256` to be the SHA-256 of `installer/releases/<tag>.images.yaml`.
+
+   Run it locally before tagging: `python3 .github/scripts/check_chart_release.py <tag>`. A tag already in ECR is never
+   overwritten. The workflow does not submit the product version: do that in AWS Marketplace as before.
+   `make package` and `make push REGISTRY=...` still work for a manual push.
