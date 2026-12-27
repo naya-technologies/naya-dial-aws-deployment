@@ -35,14 +35,11 @@ dependencies:
 - name: dial-extension
   repository: https://d2w6p7i2gnitgl.cloudfront.net/helm
   version: 2.1.0
-- name: dial-extension
-  repository: https://d2w6p7i2gnitgl.cloudfront.net/helm
-  version: 2.1.0
 - name: influxdb2
   repository: https://d2w6p7i2gnitgl.cloudfront.net/helm
   version: 2.1.2
 - name: grafana
   repository: https://d2w6p7i2gnitgl.cloudfront.net/helm
   version: 10.5.12
-digest: sha256:9acf1b53c6f064ddee9bfa489267e6bbe5d78f6869a45cad4f27da65c04d2fa1
-generated: "2026-11-19T11:02:24.865849+02:00"
+digest: sha256:f7a895e85e0c26142214bb96446850207e4db314ff2c16d6784dd0ca56a9d5af
+generated: "2026-12-27T12:31:33.868567+02:00"

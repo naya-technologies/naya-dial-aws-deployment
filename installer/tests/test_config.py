@@ -128,6 +128,23 @@ class ResolveTests(Base):
         self.assertEqual(hosts["chat"], "ai.other.org")
         self.assertEqual(hosts["admin"], "admin.dial.acme.example")
 
+    def test_editor_hostname_depends_on_the_selected_release(self):
+        raw = example()
+        raw["domain"].pop("base")
+        hosts = raw["domain"]["hosts"] = {s: f"{s}.example.org" for s in config.SERVICES}
+        self.assertEqual(validate(raw, config.load_schema()), [])
+        self.assertEqual(config.semantic_errors(config.resolve(raw, RELEASE)), [])
+        previous = releases.merge(releases.load_defaults(), releases.load_bundled("2026.12.3"))
+        missing = config.semantic_errors(config.resolve(raw, previous))
+        self.assertTrue(any("domain.hosts.flows:" in problem for problem in missing), missing)
+        hosts["flows"] = "legacy.example.org"
+        self.assertEqual(validate(raw, config.load_schema()), [])
+        self.assertEqual(config.resolve(raw, previous)["domain"]["hosts"], hosts)
+        current = config.resolve(raw, RELEASE)["domain"]["hosts"]
+        self.assertNotIn("flows", current)
+        self.assertEqual(current["flows-core"], hosts["flows-core"])
+        self.assertIn("flows", raw["domain"]["hosts"])
+
     def test_node_group_override_merges(self):
         cfg = resolved(sizing={"node_groups": {"core": {"instance_type": "m6i.2xlarge", "desired": 2, "max": 2}}})
         core = cfg["sizing"]["node_groups"]["core"]

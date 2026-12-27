@@ -67,7 +67,6 @@
                 "themes",
                 "grafana",
                 "superset",
-                "flows",
                 "flows-core"
               ]
             }
@@ -108,6 +107,7 @@
               "type": "string"
             },
             "flows": {
+              "description": "Editor host for releases that still run a separate Flow Builder frontend. Ignored when Chat hosts the editor.",
               "type": "string"
             },
             "flows-core": {

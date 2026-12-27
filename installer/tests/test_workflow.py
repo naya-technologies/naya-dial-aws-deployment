@@ -249,7 +249,7 @@ class CheckTests(Base):
         code, text, _ = self.run_check()
         self.assertEqual(code, 0, text)
         self.assertIn("all 15 required keys are present", text)
-        self.assertIn("issued and covers all 8 host names", text)
+        self.assertIn("issued and covers all 7 host names", text)
 
     def test_missing_secret_key_fails_with_fix(self):
         doc = secrets.generate()
@@ -692,6 +692,38 @@ class UpgradeTests(Base):
         first = runner.writes[0]
         self.assertEqual(first[:3], ["aws", "cloudformation", "deploy"])
 
+    def test_embedded_editor_upgrade_retires_the_old_host_and_resets_direct_search_overrides(self):
+        def customize(document):
+            document["flows"] = {"enabled": True}
+            document["dial"]["chat"]["env"].update(APP_FLOWS_URL="https://legacy.example.org",
+                                                    APP_WEB_SEARCH_TOOLSET_ID="old", OTHER_SETTING="keep")
+            document["quickapps"]["env"]["MANAGED_CHAT_WEB_SEARCH_TOOLSET_ID"] = "old"
+            document["flows-core"]["env"]["WEB_SEARCH_TOOLSET_ID"] = "old"
+            document["global"]["webSearchToolsetId"] = "old"
+
+        captured = []
+        upgrade = deploy.helm_upgrade
+
+        def inspect(ctx, say):
+            captured.append(deploy.render(ctx))
+            upgrade(ctx, say)
+
+        with mock.patch.dict(INFRA_REVISION, value=6), \
+                mock.patch.object(workflow.handoff, "load_managed_paths", return_value=[]), \
+                mock.patch.object(deploy, "helm_upgrade", side_effect=inspect):
+            code, output, runner = self.run_upgrade("naya-helm-deployment-2026.12.3", with_infra=True,
+                                                    extra=self.live(secrets.generate(), customize))
+        self.assertEqual(code, 0, output.text)
+        self.assertTrue(any("FlowsHost=" in cmd and "FlowsCoreHost=flows-core.dial.acme.example" in cmd
+                            for cmd in runner.writes if cmd[:3] == ["aws", "cloudformation", "deploy"]))
+        document, = captured
+        self.assertNotIn("flows", document)
+        self.assertNotIn("APP_FLOWS_URL", document["dial"]["chat"]["env"])
+        self.assertEqual(document["dial"]["chat"]["env"]["OTHER_SETTING"], "keep")
+        self.assertEqual(document["global"]["webSearchToolsetId"], "")
+        for component in (document["dial"]["chat"], document["quickapps"], document["flows-core"]):
+            self.assertFalse(any(key.endswith("WEB_SEARCH_TOOLSET_ID") for key in component.get("env", {})))
+
     def test_declining_platform_after_infra_reports_the_completed_changes(self):
         _, output, runner = self.run_upgrade("naya-helm-deployment-2026.8.1-old", answer="n", with_infra=True)
         self.assertTrue(runner.called("aws", "cloudformation", "deploy"))
@@ -843,7 +875,7 @@ class MirrorCommandTests(Base):
     """`mirror` copies only the images, so it can run in CloudShell while the infrastructure is being built."""
 
     def test_mirrors_only_the_selected_images_then_skips_verified_copies(self):
-        for cni, maximum, expected in (("vpc-cni", 3, 39), ("vpc-cni", 6, 39), ("cilium", 3, 41), ("cilium", 6, 41)):
+        for cni, maximum, expected in (("vpc-cni", 3, 38), ("vpc-cni", 6, 38), ("cilium", 3, 40), ("cilium", 6, 40)):
             MIRRORED.clear()
             raw = workflow.config.load(options().config_path)
             raw["kubernetes"] = {"cni": cni}
@@ -863,8 +895,8 @@ class MirrorCommandTests(Base):
                 self.assertTrue(command[2].endswith("@" + DIGESTS[tag]))
                 self.assertTrue(command[3].startswith("123456789012.dkr.ecr.us-east-1.amazonaws.com/"))
                 self.assertNotIn("rag:", tag)
-            self.assertEqual(sum(cmd[2].startswith(SOURCE_HOST + "/") for cmd in copies), 38)
-            self.assertEqual(sum(cmd[2].startswith(ARTIFACTS["registry"] + "/") for cmd in copies), expected - 38)
+            self.assertEqual(sum(cmd[2].startswith(SOURCE_HOST + "/") for cmd in copies), 37)
+            self.assertEqual(sum(cmd[2].startswith(ARTIFACTS["registry"] + "/") for cmd in copies), expected - 37)
             self.assertEqual(sum("/naya-dial-cluster-autoscaler@" in cmd[2] for cmd in copies), 1)
             self.assertEqual(sum("/naya-dial-cilium" in cmd[2] for cmd in copies), 2 if cni == "cilium" else 0)
 

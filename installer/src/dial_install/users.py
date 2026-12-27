@@ -123,11 +123,16 @@ def prepare(ctx: Context, say: Say, previous: dict | None = None, *, create: boo
     return ensure_admin(ctx, say, previous, create=create)
 
 
+def flow_editor_address(hosts: dict[str, str]) -> str:
+    """Host and path of the editor, either standalone or served by Chat."""
+    return hosts["flows"] if "flows" in hosts else f"{hosts['chat']}/flows"
+
+
 def interfaces(ctx: Context) -> list[tuple[str, str]]:
     """(name, address) of every interface of the installation, in the order a person needs them."""
     hosts = ctx.cfg["domain"]["hosts"]
-    rows = [("Chat", hosts["chat"]), ("Admin", hosts["admin"]), ("Flow Builder", hosts["flows"]), ("DIAL API (Core)", hosts["core"]),
-            ("Themes", hosts["themes"])]
+    rows = [("Chat", hosts["chat"]), ("Admin", hosts["admin"]), ("Flow Builder", flow_editor_address(hosts)),
+            ("DIAL API (Core)", hosts["core"]), ("Themes", hosts["themes"])]
     if ctx.cfg["features"]["analytics"]:
         rows += [("Grafana", hosts["grafana"]), ("Superset", hosts["superset"])]
     return [(name, f"https://{host}") for name, host in rows]

@@ -77,7 +77,8 @@ def parameters(ctx):
         "UserPoolName": identity["user_pool_name"],
         "ChatHost": hosts["chat"],
         "AdminHost": hosts["admin"],
-        "FlowsHost": hosts["flows"],
+        # An omitted override would keep the standalone editor's previous host on stack updates.
+        "FlowsHost": hosts.get("flows", ""),
         "FlowsCoreHost": hosts["flows-core"],
         "DisableSelfRegistration": str(not identity["self_registration"]).lower(),
         "HostedUIDomainPrefix": identity.get("hosted_ui_domain_prefix", ""),

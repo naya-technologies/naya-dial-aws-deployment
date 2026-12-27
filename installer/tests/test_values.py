@@ -1,5 +1,6 @@
 """The chart's placeholders and the installer's values must agree in both directions."""
 
+import base64
 import json
 import re
 import shutil
@@ -419,8 +420,8 @@ class RealHelmTests(Base):
         backend = ingresses["dial-flows-core"]["spec"]["rules"]
         self.assertEqual([r["host"] for r in backend], [hosts["flows-core"]])
         self.assertEqual(sorted(p["path"] for p in backend[0]["http"]["paths"]), ["/api", "/auth"])    # never "/" or "/openai"
-        editor = ingresses["dial-flows"]["spec"]["rules"]
-        self.assertEqual([(r["host"], [p["path"] for p in r["http"]["paths"]]) for r in editor], [(hosts["flows"], ["/"])])
+        self.assertNotIn("flows", hosts)
+        self.assertNotIn("dial-flows", {d["metadata"]["name"] for d in docs})
 
     def test_flow_builder_is_wired_to_core_chat_and_sign_in(self):
         ctx = make_ctx()
@@ -434,14 +435,34 @@ class RealHelmTests(Base):
         self.assertEqual(backend["DIAL_CORE_URL"], "http://dial-core.dial.svc.cluster.local")
         self.assertEqual(backend["AUTH_BASE_URL"], "https://" + hosts["flows-core"])
         self.assertEqual(backend["AUTH_COGNITO_HOST"], FAKE_OUTPUTS["identity"]["CognitoIssuerUrl"])
-        self.assertIn(hosts["flows"], backend["CORS_ORIGINS"])
-        self.assertEqual(env_of("dial-flows")["FLOWS_BACKEND_URL"], "https://" + hosts["flows-core"])
+        self.assertEqual(backend["CORS_ORIGINS"], f"https://{hosts['chat']},https://{hosts['admin']}")
+        self.assertEqual(backend["AUTH_DEFAULT_RETURN_PATH"], f"https://{hosts['chat']}/flows")
+        self.assertEqual(backend["AUTH_ALLOWED_RETURN_HOSTS"], f"{hosts['chat']},{hosts['flows-core']}")
+        self.assertEqual(backend["AUTH_MODE"], "cognito")
         self.assertEqual(env_of("dial-chat")["APP_FLOWS_API_BASE"], "http://dial-flows-core.dial.svc.cluster.local")
-        self.assertEqual(env_of("dial-chat")["APP_FLOWS_URL"], "https://" + hosts["flows"])
-        for deployment in ("dial-flows", "dial-flows-core"):
-            self.assertEqual(env_of(deployment)["DIAL_CHAT_URL"], "https://" + hosts["chat"])
+        self.assertNotIn("APP_FLOWS_URL", env_of("dial-chat"))
+        self.assertEqual(backend["DIAL_CHAT_URL"], "https://" + hosts["chat"])
         secret = next(d for d in docs if d["kind"] == "Secret" and d["metadata"]["name"] == "dial-flows-core")
         self.assertEqual(sorted(secret.get("stringData", secret.get("data", {}))), ["AUTH_COGNITO_SECRET", "AUTH_SESSION_SECRET", "DIAL_API_KEY"])
+        key = (secret["stringData"]["DIAL_API_KEY"] if "stringData" in secret
+               else base64.b64decode(secret["data"]["DIAL_API_KEY"]).decode())
+        self.assertEqual(key, ctx.secret["core_admin_api_key"])
+        self.assertNotEqual(key, ctx.secret["dial_api_key"])
+
+    def test_search_toolset_is_empty_by_default_and_shared_by_all_three_clients(self):
+        self.assertEqual(CHART_VALUES["global"]["webSearchToolsetId"], "")
+        keys = {"dial-chat": "APP_WEB_SEARCH_TOOLSET_ID", "dial-quickapps": "MANAGED_CHAT_WEB_SEARCH_TOOLSET_ID",
+                "dial-flows-core": "WEB_SEARCH_TOOLSET_ID"}
+        for toolset in ("", "customer_search"):
+            with self.subTest(toolset=toolset):
+                ctx = make_ctx()
+                if toolset:
+                    ctx.cache["web_search_toolset_id"] = toolset
+                _, docs = self.render_platform(ctx)
+                deployments = {d["metadata"]["name"]: d for d in docs if d["kind"] == "Deployment"}
+                for name, key in keys.items():
+                    container = deployments[name]["spec"]["template"]["spec"]["containers"][0]
+                    self.assertEqual([e["value"] for e in container["env"] if e["name"] == key], [toolset])
 
     def test_chat_runs_conversations_through_a_registered_managed_chat_application(self):
         """The chat UI sends every conversation with a model to the application named by APP_MANAGED_CHAT_APPLICATION_ID.
@@ -616,7 +637,7 @@ class RealHelmTests(Base):
         _, docs = self.render_platform()
         names = {d["metadata"]["name"] for d in docs if d["kind"] == "Deployment"}
         for expected in ("dial-core", "dial-chat", "dial-admin-backend", "dial-frontend", "dial-themes",
-                         "dial-bedrock", "dial-quickapps", "dial-app-controller", "dial-flows-core", "dial-flows"):
+                         "dial-bedrock", "dial-quickapps", "dial-app-controller", "dial-flows-core"):
             self.assertIn(expected, names)
         self.assertNotIn("dial-lic-ins", names)
 
@@ -767,8 +788,9 @@ class MarketplaceListTests(Base):
         registry = CHART_VALUES["installer"]["registry"]
         self.assertEqual(listed[0], f"{registry}/naya-helm-deployment:{RELEASE['chart']['version']}")
         self.assertEqual(self.static_images(), set(listed[1:]))
-        self.assertEqual(len(listed[1:]), 38)
-        self.assertEqual(len({ref.rsplit(":", 1)[0] for ref in listed[1:]}), 36)
+        self.assertEqual(len(listed[1:]), 37)
+        self.assertEqual(len({ref.rsplit(":", 1)[0] for ref in listed[1:]}), 35)
+        self.assertFalse(any("/naya-dial-flows-frontend:" in ref for ref in listed))
         mesh = CHART_VALUES["installer"]["addons"]
         self.assertEqual(set(mesh), {"istio", "knative"})
         self.assertEqual((len(mesh["istio"]), len(mesh["knative"])), (2, 7))

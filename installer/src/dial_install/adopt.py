@@ -48,10 +48,10 @@ CONTRACT = {
 }
 MUST_FIND = ("core_encryption_secret", "core_encryption_key")          # without them DIAL's stored data is lost
 SETTINGS = ("CHAT_PUBLIC_HOST", "ADMIN_PUBLIC_HOST", "DIAL_PUBLIC_HOST", "THEMES_PUBLIC_HOST", "GRAFANA_PUBLIC_HOST",
-            "SUPERSET_PUBLIC_HOST", "FLOWS_PUBLIC_HOST", "FLOWS_CORE_PUBLIC_HOST", "ACM_CERTIFICATE_ARN", "ALB_SCHEME",
+            "SUPERSET_PUBLIC_HOST", "FLOWS_CORE_PUBLIC_HOST", "ACM_CERTIFICATE_ARN", "ALB_SCHEME",
             "ANALYTICS_ENABLED", "DEPLOYMENT_MANAGER_ENABLED")
 SERVICE_OF = {"CHAT_PUBLIC_HOST": "chat", "ADMIN_PUBLIC_HOST": "admin", "DIAL_PUBLIC_HOST": "core", "THEMES_PUBLIC_HOST": "themes",
-              "GRAFANA_PUBLIC_HOST": "grafana", "SUPERSET_PUBLIC_HOST": "superset", "FLOWS_PUBLIC_HOST": "flows",
+              "GRAFANA_PUBLIC_HOST": "grafana", "SUPERSET_PUBLIC_HOST": "superset",
               "FLOWS_CORE_PUBLIC_HOST": "flows-core"}
 
 

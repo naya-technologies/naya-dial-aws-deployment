@@ -1,15 +1,15 @@
 # Product and mesh images are declared in values.yaml. The installer ships their digests.
 apiVersion: dial-release/v1
-release: 2026.12.3
+release: 2026.12.4
 
-min_installer_version: 2.2.2
-infra_revision: 6
+min_installer_version: 2.2.3
+infra_revision: 7
 notes: |
-  Core now excludes registered Admin and Evaluation service keys from the customer API key count.
-  With User Management enabled, use JDBC bootstrap and keep the original installation secret.
-  The other 37 Marketplace image variants retain their previous tags and digests.
+  Open Flow Builder in Chat at /flows. Existing links to the separate editor will no longer work.
+  Use upgrade --with-infra for the new Cognito sign-out URLs when upgrading from an older infrastructure revision.
+  The backend keeps its API and sign-in endpoints. Preserve the original installation secret.
+  Flows uses the registered Admin service key for monitoring. Web search stays hidden without a configured add-on.
   New installations enable User Management. Upgrades retain the current setting unless explicitly configured.
-  Upgrading an older infrastructure revision requires --with-infra for private endpoints and SAML group mapping.
   For SAML, configure identity.saml.group_mapping and review the existing user pool before upgrading.
   Istio and Knative come from Marketplace. New clusters install Cluster Autoscaler from ECR Public.
   Cilium and the separate AI RAG add-on also use ECR Public when selected.
@@ -18,10 +18,11 @@ notes: |
 code_apps: false
 features:
   user_management: true
-image_lock_sha256: 967a326b65084b76b1933ed96fd89d324cd17b010dc3072551f05c8985ac7ff2
+  embedded_flows: true
+image_lock_sha256: 311a64680e42daef6632941f949709e55b48c052183407d5f5447a75ce1c511a
 
 chart:
-  version: 2026.12.3
+  version: 2026.12.4
 
 kubernetes:
   default_version: "1.35"

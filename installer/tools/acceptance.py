@@ -26,7 +26,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from dial_install import config  # noqa: E402
+from dial_install import config, releases  # noqa: E402
 
 RESULTS: list[tuple[bool, str, str]] = []
 
@@ -48,7 +48,11 @@ class Env:
         self.region = raw["aws"]["region"]
         self.profile = args.profile
         base = raw["domain"].get("base")
-        self.hosts = {s: raw["domain"].get("hosts", {}).get(s) or f"{s}.{base}" for s in config.SERVICES}
+        version = releases.normalize(raw.get("release") or "latest")
+        release = releases.offline_latest() if version == "latest" else releases.load_bundled(version)
+        if not release:
+            raise SystemExit(f"Use the installer package for {version} to run its acceptance checks.")
+        self.hosts = {s: raw["domain"].get("hosts", {}).get(s) or f"{s}.{base}" for s in config.domain_services(release)}
         self.base = base
         self.context = f"dial-{self.name}"
 
@@ -140,8 +144,11 @@ def main() -> int:
     pods = json.loads(env.kubectl("get", "deploy,statefulset", "-o", "json").stdout or '{"items":[]}')["items"]
     unready = [p["metadata"]["name"] for p in pods if (p.get("status", {}).get("readyReplicas") or 0) < (p["spec"].get("replicas") or 0)]
     check(bool(pods) and not unready, "all workloads ready", f"{len(pods)} workloads" + (f", not ready: {unready}" if unready else ""))
-    for needed in ("dial-core", "dial-chat", "dial-quickapps", "dial-flows-core", "dial-flows", "dial-admin-backend"):
+    for needed in ("dial-core", "dial-chat", "dial-quickapps", "dial-flows-core", "dial-admin-backend"):
         check(any(p["metadata"]["name"] == needed for p in pods), f"workload {needed} exists")
+    standalone = "flows" in env.hosts
+    check(any(p["metadata"]["name"] == "dial-flows" for p in pods) == standalone,
+          "standalone Flow Builder deployment matches the release")
     check(not any(p["metadata"]["name"].endswith("lic-ins") for p in pods), "legacy license installer workload is absent")
 
     name, ip = load_balancer_ip(env)
@@ -180,9 +187,11 @@ def main() -> int:
     check(status == 200 and "pong" in text.lower(), "chat answers through managed-model-chat", f"HTTP {status}: {text.strip()[:60]}")
 
     # 4. what is reachable from outside
-    for service, expected in (("chat", (200,)), ("themes", (200,)), ("admin", (200, 307)), ("grafana", (200, 302)), ("superset", (200, 302)), ("flows", (200,))):
+    for service, expected in (("chat", (200,)), ("themes", (200,)), ("admin", (200, 307)), ("grafana", (200, 302)), ("superset", (200, 302))):
         code = http(env, ip, env.hosts[service], "/")[0]
         check(code in expected, f"https://{env.hosts[service]}/ answers", f"HTTP {code}")
+    host, path = (env.hosts["flows"], "/") if standalone else (env.hosts["chat"], "/flows")
+    check(http(env, ip, host, path)[0] == 200, f"Flow Builder editor at https://{host}{path}")
     flows_core = env.hosts["flows-core"]
     check(http(env, ip, flows_core, "/auth/login")[0] in (200, 302, 307), "Flow Builder sign-in endpoint /auth/login is reachable")
     check(http(env, ip, flows_core, "/openai/deployments/flow-builder/chat/completions", method="POST", body={})[0] in (403, 404, 503),

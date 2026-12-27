@@ -199,21 +199,29 @@ class ConnectionFileTests(Base):
         return "\n".join(self.lines)
 
     def test_the_file_holds_exactly_the_documented_fields_from_known_values(self):
+        self.ctx.cfg["domain"]["hosts"].pop("flows", None)
         path = self.deliver()
         self.assertEqual(path, (self.directory / "acme.dialx.json").resolve())
         self.assertEqual(json.loads(path.read_text()), {
             "name": "acme",
             "coreUrl": "https://core.dial.acme.example", "chatUrl": "https://chat.dial.acme.example",
-            "adminUrl": "https://admin.dial.acme.example", "flowsUrl": "https://flows.dial.acme.example",
+            "adminUrl": "https://admin.dial.acme.example", "flowsUrl": "https://chat.dial.acme.example/flows",
             "cognito": {"region": "us-east-1", "userPoolId": "us-east-1_pool",
                         "domain": "https://acme.auth.us-east-1.amazoncognito.com", "clientId": CLIENT},
             "managedChatApplicationId": "managed-model-chat"})
 
     def test_custom_host_names_are_used(self):
         cfg = resolved(features={"desktop_app": True}, domain={"hosts": {"chat": "talk.example.org"}})
+        cfg["domain"]["hosts"].pop("flows", None)
         ctx = make_ctx(cfg=cfg)
         ctx.outputs["identity"] = {**FAKE_OUTPUTS["identity"], "DesktopClientId": CLIENT}
-        self.assertEqual(json.loads(self.deliver(ctx=ctx).read_text())["chatUrl"], "https://talk.example.org")
+        doc = json.loads(self.deliver(ctx=ctx).read_text())
+        self.assertEqual(doc["chatUrl"], "https://talk.example.org")
+        self.assertEqual(doc["flowsUrl"], "https://talk.example.org/flows")
+
+    def test_standalone_release_uses_its_own_editor_host(self):
+        self.ctx.cfg["domain"]["hosts"]["flows"] = "editor.example.org"
+        self.assertEqual(json.loads(self.deliver().read_text())["flowsUrl"], "https://editor.example.org")
 
     def test_it_prints_the_path_the_content_and_the_message(self):
         path = self.deliver()
@@ -279,7 +287,7 @@ class ConnectionFileTests(Base):
         self.assertIn("internal load balancer", self.text)
 
     def test_missing_dns_records_wait_instead_of_failing_and_say_how_to_check_again(self):
-        site = Site(missing_dns={"chat.dial.acme.example", "core.dial.acme.example", "admin.dial.acme.example", "flows.dial.acme.example"})
+        site = Site(missing_dns={"chat.dial.acme.example", "core.dial.acme.example", "admin.dial.acme.example"})
         path = self.deliver(site)
         self.assertTrue(path.exists())
         self.assertIn("[WAIT] servers-answer", self.text)

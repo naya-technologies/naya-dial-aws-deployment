@@ -202,23 +202,21 @@ def main(argv: list[str] | None = None) -> int:
 def _init(profile: str | None) -> None:
     from . import deploy, releases
     from .cloud import Cloud
-    manifest = None
 
-    def check_release(region: str, release: str) -> str | None:
+    def check_release(region: str, release: str) -> dict | str:
         """Keep the requested chart's manifest for validation when it is newer than this package."""
-        nonlocal manifest
         cloud = Cloud(Runner(), region, profile, kube_context="")
         repository = releases.chart_repository(releases.load_defaults(), None)[1]
         try:
-            manifest = releases.fetch_from_chart(cloud, repository, release, lambda: deploy.registry_login(cloud, repository))
+            return releases.fetch_from_chart(cloud, repository, release, lambda: deploy.registry_login(cloud, repository))
         except InstallerError as error:
             return error.message.splitlines()[0] + ("\n" + error.hint if error.hint else "")
-        return None
 
-    answers = wizard.Wizard(check_release=check_release,
-                            inspect_vpc=lambda region, vpc: wizard.inspect_vpc_in_aws(region, vpc, profile)).run()
+    questionnaire = wizard.Wizard(check_release=check_release,
+                                  inspect_vpc=lambda region, vpc: wizard.inspect_vpc_in_aws(region, vpc, profile))
+    answers = questionnaire.run()
     wizard.write_outputs(answers, Path.cwd(), print, lambda name, region, values: wizard.create_secret_in_aws(
-        name, region, values, profile), manifest=manifest)
+        name, region, values, profile), manifest=questionnaire.manifest)
 
 
 def _restore_config_if_missing(args: argparse.Namespace) -> None:

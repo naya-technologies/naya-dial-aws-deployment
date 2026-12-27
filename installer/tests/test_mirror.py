@@ -20,7 +20,7 @@ from test_workflow import SOURCE_HOST, crane_copy, crane_digest, MIRRORED, real_
 CHART_VALUES = yaml.safe_load(CHART_VALUES_TEXT)
 TARGET = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
 HAVE_HELM = shutil.which("helm") is not None
-TOTAL = 38  # 21 workload images, one interpreter, 7 Deployment Manager helpers, 2 Istio and 7 Knative
+TOTAL = 37  # 20 workload images, one interpreter, 7 Deployment Manager helpers, 2 Istio and 7 Knative
 
 
 # The repositories published in the Marketplace listing (provided by the vendor).

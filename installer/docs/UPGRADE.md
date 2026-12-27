@@ -36,6 +36,26 @@ confirm registration before the applications are upgraded. If confirmation fails
 check the original secret, the selected Core image and access to the Job logs.
 Rerunning with different credentials cannot replace the registered pair.
 
+### Release 2026.12.4
+
+Use installer 2.2.3. Complete any interrupted command with its original package first.
+Review retained image and endpoint overrides for Chat, QuickApps and the Flows backend.
+For an installation on infrastructure revision 6, select `release: 2026.12.4` in
+`dial.yaml` and run `./dial-install check` followed by `./dial-install upgrade --with-infra`.
+Revision 7 updates the managed Cognito client. It keeps the backend sign-in callback
+and adds the Chat editor's sign-out URL. Adopted clients keep existing customer URLs.
+
+Save work in the old editor before upgrading. Helm removes the standalone editor and its
+Ingress. The new address is `https://<chat-host>/flows`. Keep `domain.hosts.flows-core`
+when using custom hostnames. The installer accepts an existing `domain.hosts.flows`
+but ignores it for this release. Keep the old DNS settings available for rollback.
+Helm rollback alone does not restore Cognito URLs. Restore the prior infrastructure
+settings from the original package if you return to the standalone editor.
+
+The backend now uses the Admin service key for monitoring and as its fallback API key.
+Keep the installation secret unchanged. An optional search add-on owns the web search
+toolset ID. With no provider, the installer clears the search setting on upgrade.
+
 ### Release 2026.12.3
 
 Use installer 2.2.2 with its bundled image list. Finish any interrupted operation with the

@@ -305,13 +305,23 @@ class ConfigTests(Base):
         self.assertEqual(kube["deferredWake"]["afterNodeGroup"], "acme-cluster-core")
 
     def test_http_checks_go_through_the_load_balancer_and_follow_the_installation(self):
-        endpoints = {e["name"]: e for e in self.config()["healthChecks"]["http"]["endpoints"]}
+        cfg = resolved(domain={"hosts": {"chat": "talk.example.org"}})
+        cfg["domain"]["hosts"].pop("flows", None)
+        endpoints = {e["name"]: e for e in self.config(cfg=cfg)["healthChecks"]["http"]["endpoints"]}
         self.assertEqual(endpoints["core"]["url"], "https://core.dial.acme.example/health")
+        self.assertEqual(endpoints["chat"]["url"], "https://talk.example.org/bff/health")
+        self.assertEqual(endpoints["flows"]["url"], "https://talk.example.org/flows")
         self.assertEqual(endpoints["flows-core"]["url"], "https://flows-core.dial.acme.example/auth/login")   # only /api and /auth are exposed
         self.assertIn("superset", endpoints)
         without = {e["name"] for e in self.config(cfg=resolved(features={"analytics": False}))["healthChecks"]["http"]["endpoints"]}
         self.assertNotIn("superset", without)
         self.assertNotIn("grafana", without)
+
+    def test_standalone_release_still_probes_the_editor_health_endpoint(self):
+        cfg = resolved()
+        cfg["domain"]["hosts"]["flows"] = "editor.example.org"
+        endpoints = {e["name"]: e for e in self.config(cfg=cfg)["healthChecks"]["http"]["endpoints"]}
+        self.assertEqual(endpoints["flows"]["url"], "https://editor.example.org/health")
 
     def test_database_and_environment(self):
         config = self.config()

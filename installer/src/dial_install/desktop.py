@@ -22,6 +22,7 @@ from typing import Callable
 
 from .context import Context
 from .errors import InstallerError
+from .users import flow_editor_address
 
 MAX_BYTES = 64 * 1024
 REDIRECT_URI = "nayadial://auth/callback"
@@ -71,7 +72,7 @@ def document(ctx: Context, managed_chat_application_id: str) -> dict:
         "coreUrl": f"https://{hosts['core']}",
         "chatUrl": f"https://{hosts['chat']}",
         "adminUrl": f"https://{hosts['admin']}",
-        "flowsUrl": f"https://{hosts['flows']}",
+        "flowsUrl": f"https://{flow_editor_address(hosts)}",
         "cognito": {
             "region": ctx.region,
             "userPoolId": identity["UserPoolId"],

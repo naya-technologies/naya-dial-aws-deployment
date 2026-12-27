@@ -127,6 +127,8 @@ class Cluster:
         return Result(0, json.dumps(rows))
 
     def helm_get_values(self, argv):
+        if argv[3] == "dial" and self.platform_core_config:
+            return Result(0, json.dumps(self.platform_core_config[-1]))
         return Result(0, json.dumps(self.releases.get(argv[3], {"global": {}})))
 
     def helm_upgrade(self, argv):
@@ -278,6 +280,67 @@ class CoreConfigTests(Base):
         deploy.prepare(ctx)
         self.assertEqual(ctx.cache["addon_schemas"], [])
         self.assertNotIn(SCHEMA_ID, json.dumps(deploy.render(ctx)))
+
+
+class SearchTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.messages = []
+        # Reuse a fixture chart and registry. No search provider ships in this catalog.
+        self.entry = {**addons.entry_for("ai-brain"), "id": "search", "application_types": [],
+                      "web_search_toolset_id": "customer_search",
+                      "options": {"enabled": {"default": "true", "pattern": "^(?:true|false)$"}}}
+        self.catalog = {"search": self.entry}
+        catalog = mock.patch.object(addons, "load_catalog", return_value=self.catalog)
+        catalog.start()
+        self.addCleanup(catalog.stop)
+
+    def test_install_disable_reenable_remove_updates_consumers_without_restarting_core(self):
+        cluster = Cluster()
+        with tools_patch(), mock.patch("time.sleep"):
+            addons.install(new_ctx(cluster), "search", self.messages.append)
+            addons.upgrade(new_ctx(cluster), "search", self.messages.append, {"enabled": "false"})
+            addons.upgrade(new_ctx(cluster), "search", self.messages.append, {"enabled": "true"})
+            addons.remove(new_ctx(cluster), "search", self.messages.append, keep_images=True)
+        self.assertEqual([v["global"]["webSearchToolsetId"] for v in cluster.platform_core_config],
+                         ["customer_search", "", "customer_search", ""])
+        self.assertNotIn("restart core", cluster.events)
+        self.assertEqual(cluster.events[-2:], ["helm platform", "helm uninstall dial-addon-search"])
+
+    def test_orphan_or_mismatched_addon_cannot_turn_on_search(self):
+        marker = {"id": "search", "webSearchToolsetId": "customer_search"}
+        cluster = Cluster(addons_installed={"search": {"addon": marker}})
+        ctx = new_ctx(cluster)
+        for expected, change in (("customer_search", {}), ("", {"webSearchToolsetId": "other"}),
+                                 ("", {"id": "different", "webSearchToolsetId": "customer_search"})):
+            marker.update(change)
+            addons.remember_registrations(ctx)
+            self.assertEqual(ctx.cache["web_search_toolset_id"], expected)
+        marker["id"] = "search"
+        self.catalog.clear()
+        addons.remember_registrations(ctx)
+        self.assertEqual(ctx.cache["web_search_toolset_id"], "")
+
+    def test_upgrade_completes_a_missed_platform_update(self):
+        for previous in (LATEST, "2026.11.1"):
+            with self.subTest(previous=previous), tools_patch(), mock.patch("time.sleep"):
+                cluster = Cluster()
+                addons.install(new_ctx(cluster), "search", self.messages.append)
+                cluster.releases["dial-addon-search"]["addon"]["version"] = previous
+                cluster.platform_core_config[-1]["global"]["webSearchToolsetId"] = ""
+                addons.upgrade(new_ctx(cluster), "search", self.messages.append)
+                self.assertEqual(cluster.platform_core_config[-1]["global"]["webSearchToolsetId"], "customer_search")
+                self.assertNotIn("restart core", cluster.events)
+
+    def test_removing_a_disabled_provider_clears_a_stale_live_id(self):
+        cluster = Cluster()
+        with tools_patch(), mock.patch("time.sleep"):
+            addons.install(new_ctx(cluster), "search", self.messages.append)
+            addons.upgrade(new_ctx(cluster), "search", self.messages.append, {"enabled": "false"})
+            cluster.platform_core_config[-1]["global"]["webSearchToolsetId"] = "stale_search"
+            addons.remove(new_ctx(cluster), "search", self.messages.append, keep_images=True)
+        self.assertEqual(cluster.platform_core_config[-1]["global"]["webSearchToolsetId"], "")
+        self.assertEqual(cluster.events[-2:], ["helm platform", "helm uninstall dial-addon-search"])
 
 
 class InstallTests(Base):

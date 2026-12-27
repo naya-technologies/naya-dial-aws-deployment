@@ -24,12 +24,8 @@ SECRETS_FILE = "dial-secrets.json"
 _PLACEHOLDER_ARN = "TODO: paste the ARN printed by the create-secret command"
 
 
-# The Flow Builder backend is not asked about: the customer never opens it. The editor calls it from the browser, so it still
-# has a host name (and a DNS record), derived from the editor's.
-ASKED_SERVICES = tuple(service for service in config.SERVICES if service != "flows-core")
-
-
 def _flows_backend_host(flows: str) -> str:
+    """Legacy releases derive the API hostname from the standalone editor."""
     label, _, rest = flows.partition(".")
     label = "flows-core" + label[len("flows"):] if label.startswith("flows") else f"{label}-core"
     return f"{label}.{rest}"
@@ -37,11 +33,12 @@ def _flows_backend_host(flows: str) -> str:
 
 class Wizard:
     def __init__(self, ask: Ask = input, say: Say = print,
-                 check_release: Callable[[str, str], str | None] | None = None,
+                 check_release: Callable[[str, str], dict | str | None] | None = None,
                  inspect_vpc: Callable[[str, str], list[dict] | None] | None = None) -> None:
         self._inspect_vpc = inspect_vpc                # (region, VPC id) -> its subnets with `public`, or None
         self.region = ""
-        self._check_release = check_release            # (region, release id) -> why it cannot be used, or None
+        self._check_release = check_release            # selected chart manifest or a diagnostic
+        self.manifest: dict | None = None
         self._ask = ask
         self.say = say
         self.cni = "vpc-cni"
@@ -92,19 +89,23 @@ class Wizard:
         answers["aws"] = {"region": self.text("AWS region", region_default, r"[a-z]{2}(-[a-z]+)+-[0-9]")}
 
         answers["release"] = self._release(answers["aws"]["region"])
+        services = config.domain_services(self.manifest or {})
+        if "flows" in services:
+            services = tuple(service for service in services if service != "flows-core")
 
         domain: dict = {"base": self.text("Base domain (chat., admin., core. ... are created under it)",
                                           pattern=r"[a-z0-9.-]+\.[a-z]{2,}", hint="Example: dial.example.com")}
         say("\nEvery service gets its own host name (the DNS records you create later). Proposed:")
-        for service in ASKED_SERVICES:
+        for service in services:
             say(f"  {service:<9} {service}.{domain['base']}")
         if not self.yes_no("Keep these host names?", True):
             hosts = {}
-            for service in ASKED_SERVICES:
+            for service in services:
                 name = self.text(f"Host name for {service} (a short name like {service}-dt is enough; {domain['base']} is added)",
                                  f"{service}.{domain['base']}")
                 hosts[service] = name if "." in name else f"{name}.{domain['base']}"
-            hosts["flows-core"] = _flows_backend_host(hosts["flows"])
+            if "flows" in hosts:
+                hosts["flows-core"] = _flows_backend_host(hosts["flows"])
             domain["hosts"] = hosts
         domain["certificate_arn"] = self.text(
             "ACM certificate ARN (must be ISSUED and cover all host names)",
@@ -290,7 +291,9 @@ class Wizard:
             typed = self.text("DIAL version to install", pattern=r"v?[0-9]{4}(\.[0-9]{1,2}\.[0-9]+|[0-9]{2}\.[0-9]+)(-[A-Za-z0-9.]+)?",
                               hint="It looks like v202611.1")
             release = releases.normalize(typed)
-            problem = self._check_release(region, release) if self._check_release else None
+            checked = self._check_release(region, release) if self._check_release else None
+            problem = checked if isinstance(checked, str) else None
+            self.manifest = releases.load_bundled(release) or (checked if isinstance(checked, dict) else None)
             if not problem:
                 self.say(f"  version {typed} exists in the AWS Marketplace listing (chart {release})")
                 return release

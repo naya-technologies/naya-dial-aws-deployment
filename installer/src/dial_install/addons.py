@@ -67,6 +67,10 @@ def _problem(entry: dict, path: Path) -> str:
         return "`id` must be lower-case letters, digits and dashes, and equal to the folder name"
     if not entry["source"].get("registry") or not all(i.get("repository") for i in entry["images"]):
         return "`source.registry` and a `repository` for every image are required"
+    if "web_search_toolset_id" in entry:
+        toolset = entry["web_search_toolset_id"]
+        if not isinstance(toolset, str) or not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9._-]*", toolset):
+            return "`web_search_toolset_id` must be a DIAL toolset identifier"
     for key in ("chart", "values"):
         base = path.parent if key == "values" else catalog_dir()
         if not (base / entry[key]).is_file():
@@ -203,12 +207,16 @@ def installed(ctx: Context) -> dict[str, dict]:
             continue
         values = ctx.cloud.helm("get", "values", release, "--namespace", namespace, "--output", "json", check=False)
         marker = (json.loads(values.stdout or "{}") or {}).get("addon", {}) if values.returncode == 0 else {}
-        found[release.removeprefix(prefix)] = {
+        name = release.removeprefix(prefix)
+        found[name] = {
             "release": release, "version": marker.get("version", "?"), "schemas": marker.get("applicationTypeSchemas", []),
             "options": marker.get("options", {}), "applications": marker.get("applications", {}),
             "interceptors": marker.get("interceptors", {}), "attachments": marker.get("interceptorAttachments", []),
             "stackOutputs": marker.get("stackOutputs", {}),
         }
+        if marker.get("id") == name and marker.get("webSearchToolsetId"):
+            found[name]["webSearchToolsetId"] = marker["webSearchToolsetId"]
+            found[name]["deployed"] = row.get("status") == "deployed"
     return found
 
 
@@ -230,6 +238,25 @@ def registered_applications(ctx: Context, states: dict | None = None) -> dict[st
     return found
 
 
+def _search_id(entry: dict, options: dict) -> str:
+    if str(options.get("enabled", "true")).lower() != "true":
+        return ""
+    return entry.get("web_search_toolset_id", "")
+
+
+def _active_search_id(states: dict) -> str:
+    """Only accept a deployed release whose marker matches the current catalog."""
+    active = {name: state for name, state in states.items() if state.get("deployed") and state.get("webSearchToolsetId")}
+    if not active:
+        return ""
+    catalog = load_catalog()
+    ids = {state["webSearchToolsetId"] for name, state in active.items()
+           if state["webSearchToolsetId"] == _search_id(catalog.get(name, {}), state["options"])}
+    if len(ids) > 1:
+        raise InstallerError("Multiple installed add-ons supply different web search toolsets.")
+    return next(iter(ids), "")
+
+
 def remember_registrations(ctx: Context) -> None:
     """Read the registrations of the installed add-ons once; the platform's Core configuration is built from them."""
     states = installed(ctx)
@@ -237,6 +264,7 @@ def remember_registrations(ctx: Context) -> None:
     ctx.cache["addon_schemas"] = registered_schemas(ctx, states)
     ctx.cache["addon_applications"] = registered_applications(ctx, states)
     kept = {name: state for name, state in sorted(states.items()) if name not in skip}
+    ctx.cache["web_search_toolset_id"] = _active_search_id(kept)
     ctx.cache["addon_interceptors"] = {k: v for state in kept.values() for k, v in (state.get("interceptors") or {}).items()}
     ctx.cache["addon_interceptor_attachments"] = [a for state in kept.values() for a in state.get("attachments") or []]
 
@@ -350,8 +378,12 @@ def check_given(entry: dict, given: dict[str, str] | None) -> None:
 def is_current(entry: dict, state: dict | None, given: dict[str, str] | None = None, region: str | None = None) -> bool:
     """True when the installed add-on already has this entry's version and the settings that would be installed.
     `entry` has its version fixed (see `pin`)."""
-    return (bool(state) and state["version"] == str(entry["version"])
-            and resolve_options(entry, state, given, region) == (state.get("options") or {}))
+    if not state or state["version"] != str(entry["version"]):
+        return False
+    options = resolve_options(entry, state, given, region)
+    return (options == (state.get("options") or {})
+            and _search_id(entry, options) == state.get("webSearchToolsetId", "")
+            and state.get("deployed", True))
 
 
 def dedicated(entry: dict, options: dict[str, str]) -> bool:
@@ -403,6 +435,8 @@ def render_values(ctx: Context, entry: dict, options: dict[str, str] | None = No
         "interceptorAttachments": attachments(entry, options),
         "stackOutputs": stack_outputs(ctx, entry["id"]) if entry.get("stack") else {},
     }
+    if entry.get("web_search_toolset_id"):
+        document["addon"]["webSearchToolsetId"] = _search_id(entry, options)
     return document
 
 
@@ -556,18 +590,34 @@ def wait_ready(ctx: Context, entry: dict, say: Say) -> None:
             "Run the same command again once it is fixed.")
 
 
-def update_core(ctx: Context, say: Say) -> None:
-    """Upgrade the platform release so that Core's configuration matches the installed add-ons, then restart Core.
-    Only the Core configuration changes; the platform chart is the one that is installed now."""
+def update_platform(ctx: Context, say: Say, *, core_changed: bool, sync_search: bool) -> None:
+    """Refresh the installed chart. Only Core registrations require a manual restart."""
+    if not (core_changed or sync_search):
+        return
     before = deploy.installed(ctx)
     if not ctx.cache.get("local_chart"):                  # the chart the outside part kept needs no registry
         deploy.registry_login(ctx.cloud, ctx.release["chart"]["repository"])
     deploy.prepare(ctx)
-    say("  Updating the DIAL Core configuration")
+    # The provider and platform are separate Helm releases. An interruption
+    # between them can leave even a current provider out of sync.
+    search_changed = False
+    if sync_search:
+        current = deploy.live_values(ctx).get("global", {}).get("webSearchToolsetId", "")
+        search_changed = current != ctx.cache["web_search_toolset_id"]
+    if not (core_changed or search_changed):
+        return
+    say("  Updating the platform's add-on settings")
     deploy.helm_upgrade(ctx, say)
     if ctx.cloud.runner.dry_run:
         return
     helm = ctx.release["helm_release"]
+    if search_changed:
+        # Do not remove the provider while callers still point to it.
+        for component in ("chat", "quickapps", "flows-core"):
+            name = f"deployment/{helm['name']}-{component}"
+            ctx.cloud.kubectl("-n", helm["namespace"], "rollout", "status", name, "--timeout=600s")
+    if not core_changed:
+        return
     core = f"deployment/{helm['name']}-core"
     ctx.cloud.kubectl("-n", helm["namespace"], "rollout", "restart", core, write=True)      # Core reads its configuration at start
     result = ctx.cloud.kubectl("-n", helm["namespace"], "rollout", "status", core, "--timeout=600s", check=False)
@@ -635,8 +685,7 @@ def install_steps(ctx: Context, name: str, say: Say, given: dict[str, str] | Non
         _cluster_checks_for_install(ctx, pinned, options, continuing=facts["version"])
         helm_install(ctx, pinned, say, options)
         wait_ready(ctx, pinned, say)
-        if registers_in_core(pinned):                 # only an add-on that registers something touches Core
-            update_core(ctx, say)
+        update_platform(ctx, say, core_changed=registers_in_core(pinned), sync_search=bool(pinned.get("web_search_toolset_id")))
         _verify(ctx, pinned, options, say, facts.get("stack_outputs") or {})
         facts["power"] = _power_cluster_part(ctx, say)
         say(f"\n{pinned['display_name']} {pinned['version']} is installed"
@@ -678,7 +727,7 @@ def upgrade_steps(ctx: Context, name: str, say: Say, given: dict[str, str] | Non
         if is_current(pinned, state, settings, ctx.region):
             facts.update(noop=True, options=state["options"],
                          stack_outputs=stack_outputs(ctx, name) if entry.get("stack") else {})
-            say(f"{entry['display_name']} is already at {pinned['version']} with these settings. Nothing to change.")
+            say(f"{entry['display_name']} is already at {pinned['version']} with these settings. Nothing to change in the add-on.")
             return
         options = resolve_options(entry, state, settings, ctx.region)
         validate = _hook(entry, "validate")
@@ -697,7 +746,9 @@ def upgrade_steps(ctx: Context, name: str, say: Say, given: dict[str, str] | Non
     def deploy_in_cluster():
         pinned, options = _from_facts(ctx, entry, facts)
         state = facts.get("state")
+        sync_search = bool(pinned.get("web_search_toolset_id") or (state or {}).get("webSearchToolsetId"))
         if facts.get("noop"):
+            update_platform(ctx, say, core_changed=False, sync_search=sync_search)
             _verify(ctx, pinned, options, say, facts.get("stack_outputs") or {})
             return
         check_attachments(ctx, entry, options, facts.get("others") or {})
@@ -706,10 +757,10 @@ def upgrade_steps(ctx: Context, name: str, say: Say, given: dict[str, str] | Non
             restart(ctx, pinned, say)                 # e.g. a new role: credentials are injected only when a pod starts
         wait_ready(ctx, pinned, say)
         rendered = render_values(ctx, pinned, options)["addon"]
-        if state is None or any(state.get(key) != rendered[field] for key, field in (
+        core_changed = state is None or any(state.get(key) != rendered[field] for key, field in (
                 ("schemas", "applicationTypeSchemas"), ("applications", "applications"), ("interceptors", "interceptors"),
-                ("attachments", "interceptorAttachments"))):
-            update_core(ctx, say)                     # the registration changed; usually it does not
+                ("attachments", "interceptorAttachments")))
+        update_platform(ctx, say, core_changed=core_changed, sync_search=sync_search)
         _verify(ctx, pinned, options, say, facts.get("stack_outputs") or {})
         say(f"\n{entry['display_name']} is now at {pinned['version']}.")
 
@@ -738,10 +789,9 @@ def remove_steps(ctx: Context, name: str, say: Say, facts: dict, keep_images: bo
         helm = ctx.release["helm_release"]
         if state:
             require_platform(ctx)
-            if state["schemas"] or state.get("applications") or state.get("interceptors"):
-                say(f"  Unregistering {entry['display_name']} from DIAL Core")
-                ctx.cache["addon_exclude"] = {name}   # first take it out of Core, so that Core never points at nothing
-                update_core(ctx, say)
+            ctx.cache["addon_exclude"] = {name}
+            update_platform(ctx, say, core_changed=bool(state["schemas"] or state.get("applications") or state.get("interceptors")),
+                            sync_search=bool(entry.get("web_search_toolset_id") or state.get("webSearchToolsetId")))
             say(f"  Removing the Helm release {state['release']}")
             ctx.cloud.helm("uninstall", state["release"], "--namespace", helm["namespace"], write=True)
         else:

@@ -1,0 +1,45 @@
+# Product and mesh images are declared in values.yaml. The installer ships their digests.
+apiVersion: dial-release/v1
+release: 2026.12.4
+
+min_installer_version: 2.2.3
+infra_revision: 7
+notes: |
+  Open Flow Builder in Chat at /flows. Existing links to the separate editor will no longer work.
+  Use upgrade --with-infra for the new Cognito sign-out URLs when upgrading from an older infrastructure revision.
+  The backend keeps its API and sign-in endpoints. Preserve the original installation secret.
+  Flows uses the registered Admin service key for monitoring. Web search stays hidden without a configured add-on.
+  New installations enable User Management. Upgrades retain the current setting unless explicitly configured.
+  For SAML, configure identity.saml.group_mapping and review the existing user pool before upgrading.
+  Istio and Knative come from Marketplace. New clusters install Cluster Autoscaler from ECR Public.
+  Cilium and the separate AI RAG add-on also use ECR Public when selected.
+  New Code App builds are disabled. Python Interpreter and Deployment Manager remain available.
+  Redeploying a previous Code App would stop the running instance before the build is refused.
+code_apps: false
+features:
+  user_management: true
+  embedded_flows: true
+image_lock_sha256: 311a64680e42daef6632941f949709e55b48c052183407d5f5447a75ce1c511a
+
+chart:
+  version: 2026.12.4
+
+kubernetes:
+  default_version: "1.35"
+
+database:
+  engine_version: "15.13"                   # Aurora PostgreSQL; `check` verifies AWS still offers it for new clusters
+
+# Versions of the bundled cluster charts and manifests.
+addons:
+  cluster_autoscaler:
+    chart_version: 9.59.0                   # Helm chart of the autoscaler
+    kubernetes: "1.35"                       # Kubernetes minor the autoscaler image in the chart is built for
+  istio:
+    version: 1.31.5                         # version of the pre-rendered Istio manifest (assets/istio)
+  knative:
+    version: knative-v1.24.2
+    net_istio_version: knative-v1.24.1
+  rds_iam_bootstrap_image:                  # used for PostgreSQL licensing or Admin IAM login
+    repository: naya-dial-postgres
+    tag: 15-alpine
