@@ -25,4 +25,7 @@ def overlay(ctx: Context, chart_values: dict) -> dict:
     if "realtime-analytics" in chart_values:
         # Empty values disable the image's startup download of the optional topic classifier.
         result["realtime-analytics"] = {"env": {"TOPIC_MODEL": "", "TOPIC_EMBEDDINGS_MODEL": ""}}
+    if "webSearchToolsetId" in chart_values.get("global", {}):
+        # Set the empty value explicitly on removal, including across upgrades.
+        result["global"] = {"webSearchToolsetId": ctx.cache.get("web_search_toolset_id", "")}
     return result

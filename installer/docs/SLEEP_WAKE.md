@@ -35,7 +35,7 @@ added by hand in another namespace): a sleeping cluster would silently stop it.
 
 Wake: starts the database, brings the node groups back to their size (system nodes first), restores the Cluster Autoscaler and Knative,
 and finishes only when every Deployment and StatefulSet is ready and every public address answers through the load balancer
-(`core`, `chat`, `admin`, `themes`, `flows`, `flows-core`, and `superset` and `grafana` with analytics). A lock (DynamoDB) makes sure
+(`core`, `chat`, `admin`, `themes`, the editor at Chat's `/flows` route, `flows-core`, and `superset` and `grafana` with analytics). A lock (DynamoDB) makes sure
 two executions never act at the same time; a newer request supersedes an older one.
 
 Still billed while asleep: ElastiCache Serverless, the load balancer, the NAT gateway, the EKS control plane and storage.

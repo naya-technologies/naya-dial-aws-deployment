@@ -17,7 +17,8 @@ Parameters:
 
   FlowsHost:
     Type: String
-    Description: Flow Builder editor host name (sign-out URL)
+    Default: ''
+    Description: Standalone Flow Builder editor host for releases that include it.
 
   FlowsCoreHost:
     Type: String
@@ -82,6 +83,7 @@ Conditions:
   HasSAMLMetadataURL: !Not [!Equals [!Ref SAMLMetadataURL, '']]
   SAMLProviderEnabled: !And [!Condition HasSAMLProviderName, !Condition HasSAMLMetadataURL]
   HasChatAppClientName: !Not [!Equals [!Ref ChatAppClientName, '']]
+  HasFlowsHost: !Not [!Equals [!Ref FlowsHost, '']]
   InvitationEmailEnabled: !Not [!Equals [!Ref InvitationSenderArn, '']]
   HasTriggers: !Or [!Condition InvitationEmailEnabled, !Condition SAMLProviderEnabled]
   DesktopAppEnabled: !Equals [!Ref EnableDesktopApp, 'true']
@@ -401,11 +403,11 @@ Resources:
         - !Sub 'https://${AdminHost}'
         - !Sub 'https://${AdminHost}/api/auth/callback/cognito'
         - !Sub 'https://${FlowsCoreHost}/auth/callback'
-        - !Sub 'https://${FlowsHost}'
+        - !If [HasFlowsHost, !Sub 'https://${FlowsHost}', !Ref AWS::NoValue]
       LogoutURLs:
         - !Sub 'https://${ChatHost}'
         - !Sub 'https://${AdminHost}'
-        - !Sub 'https://${FlowsHost}'
+        - !If [HasFlowsHost, !Sub 'https://${FlowsHost}', !Sub 'https://${ChatHost}/flows']
         - !Sub 'https://${FlowsCoreHost}'
       SupportedIdentityProviders:
         - COGNITO

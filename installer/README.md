@@ -98,8 +98,18 @@ Every layer is a small module. See [docs/DEVELOPING.md](docs/DEVELOPING.md).
 - CloudFormation owns infrastructure state. Keep installer logs, the S3 progress object and its previous versions private.
   They can contain the first administrator's temporary password. See [first sign-in](docs/INSTALL.md).
 - A private cluster API: the same command runs in two places (your CloudShell, then a CloudShell inside the VPC) and prints what to do.
-- `apply` and `upgrade` never delete anything. Only `uninstall` deletes, only what this installation created
-  (stacks carrying the installer's tag, repositories tagged with the installation name), and only after you type the name.
+- Review the release notes before upgrading. Helm removes workloads retired by the new chart.
+  `uninstall` checks installation ownership and asks you to type the installation name.
+
+## Release 2026.12.4 (installer 2.2.3)
+
+Open Flow Builder at `https://<chat-host>/flows`. The editor runs in Chat. The backend keeps
+its API and sign-in host. The platform uses 37 Marketplace image variants, including the existing
+Core 2026.12.3. Keep the original installation secret. Flows now shares the Admin service key.
+
+For an existing installation, read [the upgrade steps](docs/UPGRADE.md#release-2026124)
+before updating Cognito and switching the editor. Search controls are hidden until an optional
+web search provider is configured. This package does not include a search provider.
 
 ## Release 2026.12.3 (installer 2.2.2)
 

@@ -5,7 +5,7 @@ is removed) before the platform is installed. DIAL Desktop needs its own client 
 
 import json
 
-from dial_install import adopt
+from dial_install import adopt, users
 
 # Settings of an app client that `update-user-pool-client` resets when they are left out; all of them are sent back as they are.
 _KEEP = ("ClientName", "RefreshTokenValidity", "AccessTokenValidity", "IdTokenValidity", "TokenValidityUnits", "ReadAttributes",
@@ -20,8 +20,12 @@ def finalize_outputs(ctx, raw):
 
 def wanted_urls(ctx):
     hosts = ctx.cfg["domain"]["hosts"]
-    return ([f"https://{hosts['flows-core']}/auth/callback", f"https://{hosts['flows']}"],
-            [f"https://{hosts['flows']}", f"https://{hosts['flows-core']}"])
+    backend = f"https://{hosts['flows-core']}"
+    editor = f"https://{users.flow_editor_address(hosts)}"
+    callbacks = [f"{backend}/auth/callback"]
+    if "flows" in hosts:
+        callbacks.append(editor)
+    return callbacks, [editor, backend]
 
 
 def before_platform(ctx, say):

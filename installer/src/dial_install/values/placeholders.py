@@ -198,7 +198,6 @@ def table(ctx: Context) -> dict[str, Callable[[], str]]:
         "THEMES_PUBLIC_HOST": lambda: hosts["themes"],
         "GRAFANA_PUBLIC_HOST": lambda: hosts["grafana"],
         "SUPERSET_PUBLIC_HOST": lambda: hosts["superset"],
-        "FLOWS_PUBLIC_HOST": lambda: hosts["flows"],
         "FLOWS_CORE_PUBLIC_HOST": lambda: hosts["flows-core"],
         "ADMIN_PUBLIC_URL": lambda: "https://" + hosts["admin"],
         "THEMES_PUBLIC_URL": lambda: "https://" + hosts["themes"],
@@ -238,6 +237,8 @@ def table(ctx: Context) -> dict[str, Callable[[], str]]:
         "DEPLOYMENT_MANAGER_DOCKER_REGISTRY": lambda: out["storage"]["DeploymentManagerRepositoryUri"].split("/")[0],
         "CORE_CONFIG_JSON": lambda: _core_config(ctx),
     }
+    if "flows" in hosts:
+        values["FLOWS_PUBLIC_HOST"] = lambda: hosts["flows"]
     for name in SECRET_PLACEHOLDERS:
         key = _SECRET_ALIASES.get(name, name.lower())
         values[name] = (lambda k=key: ctx.secret[k])

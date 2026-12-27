@@ -240,6 +240,16 @@ class WizardTests(Base):
         self.assertEqual(answers["domain"]["hosts"]["chat"], "chat-dt.example.org")
         self.assertEqual(answers["domain"]["hosts"]["flows-core"], "flows-core-dt.example.org")
 
+    def test_embedded_editor_asks_only_for_the_backend_host(self):
+        names = ["chat", "admin", "core", "themes", "grafana", "superset", "builder-api"]
+        answers = self.run_wizard(["acme", "us-east-1", "v202612.4", "example.org", "n", *names, CERT,
+                                   "1", *NEW_VPC, "1", "1", "y", "n", "n", "y", "", SECRET])
+        hosts = answers["domain"]["hosts"]
+        self.assertNotIn("flows", hosts)
+        self.assertEqual(hosts["flows-core"], "builder-api.example.org")
+        self.assertFalse(any("Host name for flows (" in p for p in self.prompts))
+        self.assertTrue(any("Host name for flows-core (" in p for p in self.prompts))
+
     def test_new_vpc_without_public_subnets_requires_endpoints_and_internal_load_balancer(self):
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
                                    "1", "1", "10.20.0.0/22", "n", "", "", "1", "1", "y", "n", "n", "y", "", SECRET])
@@ -385,8 +395,9 @@ class WizardTests(Base):
                     "kubernetes": {"default_version": "1.35"}}
 
         def questionnaire(check_release, inspect_vpc):
-            self.assertIsNone(check_release(answers["aws"]["region"], answers["release"]))
-            return mock.Mock(run=lambda: answers)
+            checked = check_release(answers["aws"]["region"], answers["release"])
+            self.assertEqual(checked, manifest)
+            return mock.Mock(run=lambda: answers, manifest=checked)
 
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(Path, "cwd", return_value=Path(directory)), \
                 mock.patch.object(wizard, "Wizard", side_effect=questionnaire), \

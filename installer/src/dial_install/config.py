@@ -20,7 +20,7 @@ from . import ROOT
 from .errors import InstallerError
 from .schema import validate
 
-SERVICES = ("chat", "admin", "core", "themes", "grafana", "superset", "flows", "flows-core")
+SERVICES = ("chat", "admin", "core", "themes", "grafana", "superset", "flows-core")
 FULL_ADMIN_GROUP = "FULL_ADMIN"
 NODE_GROUPS = ("core", "dynamic", "system")
 _HOSTNAME = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
@@ -95,6 +95,13 @@ def _reject_placeholders(raw: dict) -> None:
             "These settings still contain a TODO placeholder: " + ", ".join(marked),
             "Edit dial.yaml, replace each placeholder with the real value, and run the command again.",
         )
+
+
+def domain_services(release: dict) -> tuple[str, ...]:
+    """Older charts still ship the standalone editor and require its host."""
+    if release.get("features", {}).get("embedded_flows"):
+        return SERVICES
+    return (*SERVICES, "flows")
 
 
 def resolve(raw: dict, release: dict) -> dict:
@@ -178,7 +185,8 @@ def resolve(raw: dict, release: dict) -> dict:
     base = domain.get("base")
     explicit = domain.get("hosts", {})
     domain["hosts"] = {
-        service: explicit.get(service) or f"{service}.{base}" for service in SERVICES
+        service: explicit.get(service) or (f"{service}.{base}" if base else "")
+        for service in domain_services(release)
     }
     return cfg
 
@@ -215,7 +223,8 @@ def semantic_errors(cfg: dict) -> list[str]:
     for service, host in cfg["domain"]["hosts"].items():
         if not _HOSTNAME.match(host):
             problems.append(f"domain.hosts.{service}: {host!r} is not a valid host name")
-    if len(set(cfg["domain"]["hosts"].values())) != len(SERVICES):
+    hosts = cfg["domain"]["hosts"]
+    if len(set(hosts.values())) != len(hosts):
         problems.append("domain.hosts: every service needs its own distinct host name")
 
     database = cfg["database"]

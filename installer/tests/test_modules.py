@@ -128,6 +128,33 @@ class StackContractTests(Base):
         declared = template(module)["Parameters"]
         self.assertEqual(set(module.parameters(ctx)), set(declared))
 
+    def test_only_standalone_releases_register_the_editor_host(self):
+        existing = owned_stack("identity", Parameters=[{"ParameterKey": "FlowsHost", "ParameterValue": "editor.example.org"}])
+        ctx = make_ctx(responses={("aws", "cloudformation", "describe-stacks"): ok_json({"Stacks": [existing]})})
+        module = next(m for m in ctx.modules if m.slot == "identity")
+        stack = template(module)
+        self.assertEqual(stack["Parameters"]["FlowsHost"]["Default"], "")
+        self.assertEqual(stack["Conditions"]["HasFlowsHost"], {"Not": [{"Equals": [{"Ref": "FlowsHost"}, ""]}]})
+        props = stack["Resources"]["ChatAppClient"]["Properties"]
+        standalone = {"Sub": "https://${FlowsHost}"}
+        integrated = {"Sub": "https://${ChatHost}/flows"}
+        self.assertEqual([url for url in props["CallbackURLs"] if "FlowsHost" in refs(url)],
+                         [{"If": ["HasFlowsHost", standalone, {"Ref": "AWS::NoValue"}]}])
+        self.assertNotIn(integrated, props["CallbackURLs"])
+        self.assertEqual([url for url in props["LogoutURLs"] if "FlowsHost" in refs(url)],
+                         [{"If": ["HasFlowsHost", standalone, integrated]}])
+        self.assertIn({"Sub": "https://${FlowsCoreHost}/auth/callback"}, props["CallbackURLs"])
+        self.assertIn({"Sub": "https://${FlowsCoreHost}"}, props["LogoutURLs"])
+
+        hosts = ctx.cfg["domain"]["hosts"]
+        hosts["flows"] = "editor.example.org"
+        self.assertEqual(module.parameters(ctx)["FlowsHost"], "editor.example.org")
+        del hosts["flows"]
+        infra._deploy_stack(ctx, module, ctx.stack_name("identity"), module.parameters(ctx), lambda _: None)
+        command = ctx.cloud.runner.called("aws", "cloudformation", "deploy")[0]
+        self.assertIn("FlowsHost=", command)
+        self.assertIn(f"FlowsCoreHost={hosts['flows-core']}", command)
+
     def test_every_reference_is_defined(self):
         for module in self.all_stack_modules():
             tpl = template(module)

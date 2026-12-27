@@ -99,6 +99,17 @@ lists two Istio and seven Knative images for `dial-install`. The platform templa
 for new clusters and Cilium for the optional overlay network. AI RAG has its own add-on entry.
 These four images come from ECR Public.
 
+## Embedded Flow Builder and web search
+
+Chart 2026.12.4 serves the editor in Chat at `/flows`. Keep `flows-core` for the API,
+the internal application runner and the schema. The seller still lists the standalone
+frontend, but the chart and the installer use only the other 37 image variants.
+
+Leave `global.webSearchToolsetId` empty unless a DIAL search toolset is available.
+The chart passes this ID to Chat, QuickApps and the Flows backend. When using
+`dial-install`, the [optional provider](../installer/docs/ADDONS.md#optional-web-search)
+controls the value.
+
 ## Releasing a chart
 
 1. Change templates/values. Add every new token to `placeholders.yaml` **and** to

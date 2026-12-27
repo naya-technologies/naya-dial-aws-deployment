@@ -130,8 +130,12 @@ class ConfigTests(Base):
             self.assertEqual(chosen[slot], f"{slot}/adopted")
         self.assertEqual(chosen["iam"], "iam/irsa-roles")           # this installer's own roles, next to the old ones
         self.assertEqual(cfg["domain"]["hosts"]["admin"], "dialadmin.dev.example.org")
-        self.assertEqual(cfg["domain"]["hosts"]["flows"], "flows.dev.example.org")
+        self.assertEqual(cfg["domain"]["hosts"]["flows-core"], "flows-core.dev.example.org")
         self.assertFalse(cfg["kubernetes"]["public_endpoint"])
+
+    def test_adoption_writes_only_the_backend_host_for_the_current_release(self):
+        raw = self.config({"FLOWS_PUBLIC_HOST": "editor.example.org", "FLOWS_CORE_PUBLIC_HOST": "api.example.org"})
+        self.assertEqual(raw["domain"]["hosts"], {"flows-core": "api.example.org"})
 
     def test_the_cluster_keeps_its_name(self):
         from helpers import RELEASE
@@ -176,17 +180,39 @@ class AdoptedModuleTests(Base):
         self.assertEqual(with_stacks, ["iam"])
 
     def test_flow_builder_addresses_are_added_and_nothing_else_changes(self):
-        client = {"ClientName": "old", "CallbackURLs": ["https://chat.dev.example.org"], "LogoutURLs": [], "RefreshTokenValidity": 5,
+        client = {"ClientName": "old", "CallbackURLs": ["https://chat.dev.example.org"], "LogoutURLs": ["https://portal.example.org"],
+                  "RefreshTokenValidity": 5,
                   "AllowedOAuthFlows": ["code"], "SupportedIdentityProviders": ["COGNITO", "ADFS"], "ClientSecret": "x"}
         ctx = self.ctx(responses={("aws", "cognito-idp", "describe-user-pool-client"): ok_json({"UserPoolClient": client})})
+        ctx.cfg["domain"]["hosts"].pop("flows", None)
         ctx.outputs["identity"] = self.module(ctx, "identity").finalize_outputs(ctx, {})
         self.module(ctx, "identity").before_platform(ctx, lambda _m: None)
         call = ctx.cloud.runner.called("aws", "cognito-idp", "update-user-pool-client")[0]
         sent = json.loads(call[call.index("--cli-input-json") + 1])
-        self.assertEqual(sent["CallbackURLs"], ["https://chat.dev.example.org", "https://flows-core.dev.example.org/auth/callback",
-                                                "https://flows.dev.example.org"])
+        self.assertEqual(sent["CallbackURLs"], ["https://chat.dev.example.org", "https://flows-core.dev.example.org/auth/callback"])
+        self.assertEqual(sent["LogoutURLs"], ["https://portal.example.org", "https://chat.dev.example.org/flows",
+                                              "https://flows-core.dev.example.org"])
         self.assertEqual(sent["SupportedIdentityProviders"], ["COGNITO", "ADFS"])
         self.assertNotIn("ClientSecret", sent)
+
+    def test_adopted_clients_keep_their_existing_urls_and_need_no_standalone_host(self):
+        backend = "https://flows-core.dev.example.org"
+        for existing in ([], ["https://flows.dev.example.org", "https://portal.example.org"]):
+            client = {"CallbackURLs": [*existing, f"{backend}/auth/callback"],
+                      "LogoutURLs": [*existing, "https://chat.dev.example.org/flows", backend]}
+            ctx = self.ctx(responses={("aws", "cognito-idp", "describe-user-pool-client"): ok_json({"UserPoolClient": client})})
+            ctx.cfg["domain"]["hosts"].pop("flows", None)
+            self.module(ctx, "identity").before_platform(ctx, lambda _m: None)
+            self.assertFalse(ctx.cloud.runner.called("aws", "cognito-idp", "update-user-pool-client"))
+
+    def test_adopted_standalone_release_still_adds_the_editor_urls(self):
+        ctx = self.ctx(responses={("aws", "cognito-idp", "describe-user-pool-client"): ok_json({"UserPoolClient": {}})})
+        ctx.cfg["domain"]["hosts"]["flows"] = "editor.example.org"
+        self.module(ctx, "identity").before_platform(ctx, lambda _m: None)
+        call = ctx.cloud.runner.called("aws", "cognito-idp", "update-user-pool-client")[0]
+        sent = json.loads(call[call.index("--cli-input-json") + 1])
+        self.assertEqual(sent["CallbackURLs"], ["https://flows-core.dev.example.org/auth/callback", "https://editor.example.org"])
+        self.assertEqual(sent["LogoutURLs"], ["https://editor.example.org", "https://flows-core.dev.example.org"])
 
     def test_the_deployment_manager_repository_is_created_only_when_missing(self):
         ctx = self.ctx(responses={("aws", "ecr", "describe-repositories"): Result(254, "", "RepositoryNotFoundException")})

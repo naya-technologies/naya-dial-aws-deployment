@@ -162,8 +162,9 @@ class SummaryTests(Base):
 
     def test_interfaces_dns_and_the_sign_in_in_plain_text(self):
         ctx = make_ctx()
+        ctx.cfg["domain"]["hosts"].pop("flows", None)
         text = users.summary(ctx, self.RECORDS, {"username": ADMIN, "password": "ExampleTemporaryPassword!", "created": True})
-        for url in ("https://chat.dial.acme.example", "https://admin.dial.acme.example", "https://flows.dial.acme.example",
+        for url in ("https://chat.dial.acme.example", "https://admin.dial.acme.example", "https://chat.dial.acme.example/flows",
                     "https://core.dial.acme.example", "https://grafana.dial.acme.example", "https://superset.dial.acme.example"):
             self.assertIn(url, text)
         self.assertRegex(text, r"chat\.dial\.acme\.example +->  k8s-alb-1\.elb\.amazonaws\.com")
@@ -171,6 +172,11 @@ class SummaryTests(Base):
         self.assertIn("Password    ExampleTemporaryPassword!", text)
         self.assertIn("new password at the first sign-in", text)
         self.assertIn("user (user), developer (developer), FULL_ADMIN (admin)", text)
+
+    def test_standalone_release_keeps_its_editor_link(self):
+        ctx = make_ctx()
+        ctx.cfg["domain"]["hosts"]["flows"] = "editor.example.org"
+        self.assertEqual(dict(users.interfaces(ctx))["Flow Builder"], "https://editor.example.org")
 
     def test_a_first_installation_reminds_to_activate_the_license_tiers(self):
         ctx = make_ctx()

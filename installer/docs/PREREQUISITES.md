@@ -30,8 +30,8 @@ endpoint alone cannot serve ECR Public images. Run the copy step on a machine wi
 
 ## Container images
 
-For 2026.12.3 the default installation copies 38 image variants from AWS Marketplace into your ECR.
-Only Core uses the new tag. Keep the other 37 image references as listed in the release.
+For 2026.12.4 the default installation copies 37 image variants from AWS Marketplace into your ECR.
+Chat, QuickApps and the Flow Builder backend use the new tag. Keep the other 34 references as listed.
 These include both Istio images and all seven Knative images. The Knative autoscaler is part of Knative in every profile.
 
 New clusters also need access from the installer to `public.ecr.aws/e8r1u6x9` for Cluster Autoscaler.
@@ -96,7 +96,8 @@ image if needed.
 ## Domain and certificate
 
 - A domain you control, for example `dial.example.com`. DIAL uses these host names (you can rename any of them):
-  `chat`, `admin`, `core`, `themes`, `grafana`, `superset`, `flows`, `flows-core` under that domain (a wildcard certificate `*.<domain>` covers all of them).
+  `chat`, `admin`, `core`, `themes`, `grafana`, `superset`, `flows-core` under that domain (a wildcard certificate `*.<domain>` covers all of them).
+  Flow Builder opens at `https://chat.<domain>/flows`.
 - An **ACM certificate in the same account and region**, status **ISSUED**, that covers every host name.
   A wildcard such as `*.dial.example.com` covers all default names.
 

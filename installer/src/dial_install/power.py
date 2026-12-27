@@ -37,6 +37,7 @@ from . import ROOT, __version__, endpoints, infra
 from .context import Context
 from .errors import CommandError, InstallerError, SessionExpired
 from .network import inspect_vpc
+from .users import flow_editor_address
 
 ASSETS = ROOT / "assets" / "power"
 Say = Callable[[str], None]
@@ -241,12 +242,13 @@ def http_endpoints(ctx: Context) -> list[dict]:
     if network_mode(ctx) == "public" and not _public_http(ctx):
         return []
     hosts = ctx.cfg["domain"]["hosts"]
+    addresses = {**hosts, "flows": flow_editor_address(hosts)}
     checks = [("core", "/health", [200]), ("chat", "/bff/health", [200]), ("admin", "/api/health", [200]),
-              ("themes", "/health", [200]), ("flows", "/health", [200]),
+              ("themes", "/health", [200]), ("flows", "/health" if "flows" in hosts else "", [200]),
               ("flows-core", "/auth/login", [200, 302, 303, 307])]          # the load balancer exposes only /api and /auth of flows-core
     if ctx.cfg["features"]["analytics"]:
         checks += [("superset", "/health", [200]), ("grafana", "/api/health", [200])]
-    return [{"name": name, "url": f"https://{hosts[name]}{path}", "acceptedStatusCodes": codes, "required": True}
+    return [{"name": name, "url": f"https://{addresses[name]}{path}", "acceptedStatusCodes": codes, "required": True}
             for name, path, codes in checks]
 
 

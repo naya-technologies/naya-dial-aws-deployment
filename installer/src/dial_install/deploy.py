@@ -140,6 +140,13 @@ def hand_made(ctx: Context, document: dict, defaults: dict) -> dict:
                           "dial.core.image.digest", "dial.core.env.SPEC_STRING", "ef-backend.enabled", "eval-metrics.enabled"}
     for path in sorted(leaf_paths(live) - set(previous) - new):
         parts = path.split(".")
+        if "webSearchToolsetId" in defaults.get("global", {}) and path in {
+            "dial.chat.env.APP_WEB_SEARCH_TOOLSET_ID", "quickapps.env.MANAGED_CHAT_WEB_SEARCH_TOOLSET_ID",
+            "flows-core.env.WEB_SEARCH_TOOLSET_ID",
+        }:
+            continue  # The chart binds all three to the add-on setting.
+        if path == "dial.chat.env.APP_FLOWS_URL" and "flows" not in defaults:
+            continue  # The embedded editor only uses APP_FLOWS_API_BASE.
         if any(p == path or p.startswith(path + ".") or path.startswith(p + ".") for p in new):
             continue                                     # the installer sets this value (or part of it) now
         if _get(defaults, parts[:-1]) is _MISSING:
