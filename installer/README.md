@@ -53,7 +53,7 @@ Typical order: `init` -> `install-tools` -> `check` -> `plan` -> (`mirror`) -> `
 To remove an installation use `uninstall`; see [docs/UNINSTALL.md](docs/UNINSTALL.md).
 
 Runs in AWS CloudShell or any Linux/macOS shell with the AWS CLI. Needs only Python 3.9+.
-No `pip install`, no repository clone: unpack the package and run it. The `-offline-<arch>` package also contains
+No `pip install`: clone the repository and run it. The `-offline-<arch>` package (for machines without internet access) also contains
 `kubectl`, `helm` and `crane`, so it works on a machine without internet access (only AWS endpoints are needed).
 
 ## Start here

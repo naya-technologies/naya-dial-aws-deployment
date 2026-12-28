@@ -15,7 +15,6 @@ Have these ready. If one is missing, the installer will tell you, but it is fast
 | A **domain** you can edit DNS for, e.g. `dial.example.com` | Your DNS administrator. |
 | An **ACM certificate**, status *Issued*, in the **same account and region**, covering `*.dial.example.com` | AWS Certificate Manager -> Request certificate (wildcard) -> validate -> copy its ARN. |
 | **Bedrock model access** for the models you want | AWS console -> Amazon Bedrock -> Model access -> enable. |
-| The package `dial-install-<version>.tar.gz` | From the vendor. |
 
 Full list with permissions: [PREREQUISITES.md](PREREQUISITES.md).
 
@@ -27,19 +26,17 @@ Full list with permissions: [PREREQUISITES.md](PREREQUISITES.md).
 CloudShell already has the AWS CLI and internet access. If the console tab is closed or the session times out, open
 CloudShell again and continue from the step you were on: files in your home folder are kept.
 
-## 2. Upload and unpack the installer
-
-1. In CloudShell choose **Actions -> Upload file** and select the package you were given.
-2. Run:
+## 2. Get the installer
 
 ```
-tar xzf dial-install-*.tar.gz
-cd dial-install-*/
-./dial-install install-tools        # skip this if the package name contains "offline"
+git clone https://github.com/naya-technologies/naya-dial-aws-deployment.git
+cd naya-dial-aws-deployment/installer
+./dial-install install-tools
 ```
 
-`install-tools` downloads `kubectl`, `helm` and `crane` into your home folder (checksum verified). The **offline** package
-already contains them and needs no internet access at all, only access to AWS.
+`install-tools` downloads `kubectl`, `helm` and `crane` into your home folder (checksum verified). To update the installer
+later, run `git pull` in the same folder. Without internet access to GitHub, ask the vendor for the offline package
+(`dial-install-<version>-offline-<arch>.tar.gz`), unpack it with `tar xzf` and skip `install-tools`.
 
 ## 3. Create the configuration
 
@@ -119,7 +116,7 @@ To preview every command without running it: `./dial-install apply --dry-run`.
 
 **Faster image copy (optional).** Copying the images is the only step that depends on your network speed. In
 CloudShell it takes a few minutes. If you run the installer from a slower machine, open CloudShell (same account and
-region), upload the package and `dial.yaml`, and run `./dial-install mirror` there first. `apply` then finds the images
+region), clone the repository and copy `dial.yaml` there, and run `./dial-install mirror` there first. `apply` then finds the images
 already present and skips the copy. `mirror` copies the images and does nothing else.
 
 Running from your own computer instead of CloudShell: add `--profile <name>` to the commands (or set
@@ -196,7 +193,7 @@ stage even if the command exits successfully. Complete the last step in the ordi
 ## A new CloudShell
 
 CloudShell may delete your files (a VPC environment always does). Nothing is lost: `dial.yaml` and the progress of a command are kept in
-your installation's S3 bucket. In a new CloudShell, unpack the installer and run the command you want; it finds your installation
+your installation's S3 bucket. In a new CloudShell, clone the repository again (step 2) and run the command you want; it finds your installation
 and asks to use it.
 
 ## Running `apply` again

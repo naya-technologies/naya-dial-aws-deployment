@@ -20,14 +20,16 @@ Typical time: 1-2 hours, mostly waiting for AWS.
 
 1. Make sure you have what [docs/PREREQUISITES.md](installer/docs/PREREQUISITES.md) lists: an AWS account with an active
    Marketplace subscription, a domain, and an issued ACM certificate.
-2. Open AWS CloudShell, upload the package `dial-install-<version>.tar.gz`, then:
+2. Open AWS CloudShell in the account and region where DIAL will run, then:
 
 ```
-tar xzf dial-install-*.tar.gz && cd dial-install-*/
-./dial-install install-tools
-./dial-install init        # answer the questions
-./dial-install check       # fix every [FAIL] / [TODO], run again until it passes
-./dial-install apply       # creates everything and installs DIAL
+git clone https://github.com/naya-technologies/naya-dial-aws-deployment.git
+cd naya-dial-aws-deployment/installer
+./dial-install install-tools   # downloads kubectl, helm and crane
+./dial-install init            # answer the questions; writes dial.yaml and creates the secret
+./dial-install check           # fix every [FAIL] / [TODO], run again until it passes
+./dial-install plan            # shows what will be created; changes nothing
+./dial-install apply           # creates everything and installs DIAL
 ```
 
 3. Create the DNS records the installer prints, then open `https://chat.<your domain>`.
@@ -69,4 +71,4 @@ installer/   the dial-install tool: CLI, CloudFormation modules, tests, document
 charts/      Helm charts installed by the tool (dial-platform, dial-cluster-base)
 ```
 
-Build the customer package with `make -C installer dist`; run the tests with `make -C installer test`.
+Run the tests with `make -C installer test`.
