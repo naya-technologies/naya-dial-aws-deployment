@@ -4,7 +4,7 @@
 
 apiVersion: dial/v1
 name: corp
-release: 2026.12.4
+release: 2026.12.5
 
 aws:
   region: il-central-1
