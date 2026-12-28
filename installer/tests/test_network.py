@@ -1,6 +1,8 @@
 """Read-only EC2 checks and the parameters handed from network to endpoints."""
 
 import json
+import socket
+import ssl
 from unittest import mock
 
 from helpers import Base, FAKE_OUTPUTS, created_vpc_responses, example, make_ctx, ok_json, owned_stack, resolved
@@ -264,7 +266,7 @@ class NetworkTests(Base):
         self.assertTrue(power.vpc_reaches_aws(restored)[0])
         self.assertFalse(restored.cloud.runner.called(*CFN))
 
-    def test_saml_checks_both_names_and_rejects_intercepting_cognito_dns(self):
+    def test_saml_checks_both_names_and_preserves_customer_cognito_dns(self):
         data = created_vpc_responses()
         identity = {"provider": "cognito-saml", "hosted_ui_domain_prefix": "my-pool"}
         ctx, network = existing(data, identity=identity)
@@ -274,11 +276,58 @@ class NetworkTests(Base):
         self.assertIn("my-pool.auth.us-east-1.amazoncognito.com", warnings)
         self.assertIn("cognito-idp.us-east-1.amazonaws.com", warnings)
         data[(*EC2, "describe-vpc-endpoints")] = ok_json({"VpcEndpoints": [endpoint("cognito-idp")]})
-        ctx, network = existing(data, identity=identity, managed=False)
-        self.assertIn("cognito-idp", errors(network, ctx))
+        for managed, provider in ((True, "existing-vpc"), (False, "existing-vpc"), (False, "shared-vpc")):
+            with self.subTest(managed=managed, provider=provider), mock.patch("http.client.HTTPSConnection") as https:
+                ctx, network = existing(data, identity=identity, managed=managed, provider=provider)
+                https.return_value.getresponse.return_value.status = 403
+                findings = network.check(ctx)
+                self.assertFalse(blocking(findings))
+                self.assertTrue(any(f.level == "warn" and "vpce-cognito-idp" in f.message for f in findings))
+                self.assertEqual([c.args[0] for c in https.call_args_list],
+                                 ["cognito-idp.us-east-1.amazonaws.com", "my-pool.auth.us-east-1.amazoncognito.com"])
+                self.assertEqual(https.return_value.request.call_args_list, [mock.call("HEAD", "/")] * 2)
+                self.assertEqual(https.return_value.close.call_count, 2)
+                self.assertEqual(sum("HTTP 403" in f.message for f in findings), 2)
+                self.assertFalse(ctx.cloud.runner.writes)
+
+    @mock.patch("http.client.HTTPSConnection")
+    def test_failed_cognito_probes_are_independent_advisories(self, https):
+        ctx, network = existing(mixed_endpoints([endpoint("cognito-idp")]))
+        https.return_value.request.side_effect = [socket.gaierror(), ssl.SSLCertVerificationError()]
+        findings = network.check(ctx)
+        self.assertFalse(blocking(findings))
+        warnings = " ".join(f.message for f in findings if f.level == "warn")
+        self.assertIn("cognito-idp.us-east-1.amazonaws.com", warnings)
+        self.assertIn("gaierror", warnings)
+        self.assertIn("dial-users-123456789012.auth.us-east-1.amazoncognito.com", warnings)
+        self.assertIn("SSLCertVerificationError", warnings)
+        self.assertEqual(https.return_value.close.call_count, 2)
+        self.assertFalse(ctx.cloud.runner.writes)
+
+    @mock.patch("http.client.HTTPSConnection")
+    def test_cognito_probes_skip_dry_run_and_reject_an_untrusted_domain(self, https):
+        ctx, network = existing(mixed_endpoints([endpoint("cognito-idp")]),
+                                identity={"hosted_ui_domain_prefix": "foreign.example/path"})
+        ctx.cloud.runner.dry_run = True
+        self.assertFalse(errors(network, ctx))
+        https.assert_not_called()
+        ctx.cloud.runner.dry_run = False
+        https.return_value.getresponse.return_value.status = 302
+        findings = network.check(ctx)
+        self.assertFalse(blocking(findings))
+        self.assertTrue(any("hosted UI prefix" in f.message for f in findings))
+        https.assert_called_once_with("cognito-idp.us-east-1.amazonaws.com", timeout=5)
+
+    @mock.patch("http.client.HTTPSConnection")
+    def test_disabled_cognito_private_dns_does_not_trigger_warning_or_probes(self, https):
+        ctx, network = existing(mixed_endpoints([{**endpoint("cognito-idp"), "PrivateDnsEnabled": False}]))
+        findings = network.check(ctx)
+        self.assertFalse(blocking(findings))
+        self.assertFalse(any("vpce-cognito-idp" in f.message for f in findings))
+        https.assert_not_called()
 
     def test_checks_private_dns_and_gateway_route_conflicts_before_creation(self):
-        for service in ("eks", "cognito-idp", "s3"):
+        for service in ("eks", "s3"):
             data = created_vpc_responses()
             data[(*EC2, "describe-vpc-endpoints")] = ok_json({"VpcEndpoints": [endpoint(service)]})
             ctx, network = existing(data)
@@ -292,7 +341,8 @@ class NetworkTests(Base):
         ctx, network = existing(data)
         self.assertIn("Private hosted zone", errors(network, ctx))
 
-    def test_stack_ownership_allows_repeat_and_preserves_an_old_cognito_endpoint(self):
+    @mock.patch("http.client.HTTPSConnection")
+    def test_stack_ownership_allows_repeat_and_preserves_an_old_cognito_endpoint(self, https):
         services = endpoints.GATEWAYS + endpoints.INTERFACES + ("cognito-idp",)
         inventory = [endpoint(s) for s in services]
         # An older stack only attached the first table. Its own gateways must be updated in place.
@@ -315,7 +365,10 @@ class NetworkTests(Base):
         self.assertIn("pending", errors(network, ctx))
         data[(*CFN, "describe-stacks")] = ok_json({"Stacks": [stack(status="UPDATE_IN_PROGRESS")]})
         ctx, network = existing(data)
-        self.assertFalse(errors(network, ctx))
+        findings = network.check(ctx)
+        self.assertFalse(blocking(findings))
+        self.assertFalse(any("Keeping private DNS" in f.message for f in findings))
+        https.assert_not_called()
         self.assertFalse(ctx.cloud.runner.called(*CFN, "describe-stack-resources"))
         ctx.outputs["network"] = network.finalize_outputs(ctx, {"VPCESecurityGroupId": "sg-1"})
         inventory[2]["State"] = "available"
@@ -746,9 +799,13 @@ class MixedEndpointTests(Base):
                     self.assertTrue(ctx.cloud.runner.called(*EC2, "describe-security-groups"))
                 self.assertFalse(ctx.cloud.runner.writes)
 
-    def test_after_compute_preserves_customer_paths_and_uses_exact_managed_group(self):
-        customer = [endpoint(s) for s in ("sts", "ecr.api", "ecr.dkr", "s3")]
+    @mock.patch("http.client.HTTPSConnection")
+    def test_after_compute_preserves_customer_paths_and_uses_exact_managed_group(self, https):
+        https.return_value.getresponse.return_value.status = 404
+        customer = [endpoint(s) for s in ("sts", "ecr.api", "ecr.dkr", "s3", "cognito-idp")]
         ctx, _, _ = self.plan(mixed_endpoints(customer))
+        self.assertEqual(ctx.cache["endpoint_plan"].reused["cognito-idp"], "vpce-cognito-idp")
+        self.assertEqual(ctx.modules[1].parameters(ctx)["KeepCognitoEndpoint"], "false")
         answers = ctx.cloud.runner.responses
         answers.update(deployed_endpoint_responses(customer))
         answers[(*CFN, "describe-stacks")] = ok_json({"Stacks": [owned_stack("endpoints")]})

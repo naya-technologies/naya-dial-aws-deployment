@@ -306,10 +306,14 @@ def _outputs(ctx: Context, modules: list[Module]) -> None:
     ctx.outputs.update(saved)
 
 
-def _cluster_ready(ctx: Context, modules: list[Module], *, chart_saved: bool = False) -> None:
+def _cluster_ready(ctx: Context, modules: list[Module], say: Say, *, chart_saved: bool = False) -> None:
     """Before cluster work: outputs, a kubeconfig, and in a closed VPC the chart the outside part kept."""
     _outputs(ctx, modules)
     ctx.verify_cluster()
+    # The outside preflight may have run before the domain existed or in another network.
+    if ctx.cfg["network"]["provider"] in ("existing-vpc", "shared-vpc") and "cognito" not in ctx.cache:
+        for finding in endpoints.cognito_reachability(ctx, ctx.outputs["identity"]["CognitoHostedUIUrl"]):
+            say(render(finding))
     fresh_shell = ctx.secret is None
     if fresh_shell:
         from . import secrets as secrets_mod
@@ -549,7 +553,7 @@ def cmd_apply(options: Options, runner: Runner, say: Say, ask: Callable[[str], s
         Bootstrap(ctx, say).grant_caller()
 
     def platform():
-        _cluster_ready(ctx, modules, chart_saved=facts.get("chart_saved", False))
+        _cluster_ready(ctx, modules, say, chart_saved=facts.get("chart_saved", False))
         if facts.get("check_release"):
             current = deploy.installed(ctx)
             if current and current["status"] == "deployed":
@@ -783,7 +787,7 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
         else:
             infra.load_outputs(ctx, modules)
         if handoff.reaches(ctx, handoff.CLUSTER):       # everything reachable: review and ask before anything is copied
-            _cluster_ready(ctx, modules)
+            _cluster_ready(ctx, modules, say)
             power.require_awake(ctx)
             _upgrade_review(ctx, options, say, ask, facts)
             if facts.get("noop"):
@@ -798,7 +802,7 @@ def cmd_upgrade(options: Options, runner: Runner, say: Say, ask: Callable[[str],
     def platform():
         if facts.get("noop"):
             return
-        _cluster_ready(ctx, modules, chart_saved=facts.get("chart_saved", False))
+        _cluster_ready(ctx, modules, say, chart_saved=facts.get("chart_saved", False))
         if not facts.get("confirmed"):
             _upgrade_review(ctx, options, say, ask, facts)
             if facts.get("noop"):

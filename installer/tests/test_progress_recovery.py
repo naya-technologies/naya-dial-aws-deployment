@@ -257,17 +257,21 @@ class RecoveryTests(Base):
 
     @mock.patch.object(net, "PRIVATE", ["subnet-01", "subnet-02"])
     @mock.patch.dict(FAKE_OUTPUTS["network"], PrivateSubnet1Id="subnet-01", PrivateSubnet2Id="subnet-02")
-    def test_customer_endpoints_survive_an_ecr_failure_and_the_private_cluster_handoff(self):
+    @mock.patch("http.client.HTTPSConnection")
+    def test_customer_endpoints_survive_an_ecr_failure_and_the_private_cluster_handoff(self, https):
+        https.return_value.getresponse.return_value.status = 200
         config = example()
         config["network"] = {"provider": "existing-vpc", "vpc_id": net.VPC["VpcId"],
                              "subnets": {"private": net.PRIVATE}, "create_vpc_endpoints": True}
         self.config.write_text(yaml.safe_dump(config))
-        inventory = [net.endpoint(s) for s in ("sts", "ecr.api", "ecr.dkr", "s3")]
+        inventory = [net.endpoint(s) for s in ("sts", "ecr.api", "ecr.dkr", "s3", "cognito-idp")]
         customer = net.mixed_endpoints(inventory)
         del customer[(*net.CFN, "describe-stacks")]  # keep the simulated installation's live stack inventory
         with self.assertRaisesRegex(InstallerError, "AccessDenied"):
             self.apply(extra={**customer, ("aws", "ecr", "create-repository"): DENIED}, customer=inventory)
         endpoint_call, = [a for a in self.runner.called(*STACK_DEPLOY) if "acme-endpoints" in a]
+        self.assertIn("KeepCognitoEndpoint=false", endpoint_call)
+        self.assertIn("vpce-cognito-idp", self.say.text)
         for arg in ("ManageSTS=false", "ManageECRApi=false", "ManageECRDkr=false", "S3RouteTableIds=",
                     "ManageBedrock=true", "ManageBedrockRuntime=true", "DynamoDBRouteTableIds=rtb-1,rtb-2"):
             self.assertIn(arg, endpoint_call)
@@ -276,8 +280,15 @@ class RecoveryTests(Base):
         self.assertEqual(self.apply(cont=True, customer=inventory), 0)
         self.assertFalse(self.runner.called(*STACK_DEPLOY))
         self.assertEqual(self.saved()["done"], ["infrastructure"])
+        https.reset_mock()
+        https.return_value.request.side_effect = [None, TimeoutError()]
         self.assertEqual(self.apply(outside=False, cluster=True, customer=inventory), 0)
+        self.assertEqual([c.args[0] for c in https.call_args_list],
+                         ["cognito-idp.us-east-1.amazonaws.com", "acme.auth.us-east-1.amazoncognito.com"])
+        self.assertIn("TimeoutError", self.say.text)
+        self.assertTrue(self.runner.called("aws", "cognito-idp", "describe-user-pool-client"))
         self.assertEqual(self.saved()["done"], ["infrastructure", "platform"])
+        https.return_value.request.side_effect = None  # back in the outside shell
         original_stacks = self.stacks.copy()
         self.assertEqual(self.apply(customer=inventory), 0)
         # Finalization may create the sleep/wake stacks, but must not redeploy existing infrastructure.

@@ -140,6 +140,14 @@ Only if you choose `existing-vpc` or `shared-vpc`:
 - For an internet-facing load balancer: two public subnets with an internet gateway route.
 - For a shared VPC: the AWS RAM share must be accepted in this account.
 
+With private DNS on a customer-owned `cognito-idp` endpoint, the installer leaves the endpoint unchanged.
+It warns and checks the regional API and Hosted UI separately from the shell running the preflight.
+The pool domain may not exist until infrastructure creation. For existing and shared VPCs, the platform
+stage of `apply` and `upgrade` probes both addresses from the cluster-connected shell using the deployed
+domain. Each probe sends an unauthenticated HTTPS HEAD to `/` without following redirects. An HTTP
+response, including a 4xx, confirms that the host answered over TLS. Probe failures are warnings.
+Required Cognito API calls, including `DescribeUserPoolClient`, must still succeed.
+
 For both VPC modes, allow controlled HTTPS to `cognito-idp.<region>.amazonaws.com` and
 `<prefix>.auth.<region>.amazoncognito.com` from the components that use them. Browsers also need access to
 the sign-in domain and, for SAML, the IdP. Test the regional API, JWKS discovery, sign-in and the server-side

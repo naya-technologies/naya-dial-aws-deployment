@@ -19,7 +19,7 @@ def check(ctx):
     public = network.get("public_subnets", True)
     layout = "NAT gateway, 2 public + 2 private subnets" if public else "2 private subnets only: no internet gateway, no NAT"
     findings.append(ok("network", f"will create a VPC {network['cidr']} ({layout})"))
-    findings.append(cognito_egress(ctx))
+    findings.extend(cognito_egress(ctx))
     for cidr in network["subnet_cidrs"]["private"]:
         findings.extend(pod_ip_warnings(ctx, cidr, config.ipv4_cidr(cidr).num_addresses - config.AWS_RESERVED_IPS))
     if not public:

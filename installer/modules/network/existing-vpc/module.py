@@ -45,7 +45,7 @@ def _check(ctx, vpc):
     if any(f.level == "fail" for f in findings):
         return findings
     findings += endpoints.managed(vpc) if network["create_vpc_endpoints"] else endpoints.external(vpc)
-    findings.append(endpoints.cognito_egress(ctx))
+    findings.extend(endpoints.cognito_egress(ctx, vpc))
     return findings
 
 

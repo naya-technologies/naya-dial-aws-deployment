@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import re
 from dataclasses import dataclass
 from ipaddress import ip_network
 
 from . import infra
 from .context import Context
 from .errors import InstallerError
-from .findings import fail, ok, warn
+from .findings import Finding, fail, ok, warn
 from .network import Vpc, inspect_vpc, private_egress
 
 # The resource names in endpoints/create/stack.yaml must stay stable across upgrades.
@@ -79,11 +81,54 @@ def fully_external(ctx: Context) -> bool:
     return plan is not None and plan.fully_external
 
 
-def cognito_egress(ctx):
+def _https_check(host: str) -> Finding:
+    """Check this host only. Even a 4xx at / proves HTTPS transport, not application access."""
+    connection = http.client.HTTPSConnection(host, timeout=5)
+    try:
+        connection.request("HEAD", "/")
+        status = connection.getresponse().status
+    except (OSError, http.client.HTTPException) as error:
+        return warn("endpoints", f"Cannot verify HTTPS to {host} from this shell ({type(error).__name__}).",
+                    "Check DNS, the TLS trust chain and outbound TCP 443.")
+    finally:
+        connection.close()
+    return ok("endpoints", f"HTTPS to {host} from this shell returned HTTP {status}. This does not verify sign-in.")
+
+
+def cognito_reachability(ctx: Context, hosted_url: str) -> list[Finding]:
+    """Probe the regional API and Hosted UI independently, without credentials or redirects."""
+    if ctx.cloud.runner.dry_run:
+        return []
+    findings = [_https_check(f"cognito-idp.{ctx.region}.amazonaws.com")]
+    suffix = f".auth.{ctx.region}.amazoncognito.com"
+    if not re.fullmatch(r"https://[a-z0-9-]{1,63}" + re.escape(suffix), hosted_url):
+        findings.append(warn("endpoints", "Cannot verify the Cognito sign-in domain. Check the hosted UI prefix."))
+    else:
+        findings.append(_https_check(hosted_url.removeprefix("https://")))
+    return findings
+
+
+def cognito_egress(ctx: Context, vpc: Vpc | None = None) -> list[Finding]:
     prefix = ctx.cfg["identity"].get("hosted_ui_domain_prefix") or f"dial-users-{ctx.account_id()}"
-    return warn("network", "Cognito uses a user pool domain. Routes and AWS endpoints alone cannot verify login.",
-                f"Verify DNS and controlled HTTPS from both subnets to cognito-idp.{ctx.region}.amazonaws.com "
-                f"and {prefix}.auth.{ctx.region}.amazoncognito.com before installing.")
+    domain = f"{prefix}.auth.{ctx.region}.amazoncognito.com"
+    if vpc is not None:
+        if ctx.cfg["network"]["create_vpc_endpoints"]:
+            # Ownership is still unknown while the endpoint stack is changing.
+            plan = ctx.cache.get("endpoint_plan")
+            endpoint_id = plan.reused.get("cognito-idp") if plan else None
+        else:
+            interfaces, _ = _private_interfaces(vpc)
+            endpoint_id = interfaces.get("cognito-idp", {}).get("VpcEndpointId")
+        if endpoint_id:
+            return [
+                warn("endpoints", f"Keeping private DNS on customer cognito-idp endpoint {endpoint_id}.",
+                     "The sign-in domain needs separate HTTPS access and may not exist yet. "
+                     "Verify both paths from both workload subnets."),
+                *cognito_reachability(ctx, f"https://{domain}"),
+            ]
+    return [warn("network", "Cognito uses a user pool domain. Routes and AWS endpoints alone cannot verify login.",
+                 f"Verify DNS and controlled HTTPS from both subnets to cognito-idp.{ctx.region}.amazonaws.com "
+                 f"and {domain} before installing.")]
 
 
 def _service(ctx, name):
@@ -283,8 +328,8 @@ def _inventory(vpc, stack, *, after_compute=False):
     owned = _managed_ids(vpc, stack)
     interfaces, ignored = _private_interfaces(vpc)
     external = {s: e for s, e in interfaces.items() if e["VpcEndpointId"] != owned.get(s)}
-    if "cognito-idp" in external or (after_compute and "cognito-idp" in interfaces):
-        raise InstallerError(f"Endpoint {interfaces['cognito-idp']['VpcEndpointId']} for cognito-idp conflicts with the user pool domain.")
+    if after_compute and "cognito-idp" in interfaces and "cognito-idp" not in external:
+        raise InstallerError("The installer-owned Cognito endpoint still has private DNS enabled after deployment.")
     routes, problems = _gateway_routes(vpc, fill_missing=True)
     plan = EndpointPlan(owned, {s: e["VpcEndpointId"] for s, e in external.items()}, routes)
     if ctx.cfg["network"]["provider"] == "create" and (external or any(
@@ -329,7 +374,7 @@ def managed(vpc: Vpc):
         findings.append(_network_limits())
     if ignored:
         findings.append(ok("endpoints", "Leave interfaces without private DNS unused: " + ", ".join(sorted(ignored))))
-    if "cognito-idp" in interfaces:
+    if "cognito-idp" in interfaces and "cognito-idp" not in plan.reused:
         findings.append(warn("endpoints", "the existing installer-owned Cognito endpoint will be retained with private DNS disabled",
                              "Check other users of the regional DNS name before applying this VPC-wide change."))
     return findings
@@ -394,7 +439,6 @@ def _external_checks(vpc):
     """
     _, problems = _gateway_routes(vpc, fill_missing=False)
     interfaces, _ = _private_interfaces(vpc)
-    interfaces.pop("cognito-idp", None)
     problems.update(_interface_problems(vpc, interfaces))
     isolated = [subnet for subnet, table in vpc.private_tables.items() if not private_egress(table)]
     if isolated:
@@ -405,6 +449,8 @@ def _external_checks(vpc):
 
 
 def _interface_problems(vpc, interfaces):
+    # Cognito is optional. Track its DNS owner in the plan, but check its two paths separately.
+    interfaces = {s: e for s, e in interfaces.items() if s != "cognito-idp"}
     ctx, problems = vpc.ctx, {}
     groups = {g["GroupId"] for e in interfaces.values() for g in e.get("Groups", [])}
     rules, cluster_sg = {}, None
@@ -441,9 +487,6 @@ def _interface_problems(vpc, interfaces):
 def external(vpc: Vpc):
     for subnet in vpc.private:
         _check_capacity(vpc, subnet, 0)
-    if any(e["ServiceName"] == f"com.amazonaws.{vpc.ctx.region}.cognito-idp" and e.get("PrivateDnsEnabled") for e in vpc.endpoints):
-        return [fail("endpoints", "Private DNS for cognito-idp intercepts access to a user pool with a Hosted UI domain.",
-                     "Ask the VPC owner to provide controlled HTTPS access to the regional API and the pool domain.")]
     problems = external_problems(vpc, INTERFACES + GATEWAYS)
     if problems:
         return [fail("endpoints", "; ".join(problems.values()), "Check both private subnets and owner-managed endpoints.")]
