@@ -341,10 +341,10 @@ dial:
     image:
       registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
       repository: naya-technologies-by-epam/naya-dial-ui
-      tag: '2026.12.4'
+      tag: '2026.12.5'
     env:
       BFF_PORT: '3001'
-      APP_VERSION: '2026.12.4'
+      APP_VERSION: '2026.12.5'
       AUTH_COGNITO_ADMIN_ROLE_NAMES: 'PLACEHOLDER_ADMIN_SIGNIN_GROUPS'
       APP_SPEECH_ENABLED: "false"
       APP_TRANSCRIBE_ENABLED: "false"
@@ -873,7 +873,7 @@ quickapps:
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-quickapps-backend
-    tag: '2026.12.4'
+    tag: '2026.12.5'
     pullPolicy: IfNotPresent
   containerPorts:
     http: 5000
@@ -921,7 +921,7 @@ flows-core:
   image:
     registry: 709825985650.dkr.ecr.us-east-1.amazonaws.com
     repository: naya-technologies-by-epam/naya-dial-flows-backend
-    tag: '2026.12.4'
+    tag: '2026.12.5'
     pullPolicy: IfNotPresent
   containerPorts:
     http: 8000

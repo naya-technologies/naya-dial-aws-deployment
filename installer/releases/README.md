@@ -11,10 +11,10 @@ release: 2026.10.1     # or `latest`
 ## What a release pins
 
 The platform chart contains product image references. The installer ships the matching
-`releases/2026.12.4.images.yaml` with digests for 37 Marketplace image variants across 35
+`releases/2026.12.5.images.yaml` with digests for 37 Marketplace image variants across 35
 repositories, including the nine Istio and Knative images in `installer.addons`.
 The release ID identifies the chart and the version shown in Chat. Each image keeps the
-tag and digest of its last build. In 2026.12.4 Chat, QuickApps and the Flows backend change.
+tag and digest of its last build. In 2026.12.5 Chat, QuickApps and the Flows backend change.
 The seller still lists the separate Flows frontend. This chart embeds the editor in Chat, so
 the chart, installer mirrors and lock file omit that image.
 The same file pins three ECR Public images. The installer copies Cluster Autoscaler for every

@@ -101,6 +101,15 @@ Every layer is a small module. See [docs/DEVELOPING.md](docs/DEVELOPING.md).
 - Review the release notes before upgrading. Helm removes workloads retired by the new chart.
   `uninstall` checks installation ownership and asks you to type the installation name.
 
+## Release 2026.12.5 (installer 2.2.4)
+
+Chat adds JSON import and export for application drafts in Studio. Flow Builder groups
+versions by folder and sends publication requests to DIAL Admin under **Approvals**.
+QuickApps improves Claude conversations that continue after Python works with files.
+
+Before upgrading, review [pending requests and folder permissions](docs/UPGRADE.md#release-2026125).
+Upgrading from 2026.12.4 keeps infrastructure revision 7 and the existing installation secret.
+
 ## Release 2026.12.4 (installer 2.2.3)
 
 Open Flow Builder at `https://<chat-host>/flows`. The editor runs in Chat. The backend keeps

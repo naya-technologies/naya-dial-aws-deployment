@@ -30,7 +30,7 @@ endpoint alone cannot serve ECR Public images. Run the copy step on a machine wi
 
 ## Container images
 
-For 2026.12.4 the default installation copies 37 image variants from AWS Marketplace into your ECR.
+For 2026.12.5 the default installation copies 37 image variants from AWS Marketplace into your ECR.
 Chat, QuickApps and the Flow Builder backend use the new tag. Keep the other 34 references as listed.
 These include both Istio images and all seven Knative images. The Knative autoscaler is part of Knative in every profile.
 

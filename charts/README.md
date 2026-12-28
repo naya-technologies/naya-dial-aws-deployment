@@ -101,7 +101,7 @@ These four images come from ECR Public.
 
 ## Embedded Flow Builder and web search
 
-Chart 2026.12.4 serves the editor in Chat at `/flows`. Keep `flows-core` for the API,
+Chart 2026.12.5 serves the editor in Chat at `/flows`. Keep `flows-core` for the API,
 the internal application runner and the schema. The seller still lists the standalone
 frontend, but the chart and the installer use only the other 37 image variants.
 

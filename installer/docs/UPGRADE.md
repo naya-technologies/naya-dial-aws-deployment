@@ -36,6 +36,23 @@ confirm registration before the applications are upgraded. If confirmation fails
 check the original secret, the selected Core image and access to the Job logs.
 Rerunning with different credentials cannot replace the registered pair.
 
+### Release 2026.12.5
+
+Finish any interrupted operation with its original package. Resolve pending Flow Builder
+reviews in the old editor before upgrading. Existing requests do not move into DIAL Admin.
+Check any retained Chat, QuickApps and Flows backend overrides and keep the installation secret.
+
+For an installation on 2026.12.4, select `release: 2026.12.5` in `dial.yaml` and run
+`./dial-install check` followed by `./dial-install upgrade` with installer 2.2.4.
+Both releases use infrastructure revision 7. For revision 6, follow the Cognito and hostname
+guidance under [2026.12.4](#release-2026124) and use `upgrade --with-infra` for the new target.
+
+Review new requests under **Approvals** in DIAL Admin. A flow with a DIAL Input can submit
+its application and file together. **Approval can clear the destination folder's own access
+rules.** A combined request can target the public root. Decline requests that would remove
+required restrictions. For file-only submissions, use folder names without spaces or
+non-ASCII characters. The editor can hide the Draft/Published switch when one list is empty.
+
 ### Release 2026.12.4
 
 Use installer 2.2.3. Complete any interrupted command with its original package first.
