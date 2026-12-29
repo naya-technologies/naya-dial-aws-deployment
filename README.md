@@ -16,11 +16,12 @@ computer.
 
 Typical time: 1-2 hours, mostly waiting for AWS.
 
-## Quick start
+## Commands
 
-1. Make sure you have what [docs/PREREQUISITES.md](installer/docs/PREREQUISITES.md) lists: an AWS account with an active
-   Marketplace subscription, a domain, and an issued ACM certificate.
-2. Open AWS CloudShell in the account and region where DIAL will run, then:
+Run everything in AWS CloudShell, in the account and region where DIAL runs. What to prepare first:
+[installer/docs/PREREQUISITES.md](installer/docs/PREREQUISITES.md).
+
+### Installation
 
 ```
 git clone https://github.com/naya-technologies/naya-dial-aws-deployment.git
@@ -32,9 +33,21 @@ cd naya-dial-aws-deployment/installer
 ./dial-install apply           # creates everything and installs DIAL
 ```
 
-3. Create the DNS records the installer prints, then open `https://chat.<your domain>`.
-
+Then create the DNS records the installer prints and open `https://chat.<your domain>`.
 Every step in detail: **[installer/docs/INSTALL.md](installer/docs/INSTALL.md)**.
+
+### Upgrade
+
+```
+cd naya-dial-aws-deployment/installer
+git pull                                       # the newest installer and releases
+./dial-install releases                        # the DIAL versions you can move to
+./dial-install check --release <version>       # nothing changes; fix every [FAIL]
+./dial-install upgrade --release <version>     # shows what changes, asks, then upgrades
+```
+
+Use `./dial-install upgrade --release <version> --with-infra` when the command says the release also changes the infrastructure.
+Instead of `--release` you can set `release:` in `dial.yaml`. Details and rollback: **[installer/docs/UPGRADE.md](installer/docs/UPGRADE.md)**.
 
 ## Optional add-ons
 
@@ -42,9 +55,9 @@ Beyond the base platform there are optional products from Naya's own registry. T
 
 ```
 ./dial-install add-ons list                 # what exists, and what is installed in your environment
-./dial-install add-ons install ai-brain     # copies the images into your ECR, installs, registers in DIAL Core
-./dial-install add-ons upgrade ai-brain     # the newest version
-./dial-install add-ons remove ai-brain      # removes everything the add-on created
+./dial-install add-ons install <addon name>  # copies the images into your ECR, installs, registers in DIAL Core
+./dial-install add-ons upgrade <addon name>  # the newest version
+./dial-install add-ons remove <addon name>   # removes everything the add-on created
 ```
 
 Each add-on gets its own Helm release, its own images in your ECR and, where it needs one (AI RAG), its own node group, and never changes the
