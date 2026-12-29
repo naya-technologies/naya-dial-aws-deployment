@@ -104,6 +104,14 @@ def domain_services(release: dict) -> tuple[str, ...]:
     return (*SERVICES, "flows")
 
 
+def node_group_defaults(release: dict, cni: str) -> dict:
+    groups = copy.deepcopy(release["node_groups"])
+    if cni == "cilium":
+        # Webhooks must use host networking with the overlay; two of them need different nodes.
+        groups["system"].update(min=2, desired=2, max=2)
+    return groups
+
+
 def resolve(raw: dict, release: dict) -> dict:
     """Return the config with every default applied and host names derived."""
     cfg = copy.deepcopy(raw)
@@ -173,10 +181,7 @@ def resolve(raw: dict, release: dict) -> dict:
     cfg["release"] = release["release"]
 
     overrides = cfg.setdefault("sizing", {}).get("node_groups", {})
-    groups = copy.deepcopy(release["node_groups"])
-    if kube["cni"] == "cilium":
-        # Webhooks must use host networking with the overlay; two of them need two different nodes.
-        groups["system"].update(min=2, desired=2, max=2)
+    groups = node_group_defaults(release, kube["cni"])
     for name, values in overrides.items():
         groups[name].update(values)
     cfg["sizing"]["node_groups"] = groups

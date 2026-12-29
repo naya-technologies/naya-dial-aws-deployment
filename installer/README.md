@@ -101,6 +101,17 @@ Every layer is a small module. See [docs/DEVELOPING.md](docs/DEVELOPING.md).
 - Review the release notes before upgrading. Helm removes workloads retired by the new chart.
   `uninstall` checks installation ownership and asks you to type the installation name.
 
+## Installer 2.2.6
+
+`init` shows the proposed Aurora and EKS settings after you choose the database sign-in method.
+Press Enter to accept all settings or type `y` to edit them. The wizard saves your choices in
+`dial.yaml` and `plan` shows the resulting capacity before installation.
+
+For release 2026.12.5, the defaults are Aurora PostgreSQL 17.9 with 1–128 ACU and six workers
+across three groups. Review [capacity settings](docs/CONFIGURATION.md#network-and-capacity-validation)
+before applying an existing file that omits these values. Finish interrupted runs with the
+original installer and configuration.
+
 ## Release 2026.12.5 (installer 2.2.4)
 
 Chat adds JSON import and export for application drafts in Studio. Flow Builder groups

@@ -262,9 +262,12 @@ def cmd_plan(options: Options, runner: Runner, say: Say) -> int:
     if not ctx.cfg.get("adopt"):
         for group, sizing in ctx.cfg["sizing"]["node_groups"].items():
             say(f"  {group}: {sizing['instance_type']}, min/desired/max {sizing['min']}/{sizing['desired']}/{sizing['max']}")
+        say(f"  Core disk: {ctx.cfg['sizing']['node_groups']['core']['disk_gb']} GiB")
     repository, version = deploy.chart_ref(ctx)
     say(f"\nPlatform: release {ctx.release['release']}, chart {version}")
-    say(f"  Kubernetes {ctx.cfg['kubernetes']['version']}, Aurora PostgreSQL {ctx.cfg['database']['engine_version']}")
+    db = ctx.cfg["database"]
+    capacity = "" if ctx.cfg.get("adopt") else f", {db['min_capacity']}–{db['max_capacity']} ACU"
+    say(f"  Kubernetes {ctx.cfg['kubernetes']['version']}, Aurora PostgreSQL {db['engine_version']}{capacity}")
     hosts = ctx.cfg["domain"]["hosts"]
     say("Service host names:")
     for service, host in hosts.items():

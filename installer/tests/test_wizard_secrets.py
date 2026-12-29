@@ -26,6 +26,7 @@ CERT = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-0
 SECRET = "arn:aws:secretsmanager:us-east-1:123456789012:secret:dial/x-AbCdEf"
 # New VPC, public subnets, automatic split, managed endpoints, internal load balancer, default HTTPS CIDR.
 NEW_VPC = ["1", "10.20.0.0/22", "", "", "", "1", ""]
+DEFAULT_ACCESS_AND_SIZING = ["1", "1", ""]  # Cognito, password, accept proposed infrastructure
 
 
 class SecretTests(Base):
@@ -64,11 +65,11 @@ class WizardTests(Base):
 
     def init_answers(self, secret=""):
         return self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
-                                "1", *NEW_VPC, "1", "1", "y", "n", "n", "y", "", secret])
+                                "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", secret])
 
     def test_simple_flow(self):
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
-                                   "1", *NEW_VPC, "1", "1", "y", "n", "n", "y", "", SECRET])
+                                   "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", SECRET])
         raw = config.load(self.write(wizard.render_config(answers)))
         self.assertFalse(raw["kubernetes"]["public_endpoint"])
         self.assertTrue(raw["network"]["create_vpc_endpoints"])
@@ -79,6 +80,67 @@ class WizardTests(Base):
         self.assertEqual(cfg["network"]["provider"], "create")
         self.assertEqual(config.semantic_errors(cfg), [])
 
+    def infrastructure_answers(self, replies, cni="1", auth="1", version="v202612.5"):
+        return ["acme", "us-east-1", version, "dial.acme.example", "", CERT,
+                cni, *NEW_VPC, "1", auth, *replies, "y", "n", "n", "y", "", SECRET]
+
+    def test_init_shows_and_writes_effective_sizing_without_editing(self):
+        for cni, answer in (("1", ""), ("2", "n")):
+            with self.subTest(cni=cni), tempfile.TemporaryDirectory() as directory:
+                answers = self.run_wizard(self.infrastructure_answers([answer], cni=cni))
+                self.assertIn("Would you like to change these settings? [y/N]", " ".join(self.prompts))
+                self.assertFalse(any("Instance type" in prompt for prompt in self.prompts))
+                self.assertIn("17.9", " ".join(self.messages))
+                self.assertIn("m6i.2xlarge", " ".join(self.messages))
+                wizard.write_outputs(answers, Path(directory), self.messages.append)
+                raw = config.load(Path(directory) / "dial.yaml")
+                self.assertEqual(raw["database"], {"auth": "password", "engine_version": "17.9",
+                                                   "min_capacity": 1, "max_capacity": 128})
+                self.assertEqual(raw["sizing"]["node_groups"], RELEASE["node_groups"])
+                self.assertEqual(raw["secrets"]["arn"], SECRET)
+
+    def test_custom_sizing_retries_invalid_fields_and_preserves_iam(self):
+        replies = ["y", "invalid", "16.10", "1.25", "0.5", "257", "0", "8.5",
+                   "no spaces", "c6i.xlarge", "-1", "1", "0", "2", "1", "3", "19", "250",
+                   "m6i.large", "0", "0", "1", "5", "", "", "", "", ""]
+        answers = self.run_wizard(self.infrastructure_answers(replies, cni="2", auth="2"))
+        with tempfile.TemporaryDirectory() as directory:
+            wizard.write_outputs(answers, Path(directory), self.messages.append)
+            raw = config.load(Path(directory) / "dial.yaml")
+        self.assertEqual(raw["database"], {"auth": "iam", "engine_version": "16.10",
+                                           "min_capacity": 0.5, "max_capacity": 8.5})
+        groups = raw["sizing"]["node_groups"]
+        self.assertEqual(groups["core"], {"instance_type": "c6i.xlarge", "min": 1, "desired": 2,
+                                          "max": 3, "disk_gb": 250})
+        self.assertEqual(groups["dynamic"], {"instance_type": "m6i.large", "min": 0, "desired": 1, "max": 5})
+        self.assertEqual(groups["system"], RELEASE["node_groups"]["system"])
+        self.assertEqual(self.messages.count("\nInfrastructure configuration"), 2)
+        self.assertIn("Use these settings? [Y/n]", " ".join(self.prompts))
+        self.assertEqual(raw["secrets"]["arn"], SECRET)
+
+    def test_review_can_change_a_single_field_again_and_keeps_the_rest(self):
+        replies = ["yes", "", "4", "2", "64", *([""] * 13), "no", "", "", "32", *([""] * 13), "yes"]
+        answers = self.run_wizard(self.infrastructure_answers(replies))
+        self.assertEqual(answers["database"], {"auth": "password", "engine_version": "17.9",
+                                               "min_capacity": 4, "max_capacity": 32})
+        self.assertEqual(answers["sizing"]["node_groups"], RELEASE["node_groups"])
+        self.assertTrue(any("Maximum capacity (ACU) [64]" in prompt for prompt in self.prompts))
+        self.assertEqual(self.messages.count("\nInfrastructure configuration"), 3)
+
+    def test_cilium_reserves_a_pod_block_for_each_remaining_group(self):
+        replies = ["y", "", "", "", "", "", "63", "62", "", "", "", "2", "", "", "", "", "", "", "", ""]
+        answers = self.run_wizard(self.infrastructure_answers(replies, cni="2"))
+        groups = answers["sizing"]["node_groups"]
+        self.assertEqual([groups[g]["desired"] for g in config.NODE_GROUPS], [62, 1, 1])
+        self.assertEqual(answers["secrets"]["arn"], SECRET)
+
+    def test_selected_release_supplies_the_displayed_and_saved_engine_and_capacity(self):
+        manifest = {"database": {"min_capacity": 2, "max_capacity": 16, "engine_version": "18.1"}}
+        replies = self.infrastructure_answers([""], version="2027.1.2")
+        answers = self.run_with_check(replies, lambda *_: manifest)
+        self.assertEqual(answers["database"], {**manifest["database"], "auth": "password"})
+        self.assertNotIn("engine_version", self.run_with_check(replies, lambda *_: None)["database"])
+
     def test_existing_vpc_saml_custom_hosts(self):
         hosts = ["h-chat.example.org", "h-admin.example.org", "h-core.example.org", "h-themes.example.org",
                  "h-grafana.example.org", "h-superset.example.org", "h-flows.example.org"]
@@ -88,7 +150,7 @@ class WizardTests(Base):
             "y", "2", "10.0.0.0/8, 172.16.0.0/12",
             "2", "CorpIdP", "https://idp.example.org/metadata.xml", "y",
             "DIAL #1", "dial #1", "R&D", "",
-            "2", "n", "n", "n", "n", "", SECRET])
+            "2", "", "n", "n", "n", "n", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(answers))), RELEASE)
         self.assertEqual(cfg["domain"]["hosts"]["chat"], "h-chat.example.org")
         self.assertEqual(cfg["network"]["subnets"]["private"], ["subnet-0a1", "subnet-0b2"])
@@ -109,19 +171,19 @@ class WizardTests(Base):
         self.assertEqual(saml["group_mapping"], {"user": "Staff"})
 
     def test_desktop_support_is_a_question_and_defaults_to_no(self):
-        off = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "y", "", "", "y", "", SECRET])
+        off = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "", "", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(off))), RELEASE)
         self.assertFalse(cfg["features"]["desktop_app"])
         self.assertNotIn("desktop_app", wizard.render_config(off))
 
     def test_saying_yes_writes_the_flag(self):
-        on = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "y", "y", "n", "y", "", SECRET])
+        on = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "y", "n", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(on))), RELEASE)
         self.assertTrue(cfg["features"]["desktop_app"])
         self.assertTrue(cfg["features"]["analytics"])
 
     def test_both_features_can_be_changed_together(self):
-        both = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "n", "y", "n", "y", "", SECRET])
+        both = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "n", "y", "n", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(both))), RELEASE)
         self.assertEqual((cfg["features"]["analytics"], cfg["features"]["desktop_app"]), (False, True))
 
@@ -130,14 +192,14 @@ class WizardTests(Base):
 
     def test_the_release_is_asked_for_checked_in_the_marketplace_and_never_offered(self):
         asked = []
-        answers = self.run_with_check(["acme", "us-east-1", "2026.11.1", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "y", "n", "n",
+        answers = self.run_with_check(["acme", "us-east-1", "2026.11.1", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n",
                                        "y", "", SECRET], lambda region, release: asked.append((region, release)))
         self.assertEqual(answers["release"], "2026.11.1")
         self.assertEqual(asked, [("us-east-1", "2026.11.1")])
 
     def test_the_version_is_typed_as_the_marketplace_page_shows_it(self):
         asked = []
-        answers = self.run_with_check(["acme", "us-east-1", "v202611.1", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "y", "n", "n",
+        answers = self.run_with_check(["acme", "us-east-1", "v202611.1", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n",
                                        "y", "", SECRET], lambda region, release: asked.append(release))
         self.assertEqual(answers["release"], "2026.11.1")          # the chart tag
         self.assertEqual(asked, ["2026.11.1"])
@@ -145,42 +207,42 @@ class WizardTests(Base):
     def test_a_version_that_is_not_in_the_listing_is_refused_with_the_reason_and_asked_again(self):
         def check(region, release):
             return None if release == "2026.11.1" else f"{release} is not in the listing"
-        answers = self.run_with_check(["acme", "us-east-1", "2026.12.9", "n", "2026.11.1", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1",
-                                       "1", "y", "n", "n", "y", "", SECRET], check)
+        answers = self.run_with_check(["acme", "us-east-1", "2026.12.9", "n", "2026.11.1", "dial.acme.example", "y", CERT, "1", *NEW_VPC,
+                                       *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", SECRET], check)
         self.assertEqual(answers["release"], "2026.11.1")
 
     def test_it_can_be_used_anyway_when_it_cannot_be_checked(self):
-        answers = self.run_with_check(["acme", "us-east-1", "2026.11.1", "y", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "y",
+        answers = self.run_with_check(["acme", "us-east-1", "2026.11.1", "y", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y",
                                        "n", "n", "y", "", SECRET], lambda region, release: "no credentials")
         self.assertEqual(answers["release"], "2026.11.1")
 
     def test_a_version_must_look_like_one(self):
-        answers = self.run_wizard(["acme", "us-east-1", "latest", "newest", "2026.11.1", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1",
+        answers = self.run_wizard(["acme", "us-east-1", "latest", "newest", "2026.11.1", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING,
                                    "y", "n", "n", "y", "", SECRET])
         self.assertEqual(answers["release"], "2026.11.1")
 
     def test_a_schedule_is_asked_with_defaults(self):
-        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "y", "n",
+        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n",
                                    "y", "", "", "", "", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(answers))), RELEASE)
         self.assertEqual(cfg["power"]["schedule"], {"sleep": "19:30", "wake": "08:40", "days": "SUN-THU", "timezone": "Asia/Jerusalem"})
 
     def test_a_schedule_can_be_changed_and_bad_times_are_asked_again(self):
-        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "y", "n",
+        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n",
                                    "y", "25:00", "20:15", "07:05", "MON-FRI", "UTC", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(answers))), RELEASE)
         self.assertEqual(cfg["power"]["schedule"], {"sleep": "20:15", "wake": "07:05", "days": "MON-FRI", "timezone": "UTC"})
 
     def test_without_a_schedule_the_control_is_still_created(self):
-        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "y", "n", "n", "y", "", SECRET])
+        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(answers))), RELEASE)
         self.assertEqual(cfg["power"], {"enabled": True, "lambda_network": "auto"})
 
     def test_group_names_default_and_can_be_changed(self):
-        default = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "y", "n", "n", "y", "", SECRET])
+        default = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(default))), RELEASE)
         self.assertEqual(cfg["identity"]["groups"], {"user": "user", "developer": "developer", "admin": "FULL_ADMIN"})
-        named = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "y", "n", "n", "y",
+        named = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y",
                                  "n", "dial-users", "bad name!", "dial-devs", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(named))), RELEASE)
         self.assertEqual(cfg["identity"]["groups"], {"user": "dial-users", "developer": "dial-devs", "admin": "FULL_ADMIN"})
@@ -189,7 +251,7 @@ class WizardTests(Base):
         group = 'מחלקה #1: "R&D" 📚'
         answers = self.run_wizard(["no", "us-east-1", "2026.10.4", "dial.acme.example", "", CERT, "1", *NEW_VPC,
                                    "2", "YES", "https://idp.example/metadata#part", "", group, "", "",
-                                   "1", "", "", "", "", "n", "on", "001", ""])
+                                   "1", "", "", "", "", "", "n", "on", "001", ""])
         with tempfile.TemporaryDirectory() as directory:
             create = mock.Mock(return_value=SECRET)
             wizard.write_outputs(answers, Path(directory), self.messages.append, create)
@@ -210,7 +272,7 @@ class WizardTests(Base):
         self.assertNotIn("features", raw)
 
     def test_blank_secret_arn_leaves_a_todo_that_check_refuses(self):
-        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "y", "n", "n", "y", "", ""])
+        answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", ""])
         path = self.write(wizard.render_config(answers))
         with self.assertRaises(InstallerError) as raised:
             config.load(path)
@@ -218,7 +280,7 @@ class WizardTests(Base):
 
     def test_cilium_accepts_a_24_and_derives_subnets(self):
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
-                                   "2", "1", "10.30.0.0/24", "", "", "n", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
+                                   "2", "1", "10.30.0.0/24", "", "", "n", "1", "", *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", SECRET])
         raw = config.load(self.write(wizard.render_config(answers)))
         self.assertEqual(raw["kubernetes"], {"cni": "cilium", "public_endpoint": False})
         self.assertFalse(raw["network"]["create_vpc_endpoints"])
@@ -229,21 +291,21 @@ class WizardTests(Base):
     def test_manual_subnets(self):
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
                                    "1", "1", "10.20.0.0/22", "", "n", "10.20.0.0/26", "10.20.0.64/26", "10.20.1.0/24", "10.20.2.0/24",
-                                   "", "1", "", "1", "1", "y", "n", "n", "y", "", SECRET])
+                                   "", "1", "", *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(answers))), RELEASE)
         self.assertEqual(cfg["network"]["subnet_cidrs"]["public"], ["10.20.0.0/26", "10.20.0.64/26"])
 
     def test_short_host_names_get_the_base_domain(self):
         hosts = [f"{n}-dt" for n in ("chat", "admin", "core", "themes", "grafana", "superset", "flows")]
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "example.org", "n", *hosts, CERT,
-                                   "1", *NEW_VPC, "1", "1", "y", "n", "n", "y", "", SECRET])
+                                   "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", SECRET])
         self.assertEqual(answers["domain"]["hosts"]["chat"], "chat-dt.example.org")
         self.assertEqual(answers["domain"]["hosts"]["flows-core"], "flows-core-dt.example.org")
 
     def test_embedded_editor_asks_only_for_the_backend_host(self):
         names = ["chat", "admin", "core", "themes", "grafana", "superset", "builder-api"]
         answers = self.run_wizard(["acme", "us-east-1", "v202612.4", "example.org", "n", *names, CERT,
-                                   "1", *NEW_VPC, "1", "1", "y", "n", "n", "y", "", SECRET])
+                                   "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", SECRET])
         hosts = answers["domain"]["hosts"]
         self.assertNotIn("flows", hosts)
         self.assertEqual(hosts["flows-core"], "builder-api.example.org")
@@ -252,7 +314,7 @@ class WizardTests(Base):
 
     def test_new_vpc_without_public_subnets_requires_endpoints_and_internal_load_balancer(self):
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
-                                   "1", "1", "10.20.0.0/22", "n", "", "", "1", "1", "y", "n", "n", "y", "", SECRET])
+                                   "1", "1", "10.20.0.0/22", "n", "", "", *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", SECRET])
         raw = config.load(self.write(wizard.render_config(answers)))
         self.assertTrue(raw["network"]["create_vpc_endpoints"])
         self.assertNotIn("Create VPC endpoints", " ".join(self.prompts))
@@ -265,7 +327,7 @@ class WizardTests(Base):
     def test_shared_vpc_leaves_endpoints_to_owner(self):
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
                                    "1", "3", "vpc-0123456789abcdef0", "subnet-0a1,subnet-0b2", "", "",
-                                   "1", "1", "y", "n", "n", "y", "", SECRET])
+                                   *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", SECRET])
         raw = config.load(self.write(wizard.render_config(answers)))
         self.assertEqual(raw["network"]["provider"], "shared-vpc")
         self.assertFalse(raw["network"]["create_vpc_endpoints"])
@@ -275,7 +337,7 @@ class WizardTests(Base):
 
     def test_manual_private_subnets_only(self):
         answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT,
-                                   "1", "1", "10.20.0.0/22", "n", "n", "10.20.0.0/24", "10.20.1.0/24", "", "1", "1", "y", "n", "n", "y", "", SECRET])
+                                   "1", "1", "10.20.0.0/22", "n", "n", "10.20.0.0/24", "10.20.1.0/24", "", *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", SECRET])
         cfg = config.resolve(config.load(self.write(wizard.render_config(answers))), RELEASE)
         self.assertEqual(config.semantic_errors(cfg), [])
 
@@ -389,15 +451,15 @@ class WizardTests(Base):
                 self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_init_uses_the_manifest_of_the_selected_unbundled_version(self):
-        answers = self.init_answers()
-        answers["release"] = "2027.1.2"
-        manifest = {"release": answers["release"], "database": {"min_capacity": 8, "max_capacity": 1, "engine_version": "15.13"},
+        replies = ["acme", "us-east-1", "2027.1.2", "dial.acme.example", "y", CERT,
+                   "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", ""]
+        manifest = {"release": "2027.1.2", "database": {"min_capacity": 8, "max_capacity": 1, "engine_version": "15.13"},
                     "kubernetes": {"default_version": "1.35"}}
 
+        real_wizard = wizard.Wizard
+
         def questionnaire(check_release, inspect_vpc):
-            checked = check_release(answers["aws"]["region"], answers["release"])
-            self.assertEqual(checked, manifest)
-            return mock.Mock(run=lambda: answers, manifest=checked)
+            return real_wizard(ask=scripted(replies), say=lambda _m: None, check_release=check_release)
 
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(Path, "cwd", return_value=Path(directory)), \
                 mock.patch.object(wizard, "Wizard", side_effect=questionnaire), \
@@ -495,7 +557,7 @@ class WizardTests(Base):
 
     def test_reasks_on_bad_input(self):
         answers = self.run_wizard(["BAD NAME", "acme", "us-east-1", "2026.10.4", "nodomain", "dial.acme.example", "y", "bad-arn", CERT,
-                                   "1", "1", "bad", "10.20.0.0/28", "10.20.0.0/22", "", "", "", "1", "", "9", "1", "1", "y", "n", "n", "y", "", SECRET])
+                                   "1", "1", "bad", "10.20.0.0/28", "10.20.0.0/22", "", "", "", "1", "", "9", *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", SECRET])
         self.assertEqual(answers["name"], "acme")
         self.assertEqual(answers["domain"]["base"], "dial.acme.example")
 
@@ -512,7 +574,7 @@ class WizardTests(Base):
     def test_init_never_overwrites_config(self):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "dial.yaml").write_text("keep me")
-            answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, "1", "1", "y", "n", "n", "y", "", SECRET])
+            answers = self.run_wizard(["acme", "us-east-1", "2026.10.4", "dial.acme.example", "y", CERT, "1", *NEW_VPC, *DEFAULT_ACCESS_AND_SIZING, "y", "n", "n", "y", "", SECRET])
             with self.assertRaises(InstallerError):
                 wizard.write_outputs(answers, Path(directory), lambda _m: None)
             self.assertEqual((Path(directory) / "dial.yaml").read_text(), "keep me")

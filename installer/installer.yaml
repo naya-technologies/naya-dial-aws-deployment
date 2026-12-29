@@ -17,9 +17,9 @@ chart:
 
 # Default node groups. Customers may override any value in `sizing.node_groups`.
 node_groups:
-  core:    { instance_type: c6i.xlarge, min: 2, max: 2, desired: 2, disk_gb: 200 }   # the platform needs more than one node (chart 2026.11)
-  dynamic: { instance_type: c6i.large,  min: 3, max: 3, desired: 3 }
-  system:  { instance_type: c6i.large,  min: 1, max: 1, desired: 1 }
+  core:    { instance_type: m6i.2xlarge, min: 2, max: 2, desired: 2, disk_gb: 200 }
+  dynamic: { instance_type: m6i.2xlarge, min: 2, max: 2, desired: 2 }
+  system:  { instance_type: m6i.xlarge,  min: 2, max: 2, desired: 2 }
 
 # Older releases read the Cilium sources below. Releases with pinned images
 # use the matching releases/<release>.images.yaml instead.
@@ -34,7 +34,7 @@ cilium:
 
 database:
   min_capacity: 1
-  max_capacity: 4       # ACU; enough for a normal installation, raise it in dial.yaml if the database becomes the bottleneck
+  max_capacity: 128     # Aurora Serverless v2 upper limit in ACU
 
 # Client tools that `dial-install install-tools` can download (official URLs, SHA-256 verified).
 tools:

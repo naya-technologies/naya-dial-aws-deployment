@@ -26,21 +26,21 @@ working examples are in [examples/](../examples/).
 | `identity.saml.group_mapping` | none | Map one or more DIAL levels to distinct external group names. See [SAML groups](#saml-groups). |
 | `identity.groups.user`, `.developer` | `user`, `developer` | Cognito groups for regular users and developers. The installer always uses `FULL_ADMIN` for the first administrator, `admin@dial.ai`. An explicit `identity.groups.admin` in an older config is accepted as a legacy DIAL Admin role. |
 | `identity.self_registration` | `false` | Let users sign themselves up. |
-| `database.min_capacity`, `max_capacity` | `1`, `4` | Aurora Serverless v2 capacity (ACU). The database scales between the two on its own; raise `max_capacity` if it becomes the bottleneck. |
+| `database.min_capacity`, `max_capacity` | `1`, `128` | Lower and upper bounds for Aurora Serverless v2 in ACU. |
 | `database.auth` | `password` | How DIAL Admin signs in to the database: `password` or `iam` (its IAM role: no password, short-lived tokens). The Deployment Manager and Superset still use the password. |
 | `database.iam_user` | `dial_admin_iam` | PostgreSQL role used with `auth: iam`. |
 | `database.core_bootstrap` | from the chart | Override the chart bootstrap method. `jdbc` uses a Core image that includes `LicensingDatabaseBootstrap` and runs Flyway before Helm. |
 | `database.bootstrap_image` | from the chart | Image with `psql` when the installer uses the legacy bootstrap. |
 | `database.backup_retention_days` | `7` | Days automated backups are kept (1-35). |
 | `database.deletion_protection` | `true` | The database cannot be deleted while enabled. |
-| `database.engine_version` | from the release | Aurora PostgreSQL version; `check` confirms AWS still offers it. |
+| `database.engine_version` | from the release | Aurora PostgreSQL version, e.g. `"17.9"` in 2026.12.5. Keep quotes around the version. `check` verifies regional availability. |
 | `kubernetes.version` | from the release | EKS version. |
 | `kubernetes.cni` | `vpc-cni` | Network plugin. `cilium` uses an overlay network (see below). Choose it before the first installation; it cannot be changed later. |
 | `kubernetes.pod_cidr` | `100.96.0.0/18` | Only with `cilium`: the pod range (one /24 per node). It must not overlap the VPC or any network you connect to. |
 | `kubernetes.public_endpoint` | `false` for new clusters | Finish installation from the VPC or a connected network. Set `true` to enable public API access. Omitting the field on an existing stack keeps its current setting. The application load balancer has a separate setting. |
 | `kubernetes.admin_arns` | `[]` | IAM users/roles that get cluster-admin in addition to whoever installs. Later: `./dial-install grant-access <arn>`. |
 | `tags` | `{}` | Tags added to every AWS resource the installer creates (cost center, owner, ...). |
-| `sizing.node_groups.<group>` | from `installer.yaml` (core: 2 nodes) | Override `instance_type`, `min`, `desired`, `max` (and `disk_gb` for `core`). Groups: `core`, `dynamic`, `system`. |
+| `sizing.node_groups.<group>` | 2 workers per group | Override `instance_type`, `min`, `desired`, `max` and, for `core` only, `disk_gb`. See [capacity settings](#network-and-capacity-validation). |
 | `registry.source` | from `installer.yaml` | OCI host and path for the product chart and images. Separate infrastructure sources come from the release image list. |
 | `registry.provider` | `ecr-mirror` | `ecr-mirror` copies selected images into your ECR. With `public`, pods pull directly from Marketplace (including Istio and Knative) or ECR Public (RAG). Cilium, Cluster Autoscaler and the MCP proxy bases used by BuildKit still use your ECR when selected. |
 | `features.analytics` | `true` | Superset, Grafana, InfluxDB. |
@@ -165,6 +165,19 @@ Allow extra blocks for scaling and replacements. Check the printed instructions 
 The installer package includes the Cilium chart. See [image prerequisites](PREREQUISITES.md).
 
 ## Network and capacity validation
+
+Installer 2.2.6 proposes the following EKS workers for both network plugins.
+The optional AI RAG add-on has [separate worker settings](ADDONS.md).
+
+| Group | EC2 instance type | Minimum | Desired | Maximum |
+|---|---|---:|---:|---:|
+| Core | `m6i.2xlarge` | 2 | 2 | 2 |
+| Dynamic | `m6i.2xlarge` | 2 | 2 | 2 |
+| System | `m6i.xlarge` | 2 | 2 | 2 |
+
+The core disk defaults to 200 GiB per worker. Set `min <= desired <= max` for each group.
+Equal bounds fix the group size. To let the autoscaler grow the dynamic group, increase its
+`max` and check subnet capacity. Review the resolved settings with `./dial-install plan`.
 
 - For a new VPC, use IPv4 and a prefix between /16 and /22 with VPC CNI or between /16 and /24 with Cilium.
   Keep the VPC, the EKS service range `172.20.0.0/16` and the Cilium pod pool separate.

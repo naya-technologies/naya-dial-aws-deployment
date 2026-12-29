@@ -412,7 +412,7 @@ class BootstrapRedirectTests(Base):
     @unittest.skipUnless(HAVE_HELM, "helm is not installed")
     def test_fixed_size_installation_has_one_autoscaler_for_dynamic_nodes(self):
         group = resolved()["sizing"]["node_groups"]["dynamic"]
-        self.assertEqual((group["min"], group["desired"], group["max"]), (3, 3, 3))
+        self.assertEqual((group["min"], group["desired"], group["max"]), (2, 2, 2))
         runner = self.run_bootstrap("ecr-mirror")
         cmd = next(c for c in runner.writes if c[:4] == ["helm", "upgrade", "--install", "cluster-autoscaler"])
         self.assertEqual(cmd[cmd.index("--namespace") + 1], "kube-system")

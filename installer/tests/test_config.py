@@ -112,9 +112,18 @@ class ResolveTests(Base):
         self.assertTrue(cfg["network"]["create_vpc_endpoints"])
         self.assertEqual(cfg["network"]["subnet_cidrs"]["private"], ["10.0.10.0/24", "10.0.11.0/24"])
         self.assertEqual(cfg["kubernetes"]["version"], RELEASE["kubernetes"]["default_version"])
-        self.assertEqual(cfg["sizing"]["node_groups"]["dynamic"]["desired"], 3)
         self.assertEqual(cfg["release"], RELEASE["release"])
         self.assertTrue(cfg["features"]["analytics"])
+
+    def test_default_node_groups_for_both_network_plugins(self):
+        for cni in ("vpc-cni", "cilium"):
+            with self.subTest(cni=cni):
+                cfg = resolved(kubernetes={"cni": cni})
+                self.assertEqual(cfg["sizing"]["node_groups"], {
+                    "core": {"instance_type": "m6i.2xlarge", "min": 2, "desired": 2, "max": 2, "disk_gb": 200},
+                    "dynamic": {"instance_type": "m6i.2xlarge", "min": 2, "desired": 2, "max": 2},
+                    "system": {"instance_type": "m6i.xlarge", "min": 2, "desired": 2, "max": 2},
+                })
 
     def test_hosts_derive_from_base(self):
         hosts = resolved()["domain"]["hosts"]
@@ -146,15 +155,15 @@ class ResolveTests(Base):
         self.assertIn("flows", raw["domain"]["hosts"])
 
     def test_node_group_override_merges(self):
-        cfg = resolved(sizing={"node_groups": {"core": {"instance_type": "m6i.2xlarge", "desired": 2, "max": 2}}})
+        cfg = resolved(sizing={"node_groups": {"core": {"instance_type": "c6i.xlarge", "desired": 3, "max": 4}}})
         core = cfg["sizing"]["node_groups"]["core"]
-        self.assertEqual((core["instance_type"], core["desired"], core["disk_gb"]), ("m6i.2xlarge", 2, 200))
+        self.assertEqual(core, {"instance_type": "c6i.xlarge", "min": 2, "desired": 3, "max": 4, "disk_gb": 200})
 
     def test_partial_system_override_keeps_cilium_defaults(self):
         cfg = resolved(kubernetes={"cni": "cilium"}, sizing={"node_groups": {"system": {"instance_type": "m6i.large"}}})
         self.assertEqual(cfg["sizing"]["node_groups"]["system"],
                          {"instance_type": "m6i.large", "min": 2, "desired": 2, "max": 2})
-        self.assertEqual(RELEASE["node_groups"]["system"]["desired"], 1)
+        self.assertEqual(RELEASE["node_groups"]["system"]["instance_type"], "m6i.xlarge")
 
     def test_bundled_releases_keep_the_vpc_cni_defaults(self):
         for version in releases.bundled_ids():
@@ -199,7 +208,7 @@ class SemanticTests(Base):
         self.assertEqual(config.semantic_errors(resolved(sizing={"node_groups": {"dynamic": {"min": 0}}})), [])
 
     def test_aurora_checks_resolved_capacities_and_half_steps(self):
-        for database in ({"min_capacity": 8, "max_capacity": 1}, {"min_capacity": 5},
+        for database in ({"min_capacity": 8, "max_capacity": 1}, {"min_capacity": 128.5},
                          {"min_capacity": 1.25}, {"max_capacity": float("nan")}):
             with self.subTest(database=database):
                 self.assertTrue(any("database." in p for p in config.semantic_errors(resolved(database=database))))
@@ -266,7 +275,7 @@ class SemanticTests(Base):
         self.assertIn("15 interface endpoints", errors[0])
         network["create_vpc_endpoints"] = False
         # Eleven available IPs, six for EKS and five for workers in each AZ.
-        for dynamic, fits in ((7, True), (8, False)):
+        for dynamic, fits in ((6, True), (7, False)):
             cfg = resolved(network=network, sizing={"node_groups": {"dynamic": {"desired": dynamic, "max": dynamic}}})
             self.assertEqual(not config.semantic_errors(cfg), fits)
 
@@ -299,7 +308,7 @@ class ManagedComputeChecks(Base):
             ("aws", "cloudformation", "describe-stacks"): Result(254, "", "ValidationError: Stack does not exist"),
             ("aws", "iam", "get-role"): Result(254, "", "NoSuchEntity"),
             ("aws", "ec2", "describe-instance-type-offerings"): ok_json({
-                "InstanceTypeOfferings": [{"InstanceType": "c6i.large"}, {"InstanceType": "c6i.xlarge"}]}),
+                "InstanceTypeOfferings": [{"InstanceType": "m6i.xlarge"}, {"InstanceType": "m6i.2xlarge"}]}),
         }
         if current_cni:
             stack = owned_stack("compute", Parameters=[{"ParameterKey": "Cni", "ParameterValue": current_cni}])

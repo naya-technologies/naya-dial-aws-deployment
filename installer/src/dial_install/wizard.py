@@ -124,9 +124,9 @@ class Wizard:
             "Finish installation and run kubectl from the VPC or a connected network. "
             "To enable public API access, set kubernetes.public_endpoint to true in dial.yaml.")
         answers["identity"] = self._identity()
-        if self.choice("How does DIAL Admin sign in to the database?",
-                       ["Password (simple)", "Its IAM role (no password, short-lived tokens)"]) == 2:
-            answers["database"] = {"auth": "iam"}
+        auth = self.choice("How does DIAL Admin sign in to the database?",
+                           ["Password (simple)", "Its IAM role (no password, short-lived tokens)"])
+        answers["database"], answers["sizing"] = self._infrastructure("iam" if auth == 2 else "password")
         features: dict = {}
         if not self.yes_no("Install analytics (Superset, Grafana)?", True):
             features["analytics"] = False
@@ -146,6 +146,97 @@ class Wizard:
         secret_arn = self.optional("ARN of the Secrets Manager secret, if you already created it")
         answers["secrets"] = {"arn": secret_arn or _PLACEHOLDER_ARN}
         return answers
+
+    def _quantity(self, question: str, default: int | float, rule: dict, *,
+                  minimum: int | float = 0, maximum: int | None = None) -> int | float:
+        """Use the dial.yaml bounds and the preceding answers for the range of this field."""
+        low = max(rule["minimum"], minimum)
+        high = rule.get("maximum", maximum)
+        default = max(default, low)
+        if high is not None:
+            default = min(default, high)
+        acu = rule["type"] == "number"
+        pattern = r"[0-9]+(?:\.[05]0*)?" if acu else r"[0-9]+"
+        hint = "Use increments of 0.5 ACU." if acu else "Use a whole number."
+        while True:
+            answer = self.text(question, str(default), pattern, hint)
+            try:
+                value = float(answer) if "." in answer else int(answer)
+            except ValueError:
+                self.say("  Enter a smaller number.")
+                continue
+            if value < low:
+                self.say(f"  Enter at least {low}.")
+            elif high is not None and value > high:
+                self.say(f"  Enter at most {high}.")
+            else:
+                return value
+
+    def _infrastructure(self, auth: str) -> tuple[dict, dict]:
+        release = releases.merge(releases.load_defaults(), self.manifest or {})
+        db = {"auth": auth, **{k: release["database"][k] for k in ("min_capacity", "max_capacity")}}
+        if release["database"].get("engine_version"):
+            db["engine_version"] = release["database"]["engine_version"]
+        groups = config.node_group_defaults(release, self.cni)
+        self._show_infrastructure(db, groups)
+        if self.yes_no("Would you like to change these settings?", False):
+            while True:
+                self._edit_infrastructure(db, groups, release)
+                self._show_infrastructure(db, groups)
+                if self.yes_no("Use these settings?", True):
+                    break
+        return db, {"node_groups": groups}
+
+    def _show_infrastructure(self, db: dict, groups: dict) -> None:
+        self.say("\nInfrastructure configuration")
+        self.say(f"  Aurora PostgreSQL   {db.get('engine_version', 'from selected release (unverified)')}")
+        self.say(f"  Minimum ACU         {db['min_capacity']}")
+        self.say(f"  Maximum ACU         {db['max_capacity']}")
+        self.say("\n  EKS node groups")
+        self.say("  Group      Instance type      Min   Desired   Max")
+        for name in config.NODE_GROUPS:
+            group = groups[name]
+            self.say(f"  {name.title():<10} {group['instance_type']:<17} {group['min']:>4}"
+                     f" {group['desired']:>9} {group['max']:>5}")
+        self.say(f"\n  Core disk size      {groups['core']['disk_gb']} GiB\n")
+
+    def _edit_infrastructure(self, db: dict, groups: dict, release: dict) -> None:
+        schema = config.load_schema()
+        database = schema["properties"]["database"]["properties"]
+        node = schema["$defs"]["nodegroup"]["properties"]
+        self.say("\nAurora PostgreSQL")
+        while True:
+            if "engine_version" in db:
+                version = self.text("PostgreSQL engine version", db["engine_version"])
+            else:
+                version = self.optional("PostgreSQL engine version from the release or an override")
+            if not version:
+                break
+            if re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", version):
+                db["engine_version"] = version
+                break
+            self.say("  Enter a PostgreSQL version such as 17.9.")
+        db["min_capacity"] = self._quantity("Minimum capacity (ACU)", db["min_capacity"], database["min_capacity"])
+        db["max_capacity"] = self._quantity("Maximum capacity (ACU)", db["max_capacity"], database["max_capacity"],
+                                            minimum=db["min_capacity"])
+
+        # Each remaining group needs one worker at startup with the wizard's sleep/wake settings.
+        remaining = config.cilium_node_capacity(release["cilium"]) if self.cni == "cilium" else None
+        for index, name in enumerate(config.NODE_GROUPS):
+            self.say(f"\n{name.title()} node group")
+            group = groups[name]
+            group["instance_type"] = self.text("Instance type", group["instance_type"],
+                                               r"[a-z0-9]+(?:-[a-z0-9]+)*\.[a-z0-9]+(?:-[a-z0-9]+)*",
+                                               "Enter an EC2 instance type such as m6i.2xlarge.")
+            limit = None if remaining is None else remaining - (len(config.NODE_GROUPS) - index - 1)
+            group["min"] = self._quantity("Minimum nodes", group["min"], node["min"], maximum=limit)
+            group["desired"] = self._quantity("Desired nodes", group["desired"], node["desired"],
+                                              minimum=max(1, group["min"]), maximum=limit)
+            group["max"] = self._quantity("Maximum nodes", group["max"], node["max"], minimum=group["desired"])
+            if remaining is not None:
+                remaining -= group["desired"]
+            if name == "core":
+                group["disk_gb"] = self._quantity("Disk size (GiB)", group["disk_gb"], node["disk_gb"])
 
     def _network(self) -> dict:
         kind = self.choice("Network", ["Create a new VPC", "Use an existing VPC owned by this account",
@@ -425,8 +516,18 @@ def render_config(answers: dict) -> str:
     lines += ["", "kubernetes:", "  public_endpoint: false          # private EKS API, independent of the load balancer"]
     if answers.get("cni") == "cilium":
         lines.append("  cni: cilium                     # overlay network; pods do not use VPC addresses")
-    if answers.get("database"):
-        lines += ["", "database:", f"  auth: {answers['database']['auth']}              # password | iam"]
+    db = answers["database"]
+    lines += ["", "database:", f"  auth: {db['auth']}              # password | iam"]
+    if "engine_version" in db:
+        lines.append(f"  engine_version: {_yaml_value(db['engine_version'])}")
+    lines += [f"  min_capacity: {db['min_capacity']}", f"  max_capacity: {db['max_capacity']}",
+              "", "sizing:", "  node_groups:"]
+    for name in config.NODE_GROUPS:
+        group = answers["sizing"]["node_groups"][name]
+        lines += [f"    {name}:", f"      instance_type: {_yaml_value(group['instance_type'])}",
+                  f"      min: {group['min']}", f"      desired: {group['desired']}", f"      max: {group['max']}"]
+        if name == "core":
+            lines.append(f"      disk_gb: {group['disk_gb']}")
     if answers.get("features"):
         features = answers["features"]
         lines += ["", "features:"]
@@ -443,7 +544,7 @@ def render_config(answers: dict) -> str:
         lines += ["", "registry:", "  provider: public                # pull images directly from the AWS Marketplace registry"]
     lines += [
         "",
-        "# More options (node sizes, Kubernetes version, database capacity): see docs/CONFIGURATION.md",
+        "# More options (Kubernetes version, backups and deletion protection): see docs/CONFIGURATION.md",
         "",
     ]
     return "\n".join(lines)

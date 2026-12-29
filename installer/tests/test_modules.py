@@ -332,7 +332,11 @@ class SettingsReachTheTemplatesTests(Base):
         self.assertEqual((params["BackupRetentionDays"], params["DeletionProtection"]), ("21", "false"))
         defaults = self.params("database", resolved())
         self.assertEqual((defaults["BackupRetentionDays"], defaults["DeletionProtection"]), ("7", "true"))
-        self.assertEqual((defaults["MinCapacity"], defaults["MaxCapacity"]), ("1", "4"))   # a modest ceiling, not 128 ACU
+        self.assertEqual((defaults["EngineVersion"], defaults["MinCapacity"], defaults["MaxCapacity"]), ("17.9", "1", "128"))
+
+    def test_partial_database_override_keeps_the_default_minimum(self):
+        params = self.params("database", resolved(database={"engine_version": "16.6", "max_capacity": 8.5}))
+        self.assertEqual((params["EngineVersion"], params["MinCapacity"], params["MaxCapacity"]), ("16.6", "1", "8.5"))
 
     def test_compute_stack_creates_only_a_private_api_by_default(self):
         module = next(m for m in modules.select(resolved()) if m.slot == "compute")
@@ -346,12 +350,24 @@ class SettingsReachTheTemplatesTests(Base):
         params = self.params("compute", resolved(kubernetes={"public_endpoint": False}, features={"container_logs": False}))
         self.assertEqual((params["PublicEndpoint"], params["EnableContainerLogs"]), ("false", "false"))
 
+    def test_worker_overrides_reach_the_compute_stack(self):
+        cfg = resolved(sizing={"node_groups": {
+            "core": {"disk_gb": 250},
+            "dynamic": {"instance_type": "c6i.large", "min": 1, "desired": 3, "max": 5},
+        }})
+        params = self.params("compute", cfg)
+        self.assertEqual((params["CoreNodeInstanceType"], params["CoreNodeDiskSize"]), ("m6i.2xlarge", "250"))
+        self.assertEqual(params["DynamicNodeInstanceType"], "c6i.large")
+        self.assertEqual((params["DynamicNodeMinSize"], params["DynamicNodeDesiredSize"], params["DynamicNodeMaxSize"]),
+                         ("1", "3", "5"))
+        self.assertEqual(params["SystemNodeInstanceType"], "m6i.xlarge")
+
     def test_private_endpoint_is_flagged(self):
         module = next(m for m in modules.select(resolved()) if m.slot == "compute")
         ctx = make_ctx(cfg=resolved(kubernetes={"public_endpoint": False}), responses={
             **NO_STACKS,
             ("aws", "ec2", "describe-instance-type-offerings"): ok_json({"InstanceTypeOfferings": [
-                {"InstanceType": "c6i.xlarge"}, {"InstanceType": "c6i.large"}]})})
+                {"InstanceType": "m6i.2xlarge"}, {"InstanceType": "m6i.xlarge"}]})})
         text = " ".join(f.message for f in module.check(ctx))
         self.assertIn("private", text)
 

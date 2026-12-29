@@ -383,7 +383,7 @@
           "type": "number",
           "minimum": 1,
           "maximum": 256,
-          "default": 4,
+          "default": 128,
           "description": "Aurora Serverless v2 maximum in steps of 0.5 ACU. The supported upper limit depends on the engine and platform version."
         },
         "backup_retention_days": {

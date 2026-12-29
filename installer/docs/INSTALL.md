@@ -44,11 +44,22 @@ later, run `git pull` in the same folder. Without internet access to GitHub, ask
 ./dial-install init
 ```
 
-Answer the questions; press Enter to accept the value in brackets. The DIAL version has no default: type the version exactly as the product page in AWS Marketplace shows it (for example `v202611.1`); the installer turns it into the chart tag (`2026.11.1`) and checks that it exists there and that your account can pull it. You will be asked for the region, the domain, the
-host name of every service (chat, admin, core, themes, grafana, superset and flows-core). The editor opens under Chat at `/flows`. The proposed host is `<service>.<your domain>`. You can
-choose a custom name for each service. The remaining questions cover the certificate ARN, whether to create a new network or use an existing one, whether the application is internal or public,
-how users sign in, and whether to support the DIAL Desktop application, and whether the environment should sleep and wake on a schedule ([SLEEP_WAKE.md](SLEEP_WAKE.md)). At the end it writes `dial.yaml` (your configuration, safe to read and edit) and creates the secret `dial/<name>` in AWS Secrets
-Manager with random passwords and keys, then puts its ARN in `dial.yaml`. Nothing secret is written to disk.
+Press Enter to accept a value in brackets. Type the DIAL version exactly as shown in AWS Marketplace.
+For example, `v202612.5` selects chart `2026.12.5`. The installer checks whether your account can pull it.
+Choose the region, domain and service host names. Each host defaults to `<service>.<your domain>`.
+The editor opens under Chat at `/flows`. Provide the certificate ARN, choose the VPC and load balancer
+exposure, and configure user sign-in.
+
+After choosing password or IAM authentication for DIAL Admin, review **Infrastructure configuration**.
+At `Would you like to change these settings? [y/N]` press Enter to keep the proposed values.
+Type `y` to edit PostgreSQL version, minimum and maximum ACU, instance types, group sizes and core
+disk size. Press Enter at any field to keep its suggested value. Review the updated table and
+press Enter to confirm or type `n` to edit again. Both paths save the settings in `dial.yaml`.
+See [capacity settings](CONFIGURATION.md#network-and-capacity-validation).
+
+Choose analytics, Desktop support, [sleep and wake scheduling](SLEEP_WAKE.md), image storage and
+group names. Supply an existing secret ARN or let the installer create `dial/<name>` with random
+passwords and keys in AWS Secrets Manager. On success, only its ARN goes into `dial.yaml`.
 
 New clusters have a **private EKS API** even when the application load balancer is public.
 Make sure you can [continue from inside the VPC](#continuing-with-a-private-cluster-api)

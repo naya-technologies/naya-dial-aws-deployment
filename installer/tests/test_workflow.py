@@ -68,7 +68,7 @@ def aws_fakes(secret_doc=None, deployed=True):
         ("aws", "secretsmanager", "describe-secret"): Result(254, "", "ResourceNotFoundException"),
         ("aws", "acm", "describe-certificate"): ok_json({"Certificate": {"Status": "ISSUED", "SubjectAlternativeNames": CERT_NAMES}}),
         ("aws", "ec2", "describe-instance-type-offerings"): ok_json({"InstanceTypeOfferings": [
-            {"InstanceType": t} for t in ("c6i.xlarge", "c6i.large")]}),
+            {"InstanceType": t} for t in ("m6i.2xlarge", "m6i.xlarge")]}),
         ("aws", "ecr", "get-login-password"): Result(0, "token"),
         ("aws", "cognito-idp", "admin-create-user"): ok_json({"User": {
             "Username": "admin@dial.ai", "Attributes": [{"Name": "sub", "Value": "bootstrap-test-subject"}],
@@ -331,6 +331,20 @@ class PlanTests(Base):
             self.assertIn(f"acme-{slot}", say.text)
         self.assertIn("CREATE", say.text)
         self.assertIn("https://chat.dial.acme.example", say.text)
+        self.assertIn("Aurora PostgreSQL 17.9, 1–128 ACU", say.text)
+        self.assertIn("Core disk: 200 GiB", say.text)
+        self.assertEqual(runner.writes, [])
+
+    def test_plan_shows_custom_database_capacity_and_core_disk(self):
+        settings = example()
+        settings["database"] = {"engine_version": "16.6", "min_capacity": 0.5, "max_capacity": 8}
+        settings["sizing"] = {"node_groups": {"core": {"disk_gb": 250}}}
+        runner = FakeRunner({**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()})
+        say = Capture()
+        with patched_tools(), mock.patch.object(workflow.config, "load", return_value=settings):
+            self.assertEqual(workflow.cmd_plan(options(), runner, say), 0, say.text)
+        self.assertIn("Aurora PostgreSQL 16.6, 0.5–8 ACU", say.text)
+        self.assertIn("Core disk: 250 GiB", say.text)
         self.assertEqual(runner.writes, [])
 
 
@@ -875,7 +889,7 @@ class MirrorCommandTests(Base):
     """`mirror` copies only the images, so it can run in CloudShell while the infrastructure is being built."""
 
     def test_mirrors_only_the_selected_images_then_skips_verified_copies(self):
-        for cni, maximum, expected in (("vpc-cni", 3, 38), ("vpc-cni", 6, 38), ("cilium", 3, 40), ("cilium", 6, 40)):
+        for cni, maximum, expected in (("vpc-cni", 2, 38), ("vpc-cni", 6, 38), ("cilium", 2, 40), ("cilium", 6, 40)):
             MIRRORED.clear()
             raw = workflow.config.load(options().config_path)
             raw["kubernetes"] = {"cni": cni}
@@ -912,7 +926,7 @@ class MirrorCommandTests(Base):
 
     def test_direct_marketplace_pulls_copy_only_selected_infrastructure_and_buildkit_bases(self):
         opts = options()
-        for cni, maximum, infrastructure in (("vpc-cni", 3, 1), ("cilium", 6, 3)):
+        for cni, maximum, infrastructure in (("vpc-cni", 2, 1), ("cilium", 6, 3)):
             MIRRORED.clear()
             runner = FakeRunner({**aws_fakes(deployed=False), **cluster_fakes(), **registry_fakes()})
             raw = workflow.config.load(opts.config_path)

@@ -30,7 +30,7 @@ kubernetes:
   default_version: "1.35"
 
 database:
-  engine_version: "15.13"                   # Aurora PostgreSQL; `check` verifies AWS still offers it for new clusters
+  engine_version: "17.9"                    # Aurora PostgreSQL; `check` verifies AWS still offers it for new clusters
 
 # Versions of the bundled cluster charts and manifests.
 addons:
