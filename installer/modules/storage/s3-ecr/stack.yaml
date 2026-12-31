@@ -1,6 +1,18 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: 'DIAL storage resources'
 
+Parameters:
+  BucketPublicAccessBlock:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      'false' leaves the bucket without its own Block Public Access settings. The installer uses it only when the whole
+      account already blocks public access, because an organisation policy can forbid s3:PutBucketPublicAccessBlock.
+
+Conditions:
+  BlockAtBucket: !Equals [!Ref BucketPublicAccessBlock, 'true']
+
 Resources:
   DIALBucket:
     Type: AWS::S3::Bucket
@@ -12,11 +24,13 @@ Resources:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
               SSEAlgorithm: AES256
-      PublicAccessBlockConfiguration:
-        BlockPublicAcls: true
-        BlockPublicPolicy: true
-        IgnorePublicAcls: true
-        RestrictPublicBuckets: true
+      PublicAccessBlockConfiguration: !If
+        - BlockAtBucket
+        - BlockPublicAcls: true
+          BlockPublicPolicy: true
+          IgnorePublicAcls: true
+          RestrictPublicBuckets: true
+        - !Ref AWS::NoValue
       LifecycleConfiguration:
         Rules:
           - Id: DeleteOldVersions
