@@ -111,7 +111,8 @@ class StackContractTests(Base):
     def test_parameters_match_template(self):
         for module in self.all_stack_modules():
             cfg = resolved() if module.directory.name != "existing-vpc" else config.resolve(example("full"), ctx_release())
-            ctx = make_ctx(cfg=cfg)
+            not_deployed = Result(254, "", "An error occurred (ValidationError): Stack with id acme-x does not exist")
+            ctx = make_ctx(cfg=cfg, responses={("aws", "cloudformation", "describe-stacks"): not_deployed})
             ctx.cache["subnets"] = {}
             if module.directory.name == "existing-vpc":
                 continue            # parameters are trivial and covered below

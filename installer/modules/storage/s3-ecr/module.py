@@ -2,7 +2,26 @@
 
 from dial_install import handoff, infra
 from dial_install.errors import InstallerError, SessionExpired
-from dial_install.findings import fail
+from dial_install.findings import fail, ok
+
+
+def account_blocks_public_access(ctx) -> bool:
+    """True when the whole account has all four S3 Block Public Access settings on (needs s3:GetAccountPublicAccessBlock)."""
+    found = ctx.cloud.aws_json("s3control", "get-public-access-block", "--account-id", ctx.account_id(), check=False) or {}
+    settings = found.get("PublicAccessBlockConfiguration", {})
+    keys = ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")
+    return all(settings.get(key) is True for key in keys)
+
+
+def _relies_on_account(ctx) -> bool:
+    """Only a new stack may skip the bucket's own settings; an installed one keeps whatever it was built with."""
+    return not infra.deployed_stack(ctx, "storage") and account_blocks_public_access(ctx)
+
+
+def parameters(ctx):
+    # An organisation policy (SCP) can deny s3:PutBucketPublicAccessBlock even to administrators. Where the account
+    # already blocks public access as a whole, the bucket does not need to set it again.
+    return {"BucketPublicAccessBlock": "false"} if _relies_on_account(ctx) else {}
 
 
 def check(ctx):
@@ -31,4 +50,6 @@ def check(ctx):
         elif "RepositoryNotFoundException" not in result.stderr:
             findings.append(fail("storage", f"Cannot check build repository {name} with ecr:DescribeRepositories.",
                                  result.stderr.strip()))
+    if not findings and _relies_on_account(ctx):
+        findings.append(ok("storage", "the account blocks public S3 access as a whole; the bucket relies on that"))
     return findings
