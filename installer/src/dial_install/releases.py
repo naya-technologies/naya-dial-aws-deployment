@@ -148,6 +148,18 @@ def normalize(text: str) -> str:
     return text.removeprefix("v") if _TAG.match(text.removeprefix("v")) else text
 
 
+def require_version(requested: str) -> None:
+    """Stop at once on text that is not a DIAL version, before anything is looked up in a registry.
+
+    A command that lost its last character on paste (`--release 2026.12.` instead of `2026.12.5`) used to be taken for a release
+    that is not in the package, and the installer then tried to read it from the Marketplace registry, which a closed VPC
+    cannot reach."""
+    if requested != "latest" and not looks_like_a_version(requested):
+        raise InstallerError(f"'{requested}' is not a DIAL version.",
+                             "Type it like 2026.12.5, or as the Marketplace page shows it (v202612.5). "
+                             "If you pasted a command, check that its end was not cut off.")
+
+
 def looks_like_a_version(text: str) -> bool:
     return bool(_PAGE.match(text.strip()) or _TAG.match(text.strip().removeprefix("v")))
 

@@ -50,6 +50,7 @@ def build_context(options: Options, runner: Runner, *, inspect_cluster: bool = T
         release = releases.from_local_chart(options.chart_path, source)
     else:
         requested = releases.normalize(options.release or raw.get("release") or "latest")
+        releases.require_version(requested)
         try:
             release = releases.resolve(requested, cloud,
                                        login=lambda: deploy.registry_login(cloud, repository), source=source)
