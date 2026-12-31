@@ -2,7 +2,7 @@
 
 from dial_install import handoff, infra
 from dial_install.errors import InstallerError, SessionExpired
-from dial_install.findings import fail, ok
+from dial_install.findings import fail, ok, warn
 
 
 def account_blocks_public_access(ctx) -> bool:
@@ -22,6 +22,32 @@ def parameters(ctx):
     # An organisation policy (SCP) can deny s3:PutBucketPublicAccessBlock even to administrators. Where the account
     # already blocks public access as a whole, the bucket does not need to set it again.
     return {"BucketPublicAccessBlock": "false"} if _relies_on_account(ctx) else {}
+
+
+BUILD_REPOSITORY = "aidial/deployment-manager"
+
+
+def _leftover_repository(ctx) -> bool:
+    """True for a Deployment Manager repository that a failed run of this installation's storage stack left behind.
+
+    The stack keeps that repository when it is deleted (DeletionPolicy Retain). It is ours when its Name tag carries this
+    stack's name, and it is safe to remove only while it holds no images."""
+    found = ctx.cloud.aws_json("ecr", "describe-repositories", "--repository-names", BUILD_REPOSITORY, check=False) or {}
+    repositories = found.get("repositories") or []
+    if not repositories:
+        return False
+    tags = ctx.cloud.aws_json("ecr", "list-tags-for-resource", "--resource-arn", repositories[0]["repositoryArn"], check=False) or {}
+    name = {t.get("Key"): t.get("Value") for t in tags.get("tags", [])}.get("Name")
+    if name != f"{ctx.stack_name('storage')}-deployment-manager-repository":
+        return False
+    images = ctx.cloud.aws_json("ecr", "list-images", "--repository-name", BUILD_REPOSITORY, check=False) or {}
+    return not images.get("imageIds")
+
+
+def clean_leftovers(ctx, say):
+    if _leftover_repository(ctx):
+        say(f"  removing the empty repository {BUILD_REPOSITORY} that a failed run left behind")
+        ctx.cloud.aws("ecr", "delete-repository", "--repository-name", BUILD_REPOSITORY, "--force", write=True)
 
 
 def check(ctx):
@@ -45,7 +71,10 @@ def check(ctx):
 
     for name in ("aidial/code-app", "aidial/deployment-manager"):
         result = ctx.cloud.aws("ecr", "describe-repositories", "--repository-names", name, check=False)
-        if result.returncode == 0:
+        if result.returncode == 0 and name == BUILD_REPOSITORY and _leftover_repository(ctx):
+            findings.append(warn("storage", f"ECR repository {name} was left behind by a failed run of this installation",
+                                 "`apply` removes it (it is empty) and creates it again."))
+        elif result.returncode == 0:
             findings.append(fail("storage", f"ECR build repository {name} already exists outside this installation.", hint))
         elif "RepositoryNotFoundException" not in result.stderr:
             findings.append(fail("storage", f"Cannot check build repository {name} with ecr:DescribeRepositories.",
