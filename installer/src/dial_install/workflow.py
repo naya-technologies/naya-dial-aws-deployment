@@ -338,11 +338,13 @@ def _run(progress: handoff.Progress, steps: list, say: Say, *, options: Options 
         # A first handoff can also happen after a connected run failed in the cluster.
         ctx, facts = progress.ctx, progress.facts
         need_chart = step != "cilium" or ctx.release["release"] not in releases.bundled_ids()
-        if facts.get("package_saved") and (not need_chart or facts.get("chart_saved")):
+        outside = handoff.reaches(ctx, handoff.OUTSIDE)
+        if facts.get("package_saved") and (not need_chart or facts.get("chart_saved")) and not outside:
             return
-        if not handoff.reaches(ctx, handoff.OUTSIDE):
+        if not outside:
             raise InstallerError("The VPC package has not been prepared.",
                                  "Resume from an ordinary CloudShell with access to AWS and the image registries.")
+        facts["package_saved"] = False               # the package is made again at every handoff: it carries this installer's code
         if need_chart and not facts.get("chart_saved"):
             handoff.save_chart(ctx, say)
             facts["chart_saved"] = True
