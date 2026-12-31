@@ -111,7 +111,8 @@ class ProgressTests(Base):
         self.assertFalse(handoff.Progress(outside, "apply", ["apply"]).run(self.steps(log), said.append))
         text = "\n".join(said)
         for needed in ("Create VPC environment", "vpc-1", "subnet-1", "sg-1",
-                       f"aws s3 cp s3://{BUCKET}/dial-install/acme/dial-install.tar.gz . && tar xzf dial-install.tar.gz && cd dial-install && ./dial-install apply"):
+                       f"cd ~ && rm -rf dial-install dial-install.tar.gz && aws s3 cp s3://{BUCKET}/dial-install/acme/dial-install.tar.gz . && tar xzf dial-install.tar.gz",
+                       "cd dial-install && ./dial-install apply"):
             self.assertIn(needed, text)
         self.assertEqual(log, ["one"])
 

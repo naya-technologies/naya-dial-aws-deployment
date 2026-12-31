@@ -189,7 +189,8 @@ from your ordinary CloudShell (infrastructure, copying the images), then prints 
   1. AWS console > CloudShell > Actions > Create VPC environment
        Name / VPC / Subnet / Security group   (the values are printed for you)
   2. In that new CloudShell, paste:
-       aws s3 cp s3://dial-storage-.../dial-install.tar.gz . && tar xzf dial-install.tar.gz && cd dial-install && ./dial-install apply
+       cd ~ && rm -rf dial-install dial-install.tar.gz && aws s3 cp s3://dial-storage-.../dial-install.tar.gz . && tar xzf dial-install.tar.gz
+       cd dial-install && ./dial-install apply
 ```
 
 S3 supplies the installer, configuration and chart. The VPC shell still needs DNS and HTTPS access

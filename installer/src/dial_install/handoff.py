@@ -431,6 +431,11 @@ def instructions(ctx: Context, place: str, command: str, *, step: str = "") -> s
                   "Continue the installation from a shell with access to the private EKS API.")
         required = ("S3, STS and the regional EKS API" if step == "cilium" else
                     f"S3, STS, EKS, Secrets Manager and cognito-idp.{ctx.region}.amazonaws.com")
+        problem = ctx.cache.get("cluster_problem", "")
+        inside = (f"\n  Already in that VPC CloudShell and still seeing this? Then this shell cannot reach the EKS API:\n"
+                  f"    {problem}\n"
+                  f"  Check that the shell was created with the security group above, and that the VPC has DNS hostnames and DNS\n"
+                  f"  resolution enabled.\n" if problem else "")
         return f"""
 {'=' * 78}
   {reason}
@@ -441,10 +446,11 @@ def instructions(ctx: Context, place: str, command: str, *, step: str = "") -> s
        VPC              {network.get('VPCId', '?')}
        Subnet           {network.get('PrivateSubnet1Id', '?')}
        Security group   {compute.get('ClusterSecurityGroupId', '?')}
-  2. In that new CloudShell, paste:
+  2. In that new CloudShell, paste these two lines (the folder is replaced each time):
 
-       aws s3 cp {url} . && tar xzf dial-install.tar.gz && cd dial-install && {command}
-
+       cd ~ && rm -rf dial-install dial-install.tar.gz && aws s3 cp {url} . && tar xzf dial-install.tar.gz
+       cd dial-install && {command}
+{inside}
 {'=' * 78}"""
     return f"""
 {'=' * 78}
