@@ -13,7 +13,7 @@ from . import __version__
 from .board import Board
 from .context import Context
 from .errors import CommandError, InstallerError, SessionExpired
-from .findings import Finding, fail
+from .findings import Finding, fail, warn
 from .modules import Module
 
 # A stack in one of these states cannot be updated; the customer must look at it first.
@@ -21,6 +21,9 @@ _BLOCKING_STATES = {
     "ROLLBACK_COMPLETE", "ROLLBACK_FAILED", "CREATE_FAILED", "DELETE_FAILED",
     "UPDATE_ROLLBACK_FAILED", "IMPORT_ROLLBACK_FAILED", "DELETE_IN_PROGRESS", "REVIEW_IN_PROGRESS",
 }
+
+# Creation failed and CloudFormation undid it: nothing is left in the stack, so it is removed and created again by `apply`.
+FAILED_AT_CREATION = "ROLLBACK_COMPLETE"
 
 _MAX_INLINE_TEMPLATE_BYTES = 51_200
 REVISION_TAG = "dial-install:infra-revision"
@@ -118,7 +121,10 @@ def state_findings(ctx: Context, modules: list[Module]) -> list[Finding]:
         except InstallerError as error:
             findings.append(fail(module.slot, error.message, error.hint))
             continue
-        if status in _BLOCKING_STATES:
+        if status == FAILED_AT_CREATION:
+            findings.append(warn(module.slot, f"stack {stack} failed when it was created earlier",
+                                 "`apply` removes it and creates it again; nothing in it is kept."))
+        elif status in _BLOCKING_STATES:
             findings.append(fail(module.slot, f"stack {stack} is in state {status}",
                                  "Review the stack events and resolve the failure in CloudFormation before retrying."))
     return findings
@@ -210,6 +216,8 @@ def _current(ctx: Context, module: Module) -> tuple[str, str]:
     status = stack_status(ctx, ctx.stack_name(module.slot))
     if status is None:
         return "waiting", "not started"
+    if status == FAILED_AT_CREATION:
+        return "waiting", "failed earlier: removed and created again"
     if status in _BLOCKING_STATES:
         raise InstallerError(f"CloudFormation stack {ctx.stack_name(module.slot)} is in state {status}.",
                              "Review the stack events and resolve the failure in CloudFormation before retrying.")
@@ -248,6 +256,7 @@ def _deploy_module(ctx: Context, module: Module, board: Board, *, compute_phase:
         board.set(module.slot, "done", "nothing to deploy")
         return
 
+    clear_failed(ctx, module, board.message)
     action = planned_action(ctx, module)
     board.set(module.slot, "running", {"create": "creating", "update": "checking and updating",
                                        "skip": "checking customer endpoints"}[action])
@@ -279,6 +288,29 @@ def _deploy_module(ctx: Context, module: Module, board: Board, *, compute_phase:
         board.set(module.slot, "failed", f"stack {stack}")
         raise
     board.set(module.slot, "done", "done")
+
+
+def clear_failed(ctx: Context, module: Module, say: Callable[[str], None]) -> None:
+    """Removes this installation's stack when its creation failed and was rolled back, and what such a stack leaves behind.
+
+    Only ROLLBACK_COMPLETE, and only a stack with this installation's tags (deployed_stack checks them). Such a stack holds
+    nothing; it cannot be updated, only deleted."""
+    if ctx.cloud.runner.dry_run:
+        return
+    stack = ctx.stack_name(module.slot)
+    if stack_status(ctx, stack) == FAILED_AT_CREATION:
+        say(f"  {stack} failed when it was created earlier; removing it")
+        try:
+            ctx.cloud.aws("cloudformation", "delete-stack", "--stack-name", stack, write=True)
+            ctx.cloud.aws("cloudformation", "wait", "stack-delete-complete", "--stack-name", stack)
+        except CommandError as error:
+            raise InstallerError(f"Could not remove the failed stack {stack}.\n{error.stderr}",
+                                 f"See why: aws cloudformation describe-stack-events --stack-name {stack} --region {ctx.region}"
+                                 ) from error
+        ctx.cache.get("stack_ids", {}).pop(stack, None)       # removed on purpose: not "disappeared since it was checked"
+    hook = module._hook("clean_leftovers")
+    if hook and stack_status(ctx, stack) is None:
+        hook(ctx, say)
 
 
 def _deploy_stack(ctx: Context, module: Module, stack: str, params: dict[str, str], say: Callable[[str], None]) -> None:
