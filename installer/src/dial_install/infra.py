@@ -74,7 +74,10 @@ def owned_stack(ctx: Context, name: str, *, component: str | None = None) -> dic
 
 
 def deployed_stack(ctx: Context, slot: str) -> dict | None:
-    return owned_stack(ctx, ctx.stack_name(slot))
+    """The slot's stack, or None when there is none that holds anything. A stack whose creation failed and was rolled back
+    holds nothing (apply removes it), so the checks of the modules see it as absent and do not read outputs it never had."""
+    stack = owned_stack(ctx, ctx.stack_name(slot))
+    return None if stack and stack.get("StackStatus") == FAILED_AT_CREATION else stack
 
 
 def stack_status(ctx: Context, stack: str) -> str | None:

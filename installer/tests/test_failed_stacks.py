@@ -79,3 +79,19 @@ class FailedStackTests(Base):
         findings = storage(ctx).check(ctx)
         self.assertNotIn(FAIL, {f.level for f in findings})
         self.assertTrue(any("left behind" in f.message for f in findings))
+
+
+class FailedStackIsAbsentTests(Base):
+    """The checks of a module must not read a rolled-back stack as if it were installed (it has no outputs)."""
+
+    def ctx(self, status):
+        return make_ctx(responses={STACKS: ok_json({"Stacks": [owned_stack("identity", status)]})})
+
+    def test_a_rolled_back_stack_is_absent_for_the_modules(self):
+        self.assertIsNone(infra.deployed_stack(self.ctx("ROLLBACK_COMPLETE"), "identity"))
+        self.assertIsNotNone(infra.deployed_stack(self.ctx("CREATE_COMPLETE"), "identity"))
+
+    def test_the_identity_check_does_not_fail_on_a_rolled_back_stack(self):
+        ctx = self.ctx("ROLLBACK_COMPLETE")
+        hooks = next(m for m in ctx.modules if m.slot == "identity")._hooks
+        self.assertEqual(hooks._pool_findings(ctx), [])
