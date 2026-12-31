@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import ROOT, config
-from .errors import InstallerError, SessionExpired, is_session_problem
+from .errors import CommandError, InstallerError, SessionExpired, is_session_problem
 from .cloud import Cloud
 from .context import Context
 
@@ -97,12 +97,26 @@ def _reaches_outside(ctx: Context) -> bool:
                                                       "--cli-connect-timeout", "10", "--cli-read-timeout", "20"]),
                                   check=False, retry=False)
     if result.returncode == 0:
-        return True
+        return _registry_reachable(ctx)
     if is_session_problem(result.stderr):
         raise SessionExpired()
     if any(message in result.stderr.lower() for message in ("timeout", "timed out", "could not connect to the endpoint url")):
         return False
     raise InstallerError("Cannot check CloudFormation access (ListStacks).", result.stderr.strip())
+
+
+def _registry_reachable(ctx: Context) -> bool:
+    """A shell in the VPC can have a NAT that reaches CloudFormation but not the registry of the DIAL chart (a firewall, or a region
+    that is blocked). The steps that copy images or pull the chart belong to a shell that reaches it, so such a shell is not
+    "outside": it hands over instead of waiting for a login that cannot succeed."""
+    if ctx.cache.get("local_chart") or "chart" not in ctx.release:
+        return True
+    host = ctx.release["chart"]["repository"].removeprefix("oci://").split("/", 1)[0]
+    try:
+        result = ctx.cloud.runner.run(["curl", "-sS", "-m", "8", "-o", "/dev/null", f"https://{host}/v2/"], check=False, retry=False)
+    except CommandError:
+        return True                              # no curl here: do not block on a probe that cannot be made
+    return result.returncode == 0
 
 
 def _reaches_cluster(ctx: Context) -> bool:
