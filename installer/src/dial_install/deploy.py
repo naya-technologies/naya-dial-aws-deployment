@@ -57,10 +57,19 @@ def prepare(ctx: Context, *, first_install: bool = False) -> None:
                 return "<cognito-client-secret>"
             if "AccessDenied" in error.stderr or "NotAuthorized" in error.stderr:
                 hint = "Grant the installer cognito-idp:DescribeUserPoolClient for this pool, then retry."
+            elif "PrivateLink" in error.stderr:
+                hint = (f"Cognito does not accept calls for a user pool with a sign-in domain through a VPC endpoint, and this shell "
+                        f"reaches cognito-idp.{ctx.region}.amazonaws.com through one. Turn off private DNS on that endpoint so that "
+                        f"the name resolves to the public address (it must have a NAT or another way out):\n"
+                        f"  aws ec2 describe-vpc-endpoints --region {ctx.region} --filters Name=service-name,Values="
+                        f"com.amazonaws.{ctx.region}.cognito-idp --query 'VpcEndpoints[].VpcEndpointId' --output text\n"
+                        f"  aws ec2 modify-vpc-endpoint --vpc-endpoint-id <that id> --no-private-dns-enabled --region {ctx.region}\n"
+                        "Then run the same command again.")
             else:
                 hint = (f"Check HTTPS and DNS from this shell to cognito-idp.{ctx.region}.amazonaws.com "
                         "and confirm the pool and app client exist. The saved chart does not replace this API call.")
-            raise InstallerError("Cannot read Cognito client settings.", hint) from error
+            detail = error.stderr.strip().splitlines()[-1][:300] if error.stderr.strip() else ""
+            raise InstallerError("Cannot read Cognito client settings." + (f"\nAWS answered: {detail}" if detail else ""), hint) from error
         if ctx.cloud.runner.dry_run and not data:
             return "<cognito-client-secret>"
         secret = (data or {}).get("UserPoolClient", {}).get("ClientSecret")

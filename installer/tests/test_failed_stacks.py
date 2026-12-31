@@ -95,3 +95,16 @@ class FailedStackIsAbsentTests(Base):
         ctx = self.ctx("ROLLBACK_COMPLETE")
         hooks = next(m for m in ctx.modules if m.slot == "identity")._hooks
         self.assertEqual(hooks._pool_findings(ctx), [])
+
+
+class CognitoPrivateLinkMessageTests(Base):
+    def test_the_message_names_the_privatelink_limit_and_the_fix(self):
+        from dial_install import deploy
+        from dial_install.errors import InstallerError
+        error = ("An error occurred (InvalidParameterException) when calling the DescribeUserPoolClient operation: "
+                 "PrivateLink access is disabled for the user pool that has ManagedLogin configured.")
+        ctx = make_ctx(responses={("aws", "cognito-idp", "describe-user-pool-client"): Result(254, "", error)})
+        with self.assertRaises(InstallerError) as raised:
+            deploy.prepare(ctx, first_install=True)
+        self.assertIn("PrivateLink access is disabled", raised.exception.message)
+        self.assertIn("--no-private-dns-enabled", raised.exception.hint)
