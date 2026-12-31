@@ -399,3 +399,19 @@ class ReleaseFromTheKeptChartTests(Base):
             with self.assertRaises(InstallerError) as raised:
                 workflow.build_context(workflow.Options(config_path=config), runner)
         self.assertIn("2099.1.1", raised.exception.message)
+
+
+class RegistryReachTests(Base):
+    """A VPC shell with a NAT can reach CloudFormation and still not the registry of the DIAL chart: it must not run the outside steps."""
+
+    def reach(self, curl):
+        from helpers import make_ctx
+        ctx = make_ctx(responses={("aws", "cloudformation", "list-stacks"): Result(0, "{}"), ("curl",): curl})
+        return handoff.reaches(ctx, handoff.OUTSIDE), ctx
+
+    def test_outside_needs_the_registry_too(self):
+        reached, ctx = self.reach(Result(0))
+        self.assertTrue(reached)
+        self.assertIn("/v2/", " ".join(ctx.cloud.runner.called("curl")[0]))
+        for code in (28, 6, 7):
+            self.assertFalse(self.reach(Result(code, "", "timed out"))[0], code)
