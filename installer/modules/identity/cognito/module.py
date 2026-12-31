@@ -3,6 +3,7 @@
 import json
 import urllib.error
 import urllib.request
+from xml.etree import ElementTree
 
 from dial_install import infra, users
 from dial_install.findings import blocking, fail, ok, warn
@@ -56,18 +57,63 @@ def check(ctx):
     return findings
 
 
+MAX_METADATA_BYTES = 2_000_000
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _read_metadata(url):
+    with urllib.request.urlopen(url, timeout=10) as response:  # noqa: S310 (https enforced by schema)
+        return response.status, response.read(MAX_METADATA_BYTES + 1)
+
+
 def _check_metadata(url):
+    """Cognito downloads the URL itself and refuses anything that is not SAML metadata (\"Input XML is invalid\"), after the
+    network stacks are already built. So the content is checked here, not only that something answers."""
     try:
-        with urllib.request.urlopen(url, timeout=10) as response:  # noqa: S310 (https enforced by schema)
-            status = response.status
+        status, body = _read_metadata(url)
     except urllib.error.HTTPError as error:
-        return [fail("identity", f"SAML metadata URL answered HTTP {error.code}: {url}",
-                     "Cognito downloads this URL itself, so it must be reachable from the internet.")]
+        return [fail("identity", f"SAML metadata URL answered HTTP {error.code}",
+                     "Cognito downloads this URL itself, so it must be reachable from the internet. "
+                     "A presigned S3 URL stops working when it expires.")]
     except (urllib.error.URLError, TimeoutError) as error:
         return [warn("identity", f"could not reach the SAML metadata URL from this machine ({error})",
                      "Cognito downloads it from AWS, so it must be reachable from the internet; "
                      "this machine may simply be on a different network.")]
-    return [ok("identity", f"SAML metadata reachable (HTTP {status})")]
+    problem = _metadata_problem(body)
+    if problem:
+        return [fail("identity", f"the SAML metadata URL does not return SAML metadata: {problem}",
+                     "Open the URL and check that it shows the identity provider's metadata XML (it starts with <EntityDescriptor). "
+                     "Export it from the identity provider again if it does not.")]
+    return [ok("identity", f"SAML metadata reachable and valid (HTTP {status})")]
+
+
+def _metadata_problem(body: bytes) -> str:
+    """What is wrong with this metadata, or an empty string. The file is untrusted: no document type or entity is parsed."""
+    if len(body) > MAX_METADATA_BYTES:
+        return "it is larger than 2 MB"
+    text = body.decode("utf-8", errors="replace").lstrip("\ufeff \t\r\n")
+    if not text.startswith("<"):
+        return f"the content is not XML (it starts with {text[:24]!r})"
+    if "<!DOCTYPE" in text or "<!ENTITY" in text:
+        return "it declares a document type, which SAML metadata does not need"
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError as error:
+        return f"the XML cannot be read ({error})"
+    if _local(root.tag) == "Error":                      # what S3 answers for an expired or unauthorised presigned URL
+        fields = {_local(child.tag): (child.text or "") for child in root}
+        return f"S3 answered an error ({fields.get('Code', '?')}: {fields.get('Message', '')[:80]}); the URL has probably expired"
+    if _local(root.tag) not in ("EntityDescriptor", "EntitiesDescriptor"):
+        return f"the XML is a <{_local(root.tag)}>, not an EntityDescriptor"
+    names = {_local(element.tag) for element in root.iter()}
+    if "IDPSSODescriptor" not in names:
+        return "it has no IDPSSODescriptor (it may be a service provider's metadata)"
+    if "X509Certificate" not in names:
+        return "it has no signing certificate (X509Certificate)"
+    return ""
 
 
 def parameters(ctx):
