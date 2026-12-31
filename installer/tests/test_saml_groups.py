@@ -30,6 +30,11 @@ def identity_module(ctx):
     return next(module for module in ctx.modules if module.slot == "identity")
 
 
+METADATA = (b'<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata"><IDPSSODescriptor><KeyDescriptor>'
+            b'<X509Data xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Certificate>MIIC</X509Certificate></X509Data>'
+            b'</KeyDescriptor></IDPSSODescriptor></EntityDescriptor>')
+
+
 class SamlConfigurationTests(Base):
     def test_provider_and_group_names(self):
         raw = example()
@@ -65,6 +70,7 @@ class SamlConfigurationTests(Base):
     @mock.patch("urllib.request.urlopen")
     def test_saml_preflight_requires_a_compatible_pool_without_upgrading_it(self, fetch):
         fetch.return_value.__enter__.return_value.status = 200
+        fetch.return_value.__enter__.return_value.read.return_value = METADATA
         stack = ok_json({"Stacks": [owned_stack("identity", Outputs=[{"OutputKey": "UserPoolId", "OutputValue": "us-east-1_pool"}])]})
         absent = Result(254, "", "ValidationError: Stack with id acme-identity does not exist")
         denied = Result(254, "", "AccessDenied")
