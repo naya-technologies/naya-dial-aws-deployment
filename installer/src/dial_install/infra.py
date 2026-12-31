@@ -293,6 +293,16 @@ def _deploy_module(ctx: Context, module: Module, board: Board, *, compute_phase:
     board.set(module.slot, "done", "done")
 
 
+def account_blocks_public_access(ctx: Context) -> bool:
+    """True when the whole account has all four S3 Block Public Access settings on (needs s3:GetAccountPublicAccessBlock).
+    An organisation policy (SCP) can deny s3:PutBucketPublicAccessBlock even to administrators; where the account already
+    blocks public access, a new bucket does not need to set it again."""
+    found = ctx.cloud.aws_json("s3control", "get-public-access-block", "--account-id", ctx.account_id(), check=False) or {}
+    settings = found.get("PublicAccessBlockConfiguration", {})
+    keys = ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")
+    return all(settings.get(key) is True for key in keys)
+
+
 def clear_failed(ctx: Context, module: Module, say: Callable[[str], None]) -> None:
     """Removes this installation's stack when its creation failed and was rolled back, and what such a stack leaves behind.
 
