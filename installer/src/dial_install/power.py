@@ -362,8 +362,26 @@ def _stack(ctx: Context, name: str) -> dict | None:
     return (data or {}).get("Stacks", [None])[0] if data else None
 
 
+def _status(ctx: Context, stack: str) -> str | None:
+    found = infra.owned_stack(ctx, stack, component="sleep-wake")
+    return found["StackStatus"] if found else None
+
+
+def _remove_failed(ctx: Context, stack: str) -> None:
+    """A stack of this installation whose creation failed and was rolled back holds nothing and cannot be updated: remove it."""
+    if ctx.cloud.runner.dry_run or _status(ctx, stack) != infra.FAILED_AT_CREATION:
+        return
+    try:
+        ctx.cloud.aws("cloudformation", "delete-stack", "--stack-name", stack, write=True)
+        ctx.cloud.aws("cloudformation", "wait", "stack-delete-complete", "--stack-name", stack)
+    except CommandError as error:
+        raise InstallerError(f"Could not remove the failed stack {stack}.\n{error.stderr}") from error
+    ctx.cache.get("stack_ids", {}).pop(stack, None)
+
+
 def _deploy_stack(ctx: Context, stack: str, template: Path, params: dict, capabilities: tuple[str, ...] = ()) -> None:
     infra.owned_stack(ctx, stack, component="sleep-wake")
+    _remove_failed(ctx, stack)
     try:
         ctx.cloud.aws("cloudformation", "deploy", "--stack-name", stack, "--template-file", str(template),
                       "--no-fail-on-empty-changeset", *(["--capabilities", *capabilities] if capabilities else []),
@@ -446,7 +464,10 @@ def deploy(ctx: Context, say: Say, config: dict | None = None) -> None:
     say("\nSleep / wake control")
     # Finalization can resume in a new shell. Check both names before the first write.
     infra.owned_stack(ctx, control_stack(ctx), component="sleep-wake")
-    _deploy_stack(ctx, artifacts_stack(ctx), ASSETS / "artifacts.yaml", {"ResourcePrefix": ctx.name})
+    artifact_params = {"ResourcePrefix": ctx.name}
+    if _status(ctx, artifacts_stack(ctx)) in (None, infra.FAILED_AT_CREATION) and infra.account_blocks_public_access(ctx):
+        artifact_params["BucketPublicAccessBlock"] = "false"     # a policy may deny setting it; the account already blocks
+    _deploy_stack(ctx, artifacts_stack(ctx), ASSETS / "artifacts.yaml", artifact_params)
     stack = infra.owned_stack(ctx, artifacts_stack(ctx), component="sleep-wake") or {}
     bucket = next((o["OutputValue"] for o in stack.get("Outputs", []) if o["OutputKey"] == "ArtifactBucketName"), artifacts_bucket(ctx))
     if ctx.cloud.runner.dry_run and not stack:

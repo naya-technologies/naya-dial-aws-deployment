@@ -144,7 +144,10 @@ class TemplateTests(Base):
     def test_the_artifact_bucket_is_private_encrypted_and_versioned(self):
         bucket = template("artifacts.yaml")["Resources"]["ArtifactBucket"]["Properties"]
         self.assertEqual(bucket["VersioningConfiguration"]["Status"], "Enabled")
-        self.assertTrue(all(bucket["PublicAccessBlockConfiguration"].values()))
+        settings = bucket["PublicAccessBlockConfiguration"]["If"]       # set unless the account already blocks (SCP case)
+        self.assertEqual(settings[0], "BlockAtBucket")
+        self.assertTrue(all(settings[1].values()))
+        self.assertEqual(template("artifacts.yaml")["Parameters"]["BucketPublicAccessBlock"]["Default"], "true")
         self.assertIn("ServerSideEncryptionConfiguration", bucket["BucketEncryption"])
 
     def test_the_worker_package_is_the_code_as_it_is_and_always_the_same_bytes(self):
@@ -487,3 +490,44 @@ class UninstallTests(Base):
         deleted = [c[c.index("--stack-name") + 1] for c in ctx.cloud.runner.writes if "delete-stack" in c]
         self.assertEqual(deleted, ["acme-sleep-wake", "acme-sleep-wake-artifacts"])
         self.assertTrue(ctx.cloud.runner.called("aws", "s3api", "list-object-versions"))
+
+
+class ArtifactBucketPolicyTests(Base):
+    """An organisation policy can deny s3:PutBucketPublicAccessBlock; the account's own block then has to be enough."""
+
+    BLOCKS = {k: True for k in ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")}
+
+    def run_deploy(self, status):
+        env = Env()
+        if status:
+            env.stacks["acme-sleep-wake-artifacts"] = {"StackStatus": status, "Tags": [
+                {"Key": "dial-install:component", "Value": "sleep-wake"}, {"Key": "dial-install:installation", "Value": "acme"}]}
+        responses = env.responses()
+        responses[("aws", "s3control", "get-public-access-block")] = ok_json({"PublicAccessBlockConfiguration": self.BLOCKS})
+        ctx = make_ctx(responses=responses)
+        ctx.cache["account_id"] = "123456789012"
+        with mock.patch.object(power, "_deploy_stack") as deploy, mock.patch.object(power, "enabled", return_value=True), \
+                mock.patch.object(power, "artifacts_bucket", side_effect=RuntimeError("stop")):
+            with self.assertRaises(RuntimeError):
+                power.deploy(ctx, lambda _m: None)
+        return deploy.call_args_list[0].args[3]
+
+    def test_a_new_stack_relies_on_the_account_when_it_blocks_public_access(self):
+        self.assertEqual(self.run_deploy(None)["BucketPublicAccessBlock"], "false")
+
+    def test_a_stack_that_failed_at_creation_is_created_again_the_same_way(self):
+        self.assertEqual(self.run_deploy("ROLLBACK_COMPLETE")["BucketPublicAccessBlock"], "false")
+
+    def test_an_installed_stack_keeps_its_own_settings(self):
+        self.assertNotIn("BucketPublicAccessBlock", self.run_deploy("CREATE_COMPLETE"))
+
+    def test_a_rolled_back_stack_is_removed_before_the_deploy(self):
+        env = Env()
+        env.stacks["acme-sleep-wake-artifacts"] = {"StackStatus": "ROLLBACK_COMPLETE", "Tags": [
+            {"Key": "dial-install:component", "Value": "sleep-wake"}, {"Key": "dial-install:installation", "Value": "acme"}]}
+        ctx = make_ctx(responses=env.responses())
+        ctx.cache["account_id"] = "123456789012"
+        calls = []
+        ctx.cloud.runner.responses[("aws", "cloudformation", "delete-stack")] = lambda argv: (calls.append(argv), Result(0))[1]
+        power._remove_failed(ctx, "acme-sleep-wake-artifacts")
+        self.assertEqual(len(calls), 1)

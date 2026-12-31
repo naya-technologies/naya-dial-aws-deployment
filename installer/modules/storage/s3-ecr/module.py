@@ -6,11 +6,7 @@ from dial_install.findings import fail, ok, warn
 
 
 def account_blocks_public_access(ctx) -> bool:
-    """True when the whole account has all four S3 Block Public Access settings on (needs s3:GetAccountPublicAccessBlock)."""
-    found = ctx.cloud.aws_json("s3control", "get-public-access-block", "--account-id", ctx.account_id(), check=False) or {}
-    settings = found.get("PublicAccessBlockConfiguration", {})
-    keys = ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")
-    return all(settings.get(key) is True for key in keys)
+    return infra.account_blocks_public_access(ctx)
 
 
 def _relies_on_account(ctx) -> bool:

@@ -4,6 +4,13 @@ Description: 'Artifacts of the sleep / wake control of one DIAL installation (di
 Parameters:
   ResourcePrefix:
     Type: String
+  BucketPublicAccessBlock:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+
+Conditions:
+  BlockAtBucket: !Equals [!Ref BucketPublicAccessBlock, 'true']
 
 Resources:
   ArtifactBucket:
@@ -16,11 +23,13 @@ Resources:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
               SSEAlgorithm: AES256
-      PublicAccessBlockConfiguration:
-        BlockPublicAcls: true
-        BlockPublicPolicy: true
-        IgnorePublicAcls: true
-        RestrictPublicBuckets: true
+      PublicAccessBlockConfiguration: !If
+        - BlockAtBucket
+        - BlockPublicAcls: true
+          BlockPublicPolicy: true
+          IgnorePublicAcls: true
+          RestrictPublicBuckets: true
+        - !Ref AWS::NoValue
       OwnershipControls:
         Rules:
           - ObjectOwnership: BucketOwnerEnforced
